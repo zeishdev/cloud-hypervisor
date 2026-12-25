@@ -9,7 +9,8 @@
 //! is an optimization: the guest faults in whatever is not mapped here.
 
 use std::fs::File;
-use std::path::Path;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -35,6 +36,10 @@ const TIME_LIMIT: Duration = Duration::from_millis(100);
 // Covers the first answer of the guest and some seconds after it.
 const RECORD_TIME: Duration = Duration::from_secs(20);
 const MAX_THREADS: usize = 4;
+// Each piece can become two more mappings, and Linux allows 65530 by default.
+const MAX_PACKED_PIECES: usize = 20_000;
+// The limit of preadv(2).
+const MAX_IOVECS: usize = 1024;
 
 // The pages of a memory file in the order in which the guest needs them.
 #[derive(Deserialize)]
@@ -44,6 +49,8 @@ struct PageList {
     // The used pages of this restore become the list of later ones.
     #[serde(default)]
     record: bool,
+    // A file with the content of all ranges, one after the other in this order.
+    data: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -74,29 +81,38 @@ pub(crate) struct RestorePages {
 impl RestorePages {
     /// Maps the listed pages in this process. Returns None if there are none.
     /// What takes longer than the time limit continues while the guest runs.
+    /// After an error the memory file has to be mapped again.
     pub(crate) fn populate(
         directory: &Path,
         file_bytes: u64,
         guest_memory: &GuestMemory,
         saved_regions: &MemoryRangeTable,
-    ) -> Option<Arc<Self>> {
+    ) -> io::Result<Option<Arc<Self>>> {
         let started = Instant::now();
-        let (pages, record) = match Self::load(directory, file_bytes, guest_memory, saved_regions) {
+        let (pages, list) = match Self::load(directory, file_bytes, guest_memory, saved_regions) {
             Ok(loaded) => loaded,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 warn!("Restore (mode=copyonwrite): cannot use the page list: {e}");
-                return None;
+                return Ok(None);
             }
         };
-        if record {
+        if list.record {
             pages.map_single_pages();
-            return None;
+            return Ok(None);
+        }
+        if let Some(data) = list.data {
+            pages.fill(&File::open(data)?, guest_memory)?;
+            info!(
+                "Restore (mode=copyonwrite): read {} packed bytes in {:?}",
+                pages.bytes(true),
+                started.elapsed()
+            );
+            return Ok(Some(Arc::new(pages)));
         }
         let pages = Arc::new(pages);
         let (done, finished) = mpsc::channel::<()>();
-        let threads = thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS));
-        for _ in 0..threads {
+        for _ in 0..max_threads() {
             let pages = Arc::clone(&pages);
             let done = done.clone();
             let _ = thread::Builder::new()
@@ -119,12 +135,55 @@ impl RestorePages {
             pages.bytes(false),
             started.elapsed()
         );
-        Some(pages)
+        Ok(Some(pages))
+    }
+
+    // Replaces the listed pages of the memory file with private ones that hold
+    // their packed content. That takes a few large reads, where the memory file
+    // takes one for each place.
+    fn fill(&self, data: &File, guest_memory: &GuestMemory) -> io::Result<()> {
+        if self.pieces.len() > MAX_PACKED_PIECES {
+            return Err(io::Error::other("the list has too many ranges"));
+        }
+        if data.metadata()?.len() != self.bytes(false) {
+            return Err(io::Error::other("the packed pages do not fit the list"));
+        }
+        let mut batches = Vec::new();
+        let (mut offset, mut start, mut len) = (0, 0, 0);
+        for (index, piece) in self.pieces.iter().enumerate() {
+            piece.map_anonymous(guest_memory)?;
+            if index > start && (len + piece.len > PIECE_BYTES || index - start == MAX_IOVECS) {
+                batches.push((offset, &self.pieces[start..index]));
+                (offset, start, len) = (offset + len, index, 0);
+            }
+            len += piece.len;
+        }
+        batches.push((offset, &self.pieces[start..]));
+
+        let next = AtomicUsize::new(0);
+        let work = || -> io::Result<()> {
+            while let Some((offset, pieces)) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
+                read_pieces(data, *offset, pieces)?;
+            }
+            Ok(())
+        };
+        thread::scope(|s| {
+            let others: Vec<_> = (1..max_threads())
+                .filter_map(|_| thread::Builder::new().spawn_scoped(s, work).ok())
+                .collect();
+            let own = work();
+            others.into_iter().fold(own, |result, thread| {
+                let other = thread
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("a thread panicked")));
+                result.and(other)
+            })
+        })
     }
 
     // Without readahead only the pages that the guest uses get mapped, so that
-    // the list made from them is short. Readahead returns
-    // once the list must be complete.
+    // the list made from them is short. A thread turns readahead on again once
+    // the list must be complete.
     fn map_single_pages(self) {
         self.advise(libc::MADV_RANDOM);
         let _ = thread::Builder::new()
@@ -146,7 +205,7 @@ impl RestorePages {
         file_bytes: u64,
         guest_memory: &GuestMemory,
         saved_regions: &MemoryRangeTable,
-    ) -> io::Result<(Self, bool)> {
+    ) -> io::Result<(Self, PageList)> {
         let file = File::open(directory.join(PAGE_LIST_FILENAME))?;
         if file.metadata()?.len() > MAX_LIST_BYTES {
             return Err(io::Error::other("the list is too large"));
@@ -156,8 +215,8 @@ impl RestorePages {
             return Err(io::Error::other("the list is for another memory file"));
         }
         let mut pieces = Vec::with_capacity(list.ranges.len());
-        for range in list.ranges {
-            push_pieces(&mut pieces, guest_memory, saved_regions, &range)?;
+        for range in &list.ranges {
+            push_pieces(&mut pieces, guest_memory, saved_regions, range)?;
         }
         if list.record {
             let whole = PageRange {
@@ -173,7 +232,7 @@ impl RestorePages {
             next: AtomicUsize::new(0),
             _guest_memory: guest_memory.clone(),
         };
-        Ok((pages, list.record))
+        Ok((pages, list))
     }
 
     fn bytes(&self, populated_only: bool) -> u64 {
@@ -227,7 +286,64 @@ impl RestorePages {
     }
 }
 
+fn max_threads() -> usize {
+    thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS))
+}
+
+// Reads the content of consecutive pieces from one place of the packed file.
+fn read_pieces(data: &File, offset: u64, pieces: &[Piece]) -> io::Result<()> {
+    let iovecs: Vec<libc::iovec> = pieces
+        .iter()
+        .map(|piece| libc::iovec {
+            iov_base: piece.host_addr as *mut _,
+            iov_len: piece.len as usize,
+        })
+        .collect();
+    let len: u64 = pieces.iter().map(|piece| piece.len).sum();
+    // SAFETY: the pieces are private memory of the guest, which does not run yet.
+    let ret = unsafe {
+        libc::preadv(
+            data.as_raw_fd(),
+            iovecs.as_ptr(),
+            iovecs.len() as libc::c_int,
+            offset as libc::off_t,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if ret as u64 != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    for piece in pieces {
+        piece.populated.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
 impl Piece {
+    fn map_anonymous(&self, guest_memory: &GuestMemory) -> io::Result<()> {
+        let reserve = guest_memory
+            .find_region(GuestAddress(self.gpa))
+            .map_or(0, |region| region.flags() & libc::MAP_NORESERVE);
+        // SAFETY: the piece lies inside guest memory that nothing uses yet and
+        // that `RestorePages` keeps mapped.
+        let ret = unsafe {
+            libc::mmap(
+                self.host_addr as *mut _,
+                self.len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | reserve,
+                -1,
+                0,
+            )
+        };
+        if ret == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn populate(&self) {
         // A written page becomes the private copy that the guest would cause.
         let advice = if self.written {
@@ -328,7 +444,9 @@ mod tests {
             2 * page
         );
         fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
-        let pages = RestorePages::populate(directory.path(), 8 * page, &gm, &saved).unwrap();
+        let pages = RestorePages::populate(directory.path(), 8 * page, &gm, &saved)
+            .unwrap()
+            .unwrap();
         assert_eq!(pages.bytes(true), 3 * page);
 
         let base = gm.get_host_address(GuestAddress(1 << 30)).unwrap() as u64;
@@ -345,6 +463,59 @@ mod tests {
         assert_eq!(pages.pieces[0].gpa, (1 << 30) + 7 * page);
         assert_eq!(pages.pieces[1].gpa, 1 << 30);
         assert_eq!(pages.pieces[2].gpa, (1 << 30) + 4 * page);
+    }
+
+    #[test]
+    fn packed_pages_replace_those_of_the_memory_file() {
+        let page = get_page_size();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory-ranges");
+        fs::write(&path, vec![7u8; 600 * page as usize]).unwrap();
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 600 * page as usize)]).unwrap();
+        let saved = regions(&[(0, 600 * page)]);
+        do_mmap_cow_saved_regions(&gm, &File::open(&path).unwrap(), &saved, false).unwrap();
+
+        // Every second page, from the end, and one large range.
+        let mut ranges: Vec<(u64, u64)> = (0..100).map(|i| (598 - 2 * i, 1)).collect();
+        ranges.push((10, 300));
+        let mut packed = Vec::new();
+        let mut listed = Vec::new();
+        for (index, (start, pages)) in ranges.iter().enumerate() {
+            packed.extend(vec![index as u8 + 100; (pages * page) as usize]);
+            listed.push(format!(
+                r#"{{"offset":{},"length":{}}}"#,
+                start * page,
+                pages * page
+            ));
+        }
+        let data = directory.path().join("data");
+        fs::write(&data, &packed).unwrap();
+        let list = format!(
+            r#"{{"file_bytes":{},"ranges":[{}],"data":{data:?}}}"#,
+            600 * page,
+            listed.join(",")
+        );
+        fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
+        let populate = || RestorePages::populate(directory.path(), 600 * page, &gm, &saved);
+        let pages = populate().unwrap().unwrap();
+        assert_eq!(pages.bytes(true), 400 * page);
+
+        let mut expected = vec![7u8; 600];
+        for (index, (start, pages)) in ranges.iter().enumerate() {
+            expected[*start as usize..(start + pages) as usize].fill(index as u8 + 100);
+        }
+        let base = gm.get_host_address(GuestAddress(0)).unwrap() as u64;
+        let pagemap = PageMap::open().unwrap();
+        for index in 0..600 {
+            let last = GuestAddress((index + 1) * page - 1);
+            assert_eq!(gm.read_obj::<u8>(last).unwrap(), expected[index as usize]);
+            // A later snapshot has to see these pages as private ones.
+            let private = pagemap.private_ranges(base + index * page, page).unwrap();
+            assert_eq!(private.is_empty(), expected[index as usize] == 7);
+        }
+
+        fs::write(&data, &packed[1..]).unwrap();
+        populate().err().unwrap();
     }
 
     #[test]
@@ -369,8 +540,8 @@ mod tests {
         }
         let list = format!(r#"{{"file_bytes":{},"ranges":[],"record":true}}"#, 2 * page);
         fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
-        let (pages, record) = load().unwrap();
-        assert!(record);
+        let (pages, list) = load().unwrap();
+        assert!(list.record);
         assert_eq!(pages.bytes(false), 2 * page);
     }
 }

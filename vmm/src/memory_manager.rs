@@ -1175,9 +1175,21 @@ impl MemoryManager {
             )));
         }
         do_mmap_cow_saved_regions(&guest_memory, &memory_file, saved_regions, self.thp)?;
-        self.restore_pages = file_path.parent().and_then(|directory| {
-            RestorePages::populate(directory, file_len, &guest_memory, saved_regions)
-        });
+        let directory = file_path.parent().unwrap_or(Path::new("/"));
+        self.restore_pages =
+            match RestorePages::populate(directory, file_len, &guest_memory, saved_regions) {
+                Ok(pages) => pages,
+                Err(e) => {
+                    warn!("Restore (mode=copyonwrite): cannot load the packed pages: {e}");
+                    do_mmap_cow_saved_regions(
+                        &guest_memory,
+                        &memory_file,
+                        saved_regions,
+                        self.thp,
+                    )?;
+                    None
+                }
+            };
         // Landlock applies after the restore, so the pagemap is opened here.
         self.cow_source = match PageMap::open() {
             Ok(pagemap) => Some(CowSource {
