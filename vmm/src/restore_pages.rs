@@ -130,7 +130,7 @@ impl RestorePages {
         if let Some(data) = list.data {
             if list.single_pages {
                 for piece in whole_file(guest_memory, saved_regions, file_bytes)? {
-                    piece.advise(libc::MADV_RANDOM);
+                    piece.read_alone();
                 }
             }
             pages.fill(&File::open(directory.join(data))?, guest_memory)?;
@@ -205,19 +205,17 @@ impl RestorePages {
     // the list made from them is short. A thread turns readahead on again once
     // the list must be complete.
     fn map_single_pages(self) {
-        self.advise(libc::MADV_RANDOM);
+        for piece in &self.pieces {
+            piece.read_alone();
+        }
         let _ = thread::Builder::new()
             .name("restore_pages".to_string())
             .spawn(move || {
                 thread::sleep(RECORD_TIME);
-                self.advise(libc::MADV_NORMAL);
+                for piece in &self.pieces {
+                    piece.advise(libc::MADV_NORMAL);
+                }
             });
-    }
-
-    fn advise(&self, advice: libc::c_int) {
-        for piece in &self.pieces {
-            piece.advise(advice);
-        }
     }
 
     fn load(
@@ -496,6 +494,15 @@ impl Piece {
         }
     }
 
+    // Makes a page fault read only its page from the memory file. A mapping with
+    // MADV_HUGEPAGE reads 2 MiB for each, even with MADV_RANDOM. That advice does
+    // nothing else for it: the private copies of a file's pages are never huge.
+    fn read_alone(&self) {
+        // Fails if the kernel has no huge pages.
+        self.advise(libc::MADV_NOHUGEPAGE);
+        self.advise(libc::MADV_RANDOM);
+    }
+
     fn advise(&self, advice: libc::c_int) -> bool {
         // SAFETY: the piece lies inside guest memory that `RestorePages` keeps
         // mapped, and none of the advice used here changes its content.
@@ -630,7 +637,7 @@ mod tests {
         fs::write(&path, vec![7u8; 600 * page as usize]).unwrap();
         let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 600 * page as usize)]).unwrap();
         let saved = regions(&[(0, 600 * page)]);
-        do_mmap_cow_saved_regions(&gm, &File::open(&path).unwrap(), &saved, false).unwrap();
+        do_mmap_cow_saved_regions(&gm, &File::open(&path).unwrap(), &saved, true).unwrap();
 
         // Every second page, from the end, and one large range.
         let mut ranges: Vec<(u64, u64)> = (0..100).map(|i| (598 - 2 * i, 1)).collect();
@@ -663,6 +670,7 @@ mod tests {
         let mapping = smaps.split_once(&format!("\n{base:x}-")).unwrap().1;
         let flags = mapping.lines().find(|line| line.starts_with("VmFlags:"));
         assert!(flags.unwrap().contains(" rr"), "{flags:?}");
+        assert!(!flags.unwrap().contains(" hg"), "{flags:?}");
 
         let mut expected = vec![7u8; 600];
         for (index, (start, pages)) in ranges.iter().enumerate() {
