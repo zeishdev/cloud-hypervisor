@@ -42,9 +42,9 @@ const TIME_LIMIT: Duration = Duration::from_millis(100);
 // Covers the first answer of the guest and its first command, also on a slow disk.
 // The recorder has to be done by then.
 const RECORD_TIME: Duration = Duration::from_secs(60);
-// Covers the first command of the guest. What runs after it needs many pages that
-// no list has, and gets them faster in large reads.
-const SMALL_READS_TIME: Duration = Duration::from_secs(3);
+// Covers the first commands of the guest, also on a slow disk. What runs after
+// them needs many pages that no list has, and gets them faster in large reads.
+const SMALL_READS_TIME: Duration = Duration::from_secs(5);
 const MAX_THREADS: usize = 4;
 // Each piece can become two more mappings, and Linux allows 65530 by default.
 const MAX_PACKED_PIECES: usize = 20_000;
