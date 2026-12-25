@@ -483,7 +483,9 @@ fn is_restore_cow_supported(config: &VmConfig) -> bool {
     !(passthrough
         || pvmemcontrol
         || mem.mergeable
-        || mem.hotplug_size.is_some()
+        // ACPI adds memory as new regions and never takes any back. virtio-mem
+        // unplugs with madvise, which would show the file again.
+        || (mem.hotplug_size.is_some() && mem.hotplug_method != HotplugMethod::Acpi)
         || unsupported_zone)
 }
 
@@ -1394,7 +1396,7 @@ impl Vm {
                 && !is_restore_cow_supported(&config)
             {
                 warn!(
-                    "Restore (mode=copyonwrite): requires non-resizable private RAM without passthrough, NUMA binding or KSM, falling back to copy"
+                    "Restore (mode=copyonwrite): requires private RAM without virtio-mem, passthrough, NUMA binding or KSM, falling back to copy"
                 );
                 memory_restore_mode = MemoryRestoreMode::Copy;
             }

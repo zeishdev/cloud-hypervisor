@@ -355,6 +355,18 @@ struct CowSource {
     pagemap: PageMap,
 }
 
+impl CowSource {
+    // The bytes this source holds of a snapshot with `ranges`, or None if the
+    // snapshot does not start with the ranges of the source.
+    fn len_in(&self, ranges: &MemoryRangeTable) -> Option<u64> {
+        let own = self.ranges.ranges();
+        ranges
+            .ranges()
+            .starts_with(own)
+            .then(|| own.iter().map(|range| range.length).sum())
+    }
+}
+
 pub struct MemoryManager {
     boot_guest_memory: GuestMemory,
     guest_memory: GuestMemoryAtomic<GuestMemory>,
@@ -3818,10 +3830,21 @@ impl Transportable for MemoryManager {
         let guest_memory = self.guest_memory.memory();
 
         if let Some(source) = &self.cow_source
-            && source.ranges == self.snapshot_memory_ranges
+            && let Some(source_len) = source.len_in(&self.snapshot_memory_ranges)
         {
-            match clone_file_range(&source.file, &memory_file, total_len) {
-                Ok(()) => return write_private_pages(&guest_memory, source, &mut memory_file),
+            // Memory added after the restore follows the source's ranges. It
+            // starts as a hole, which reads as the zeros of an unused page.
+            let cloned = clone_file_range(&source.file, &memory_file, source_len)
+                .and_then(|()| memory_file.set_len(total_len));
+            match cloned {
+                Ok(()) => {
+                    return write_private_pages(
+                        &guest_memory,
+                        &source.pagemap,
+                        &self.snapshot_memory_ranges,
+                        &mut memory_file,
+                    );
+                }
                 Err(e) => {
                     warn!("Snapshot: restore source not cloned, writing all guest memory: {e}");
                 }
@@ -3984,17 +4007,17 @@ fn write_guest_range(
 // the clone of that source in `file`.
 fn write_private_pages(
     guest_memory: &GuestMemory,
-    source: &CowSource,
+    pagemap: &PageMap,
+    ranges: &MemoryRangeTable,
     file: &mut File,
 ) -> result::Result<(), MigratableError> {
     let mut file_offset: u64 = 0;
-    for range in source.ranges.ranges() {
+    for range in ranges.ranges() {
         let host_addr = guest_memory
             .get_host_address(GuestAddress(range.gpa))
             .context("Error locating guest memory range")
             .map_err(MigratableError::MigrateSend)?;
-        let private_ranges = source
-            .pagemap
+        let private_ranges = pagemap
             .private_ranges(host_addr as u64, range.length)
             .context("Error reading the pagemap")
             .map_err(MigratableError::MigrateSend)?;
@@ -4384,7 +4407,7 @@ mod tests {
         let mut content = vec![0u8; (16 * page) as usize];
         source.file.read_exact_at(&mut content, 0).unwrap();
         snapshot.write_all(&content).unwrap();
-        write_private_pages(&gm, &source, &mut snapshot).unwrap();
+        write_private_pages(&gm, &source.pagemap, &source.ranges, &mut snapshot).unwrap();
 
         let mut got = vec![0u8; (16 * page) as usize];
         snapshot.read_exact_at(&mut got, 0).unwrap();
@@ -4393,6 +4416,56 @@ mod tests {
         assert!(got == want);
         assert_eq!(content[page as usize], 2);
         assert_eq!(got[page as usize], 0x55);
+    }
+
+    #[test]
+    fn cow_snapshot_keeps_memory_added_after_the_restore() {
+        let page = get_page_size();
+        let added_at = 64 * page;
+        let gm = GuestMemory::from_ranges(&[
+            (GuestAddress(0), (4 * page) as usize),
+            (GuestAddress(added_at), (64 * page) as usize),
+        ])
+        .unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![0xab_u8; (4 * page) as usize]).unwrap();
+        let table = |ranges: &[(u64, u64)]| {
+            let mut table = MemoryRangeTable::default();
+            for &(gpa, length) in ranges {
+                table.push(MemoryRange { gpa, length });
+            }
+            table
+        };
+        let ranges = table(&[(0, 4 * page)]);
+        do_mmap_cow_saved_regions(&gm, &file, &ranges, false).unwrap();
+        let source = CowSource {
+            file,
+            ranges,
+            pagemap: PageMap::open().unwrap(),
+        };
+        let grown = table(&[(0, 4 * page), (added_at, 64 * page)]);
+        assert_eq!(source.len_in(&source.ranges), Some(4 * page));
+        assert_eq!(source.len_in(&grown), Some(4 * page));
+        assert_eq!(source.len_in(&table(&[(0, 8 * page)])), None);
+
+        gm.write_obj::<u8>(0x55, GuestAddress(page)).unwrap();
+        gm.write_obj::<u8>(0x77, GuestAddress(added_at + 40 * page))
+            .unwrap();
+        let mut snapshot = tempfile::tempfile().unwrap();
+        snapshot
+            .write_all(&vec![0xab_u8; (4 * page) as usize])
+            .unwrap();
+        snapshot.set_len(68 * page).unwrap();
+        write_private_pages(&gm, &source.pagemap, &grown, &mut snapshot).unwrap();
+
+        let mut got = vec![0u8; (68 * page) as usize];
+        snapshot.read_exact_at(&mut got, 0).unwrap();
+        let mut want = vec![0u8; (68 * page) as usize];
+        let (first, added) = want.split_at_mut((4 * page) as usize);
+        gm.read_slice(first, GuestAddress(0)).unwrap();
+        gm.read_slice(added, GuestAddress(added_at)).unwrap();
+        assert!(got == want);
+        assert_eq!(got[(44 * page) as usize], 0x77);
     }
 
     #[test]
