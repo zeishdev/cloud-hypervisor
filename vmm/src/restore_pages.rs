@@ -7,9 +7,13 @@
 //! hands it control, because each one costs a VM exit and a host page fault
 //! otherwise. An optional file beside the memory file lists them. All of this
 //! is an optimization: the guest faults in whatever is not mapped here.
+//!
+//! An on-demand restore uses the list if it comes with the content of the pages.
+//! Its memory file can still be loading from another host then.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -19,11 +23,13 @@ use std::{io, thread};
 use log::{info, warn};
 use serde::Deserialize;
 use vm_allocator::page_size::get_page_size;
+use vm_memory::bitmap::AtomicBitmap;
 use vm_memory::{GuestAddress, GuestMemoryBackend as _};
 use vm_migration::protocol::MemoryRangeTable;
 
 use crate::GuestMemory;
 use crate::cpu::Vcpu;
+use crate::uffd::{self, Uffd, UffdRange};
 
 pub(crate) const PAGE_LIST_FILENAME: &str = "memory-pages";
 
@@ -61,6 +67,20 @@ struct PageRange {
     // The guest writes to these pages.
     #[serde(default)]
     written: bool,
+}
+
+impl PageList {
+    fn read(directory: &Path, file_bytes: u64) -> io::Result<Self> {
+        let file = File::open(directory.join(PAGE_LIST_FILENAME))?;
+        if file.metadata()?.len() > MAX_LIST_BYTES {
+            return Err(io::Error::other("the list is too large"));
+        }
+        let list: Self = serde_json::from_reader(io::BufReader::new(file))?;
+        if list.file_bytes != file_bytes {
+            return Err(io::Error::other("the list is for another memory file"));
+        }
+        Ok(list)
+    }
 }
 
 struct Piece {
@@ -168,18 +188,7 @@ impl RestorePages {
             }
             Ok(())
         };
-        thread::scope(|s| {
-            let others: Vec<_> = (1..max_threads())
-                .filter_map(|_| thread::Builder::new().spawn_scoped(s, work).ok())
-                .collect();
-            let own = work();
-            others.into_iter().fold(own, |result, thread| {
-                let other = thread
-                    .join()
-                    .unwrap_or_else(|_| Err(io::Error::other("a thread panicked")));
-                result.and(other)
-            })
-        })
+        on_threads(work)
     }
 
     // Without readahead only the pages that the guest uses get mapped, so that
@@ -207,14 +216,7 @@ impl RestorePages {
         guest_memory: &GuestMemory,
         saved_regions: &MemoryRangeTable,
     ) -> io::Result<(Self, PageList)> {
-        let file = File::open(directory.join(PAGE_LIST_FILENAME))?;
-        if file.metadata()?.len() > MAX_LIST_BYTES {
-            return Err(io::Error::other("the list is too large"));
-        }
-        let list: PageList = serde_json::from_reader(io::BufReader::new(file))?;
-        if list.file_bytes != file_bytes {
-            return Err(io::Error::other("the list is for another memory file"));
-        }
+        let list = PageList::read(directory, file_bytes)?;
         let mut pieces = Vec::with_capacity(list.ranges.len());
         for range in &list.ranges {
             push_pieces(&mut pieces, guest_memory, saved_regions, range)?;
@@ -285,6 +287,139 @@ impl RestorePages {
             );
         }
     }
+}
+
+// A part of guest memory and where the packed file has its content.
+struct PackedPiece {
+    data_offset: u64,
+    range: usize,
+    range_offset: u64,
+    len: u64,
+}
+
+/// Copies the listed pages into the guest memory of an on-demand restore, before
+/// the guest runs, and marks them as served. Returns how many bytes that were, or
+/// 0 without a list or without the content of its pages.
+///
+/// The pages have to go through the userfaultfd: a plain write to missing memory
+/// can bring in a huge page, whose other parts would never be loaded then. A page
+/// that is not copied because of an error stays missing and is served later.
+pub(crate) fn copy_packed_pages(
+    directory: &Path,
+    uffd: &Uffd,
+    served: &[AtomicBitmap],
+) -> io::Result<u64> {
+    let ranges = uffd.ranges();
+    let file_bytes = ranges
+        .iter()
+        .map(|range| range.source_offset + range.length)
+        .max()
+        .unwrap_or(0);
+    let list = match PageList::read(directory, file_bytes) {
+        Ok(list) => list,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let Some(data) = &list.data else {
+        return Ok(0);
+    };
+    let data = File::open(directory.join(data))?;
+    let pieces = packed_pieces(&list.ranges, ranges)?;
+    if data.metadata()?.len() != list.ranges.iter().map(|range| range.length).sum::<u64>() {
+        return Err(io::Error::other("the packed pages do not fit the list"));
+    }
+
+    // Consecutive pieces share one read.
+    let mut batches: Vec<&[PackedPiece]> = Vec::new();
+    let mut start = 0;
+    for (index, piece) in pieces.iter().enumerate() {
+        if piece.data_offset + piece.len - pieces[start].data_offset > PIECE_BYTES {
+            batches.push(&pieces[start..index]);
+            start = index;
+        }
+    }
+    if start < pieces.len() {
+        batches.push(&pieces[start..]);
+    }
+    let next = AtomicUsize::new(0);
+    let work = || -> io::Result<()> {
+        let mut buffer = vec![0u8; PIECE_BYTES as usize];
+        while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let first = batch[0].data_offset;
+            let last = &batch[batch.len() - 1];
+            let content = &mut buffer[..(last.data_offset + last.len - first) as usize];
+            data.read_exact_at(content, first)?;
+            for piece in *batch {
+                let source = &content[(piece.data_offset - first) as usize..][..piece.len as usize];
+                uffd::copy(
+                    uffd.fd(),
+                    ranges[piece.range].host_addr + piece.range_offset,
+                    source.as_ptr(),
+                    piece.len,
+                )?;
+                served[piece.range].set_addr_range(piece.range_offset as usize, piece.len as usize);
+            }
+        }
+        Ok(())
+    };
+    on_threads(work)?;
+    Ok(pieces.iter().map(|piece| piece.len).sum())
+}
+
+// Finds the guest memory of the listed ranges and splits what is too large.
+fn packed_pieces(listed: &[PageRange], ranges: &[UffdRange]) -> io::Result<Vec<PackedPiece>> {
+    let mut pieces = Vec::with_capacity(listed.len());
+    let mut data_offset = 0;
+    for page_range in listed {
+        let end = page_range
+            .offset
+            .checked_add(page_range.length)
+            .ok_or_else(|| io::Error::other("a listed range is too long"))?;
+        let mut offset = page_range.offset;
+        while offset < end {
+            let (index, range) = ranges
+                .iter()
+                .enumerate()
+                .find(|(_, r)| offset >= r.source_offset && offset < r.source_offset + r.length)
+                .ok_or_else(|| io::Error::other("a listed range is outside of the memory file"))?;
+            let range_offset = offset - range.source_offset;
+            let len = (end - offset)
+                .min(range.length - range_offset)
+                .min(PIECE_BYTES);
+            // Only whole pages can be copied. Huge ones are not worth it.
+            if !range_offset.is_multiple_of(range.page_size) || !len.is_multiple_of(range.page_size)
+            {
+                return Err(io::Error::other(
+                    "a listed range is not aligned to the pages of guest memory",
+                ));
+            }
+            pieces.push(PackedPiece {
+                data_offset,
+                range: index,
+                range_offset,
+                len,
+            });
+            data_offset += len;
+            offset += len;
+        }
+    }
+    Ok(pieces)
+}
+
+// Runs work on several threads, one of them this one, and returns the first error.
+fn on_threads(work: impl Fn() -> io::Result<()> + Copy + Send) -> io::Result<()> {
+    thread::scope(|s| {
+        let others: Vec<_> = (1..max_threads())
+            .filter_map(|_| thread::Builder::new().spawn_scoped(s, work).ok())
+            .collect();
+        let own = work();
+        others.into_iter().fold(own, |result, thread| {
+            let other = thread
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("a thread panicked")));
+            result.and(other)
+        })
+    })
 }
 
 fn max_threads() -> usize {
@@ -411,6 +546,8 @@ fn push_pieces(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::num::NonZeroUsize;
+    use std::os::fd::AsFd;
 
     use vm_memory::Bytes;
     use vm_migration::protocol::MemoryRange;
@@ -544,5 +681,91 @@ mod tests {
         let (pages, list) = load().unwrap();
         assert!(list.record);
         assert_eq!(pages.bytes(false), 2 * page);
+    }
+
+    #[test]
+    fn packed_pages_are_there_before_an_on_demand_restore_serves_any() {
+        let page = get_page_size();
+        let pages = 1024;
+        let Ok(fd) = uffd::create(0) else {
+            println!("SKIPPED: this host has no userfaultfd");
+            return;
+        };
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), (pages * page) as usize)]).unwrap();
+        let base = gm.get_host_address(GuestAddress(0)).unwrap() as u64;
+        // The file has the second half of the memory first.
+        let half = pages / 2 * page;
+        let ranges = [(base + half, 0), (base, half)].map(|(host_addr, source_offset)| UffdRange {
+            host_addr,
+            length: half,
+            source_offset,
+            page_size: page,
+        });
+        for range in &ranges {
+            uffd::register(fd.as_fd(), range.host_addr, range.length, false).unwrap();
+        }
+        let uffd = Uffd::new(fd, ranges.into(), [].into()).unwrap();
+
+        // Single pages, and one range over the end of the first half of the file.
+        let mut listed = vec![(3, 1), (pages - 1, 1), (5, 1), (100, 600)];
+        listed.extend((0..40).map(|i| (10 + 2 * i, 1)));
+        let directory = tempfile::tempdir().unwrap();
+        let content = |file_page: u64| (file_page % 251) as u8 + 1;
+        let mut packed = Vec::new();
+        for (start, len) in &listed {
+            for file_page in *start..start + len {
+                packed.extend(vec![content(file_page); page as usize]);
+            }
+        }
+        fs::write(directory.path().join("data"), &packed).unwrap();
+        let list: Vec<_> = listed
+            .iter()
+            .map(|(start, len)| format!(r#"{{"offset":{},"length":{}}}"#, start * page, len * page))
+            .collect();
+        let served = || -> Vec<AtomicBitmap> {
+            let page_size = NonZeroUsize::new(page as usize).unwrap();
+            (0..2)
+                .map(|_| AtomicBitmap::new(half as usize, page_size))
+                .collect()
+        };
+        assert_eq!(
+            copy_packed_pages(directory.path(), &uffd, &served()).unwrap(),
+            0
+        );
+        let write_list = |file_pages: u64| {
+            let list = format!(
+                r#"{{"file_bytes":{},"ranges":[{}],"data":"data"}}"#,
+                file_pages * page,
+                list.join(",")
+            );
+            fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
+        };
+        write_list(pages + 1);
+        copy_packed_pages(directory.path(), &uffd, &served()).unwrap_err();
+
+        write_list(pages);
+        let bitmaps = served();
+        assert_eq!(
+            copy_packed_pages(directory.path(), &uffd, &bitmaps).unwrap(),
+            packed.len() as u64
+        );
+        for file_page in 0..pages {
+            let is_listed = listed
+                .iter()
+                .any(|(start, len)| (*start..start + len).contains(&file_page));
+            let (range, index) = ((file_page * page / half) as usize, file_page % (pages / 2));
+            assert_eq!(bitmaps[range].is_bit_set(index as usize), is_listed);
+            let addr = uffd.ranges()[range].page_addr(index);
+            // Nothing may be there beside the listed pages: it would never be loaded.
+            assert_eq!(
+                uffd::page_present(addr).unwrap(),
+                is_listed,
+                "page {file_page}"
+            );
+            if is_listed {
+                let gpa = GuestAddress(addr - base + page - 1);
+                assert_eq!(gm.read_obj::<u8>(gpa).unwrap(), content(file_page));
+            }
+        }
     }
 }

@@ -58,7 +58,7 @@ use crate::coredump::{
 use crate::migration::transport::SocketStream;
 use crate::migration::url_to_path;
 use crate::pagemap::PageMap;
-use crate::restore_pages::RestorePages;
+use crate::restore_pages::{RestorePages, copy_packed_pages};
 use crate::sparse::{clone_file_range, next_data_extent, write_region_sparse};
 use crate::uffd::{
     self, FileUffdMemorySource, SocketUffdMemorySource, Uffd, UffdHole, UffdMemorySource, UffdRange,
@@ -1279,6 +1279,17 @@ impl MemoryManager {
                 }
                 file_cursor = data_off + ext_len;
             }
+        }
+
+        let started = time::Instant::now();
+        let directory = file_path.parent().unwrap_or(Path::new("/"));
+        match copy_packed_pages(directory, &uffd, &served_bitmap) {
+            Ok(0) => {}
+            Ok(bytes) => info!(
+                "UFFD restore: read {bytes} packed bytes in {:?}",
+                started.elapsed()
+            ),
+            Err(e) => warn!("UFFD restore: cannot load the packed pages: {e}"),
         }
 
         self.spawn_uffd_handler(
