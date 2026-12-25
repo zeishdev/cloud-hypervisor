@@ -59,6 +59,10 @@ struct PageList {
     // A file with the content of all ranges, one after the other in this order.
     // A relative path starts at the directory of the list.
     data: Option<PathBuf>,
+    // With packed pages, a page that is not listed is read alone, without those
+    // around it. The guest needs few of them then.
+    #[serde(default)]
+    single_pages: bool,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +128,11 @@ impl RestorePages {
             return Ok(None);
         }
         if let Some(data) = list.data {
+            if list.single_pages {
+                for piece in whole_file(guest_memory, saved_regions, file_bytes)? {
+                    piece.advise(libc::MADV_RANDOM);
+                }
+            }
             pages.fill(&File::open(directory.join(data))?, guest_memory)?;
             info!(
                 "Restore (mode=copyonwrite): read {} packed bytes in {:?}",
@@ -223,13 +232,7 @@ impl RestorePages {
             push_pieces(&mut pieces, guest_memory, saved_regions, range)?;
         }
         if list.record {
-            let whole = PageRange {
-                offset: 0,
-                length: file_bytes,
-                written: false,
-            };
-            pieces.clear();
-            push_pieces(&mut pieces, guest_memory, saved_regions, &whole)?;
+            pieces = whole_file(guest_memory, saved_regions, file_bytes)?;
         }
         let pages = Self {
             pieces,
@@ -501,6 +504,21 @@ impl Piece {
     }
 }
 
+fn whole_file(
+    guest_memory: &GuestMemory,
+    saved_regions: &MemoryRangeTable,
+    file_bytes: u64,
+) -> io::Result<Vec<Piece>> {
+    let whole = PageRange {
+        offset: 0,
+        length: file_bytes,
+        written: false,
+    };
+    let mut pieces = Vec::new();
+    push_pieces(&mut pieces, guest_memory, saved_regions, &whole)?;
+    Ok(pieces)
+}
+
 // Finds the guest memory for one part of the memory file, which holds the saved
 // regions one after the other.
 fn push_pieces(
@@ -630,7 +648,7 @@ mod tests {
         let data = directory.path().join("data");
         fs::write(&data, &packed).unwrap();
         let list = format!(
-            r#"{{"file_bytes":{},"ranges":[{}],"data":"data"}}"#,
+            r#"{{"file_bytes":{},"ranges":[{}],"data":"data","single_pages":true}}"#,
             600 * page,
             listed.join(",")
         );
@@ -638,6 +656,13 @@ mod tests {
         let populate = || RestorePages::populate(directory.path(), 600 * page, &gm, &saved);
         let pages = populate().unwrap().unwrap();
         assert_eq!(pages.bytes(true), 400 * page);
+
+        // "rr" is how smaps says that a page is read without those around it.
+        let base = gm.get_host_address(GuestAddress(0)).unwrap() as usize;
+        let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
+        let mapping = smaps.split_once(&format!("\n{base:x}-")).unwrap().1;
+        let flags = mapping.lines().find(|line| line.starts_with("VmFlags:"));
+        assert!(flags.unwrap().contains(" rr"), "{flags:?}");
 
         let mut expected = vec![7u8; 600];
         for (index, (start, pages)) in ranges.iter().enumerate() {
