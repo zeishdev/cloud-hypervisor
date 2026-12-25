@@ -42,6 +42,9 @@ const TIME_LIMIT: Duration = Duration::from_millis(100);
 // Covers the first answer of the guest and its first command, also on a slow disk.
 // The recorder has to be done by then.
 const RECORD_TIME: Duration = Duration::from_secs(60);
+// Covers the first command of the guest. What runs after it needs many pages that
+// no list has, and gets them faster in large reads.
+const SMALL_READS_TIME: Duration = Duration::from_secs(3);
 const MAX_THREADS: usize = 4;
 // Each piece can become two more mappings, and Linux allows 65530 by default.
 const MAX_PACKED_PIECES: usize = 20_000;
@@ -60,7 +63,7 @@ struct PageList {
     // A relative path starts at the directory of the list.
     data: Option<PathBuf>,
     // With packed pages, an unlisted page brings only the usual readahead and not
-    // 2 MiB. The guest needs few of them then.
+    // 2 MiB in the first seconds. The guest needs few of them then.
     #[serde(default)]
     small_reads: bool,
 }
@@ -113,6 +116,7 @@ impl RestorePages {
         file_bytes: u64,
         guest_memory: &GuestMemory,
         saved_regions: &MemoryRangeTable,
+        thp: bool,
     ) -> io::Result<Option<Arc<Self>>> {
         let started = Instant::now();
         let (pages, list) = match Self::load(directory, file_bytes, guest_memory, saved_regions) {
@@ -128,12 +132,18 @@ impl RestorePages {
             return Ok(None);
         }
         if let Some(data) = list.data {
+            let whole = Self {
+                pieces: whole_file(guest_memory, saved_regions, file_bytes)?,
+                next: AtomicUsize::new(0),
+                _guest_memory: guest_memory.clone(),
+            };
             if list.small_reads {
-                for piece in whole_file(guest_memory, saved_regions, file_bytes)? {
-                    piece.read_little();
-                }
+                whole.advise(libc::MADV_NOHUGEPAGE);
             }
             pages.fill(&File::open(directory.join(data))?, guest_memory)?;
+            if list.small_reads && thp {
+                whole.advise_later(SMALL_READS_TIME, libc::MADV_HUGEPAGE);
+            }
             info!(
                 "Restore (mode=copyonwrite): read {} packed bytes in {:?}",
                 pages.bytes(true),
@@ -201,20 +211,32 @@ impl RestorePages {
         on_threads(work)
     }
 
+    // A mapping with MADV_HUGEPAGE reads 2 MiB of the memory file for each page
+    // fault, even with MADV_RANDOM. That advice does nothing else for it: the
+    // private copies of a file's pages are never huge.
+    //
     // Without readahead only the pages that the guest uses get mapped, so that
     // the list made from them is short. A thread turns readahead on again once
     // the list must be complete.
     fn map_single_pages(self) {
+        // Fails if the kernel has no huge pages.
+        self.advise(libc::MADV_NOHUGEPAGE);
+        self.advise(libc::MADV_RANDOM);
+        self.advise_later(RECORD_TIME, libc::MADV_NORMAL);
+    }
+
+    fn advise(&self, advice: libc::c_int) {
         for piece in &self.pieces {
-            piece.read_alone();
+            piece.advise(advice);
         }
+    }
+
+    fn advise_later(self, delay: Duration, advice: libc::c_int) {
         let _ = thread::Builder::new()
             .name("restore_pages".to_string())
             .spawn(move || {
-                thread::sleep(RECORD_TIME);
-                for piece in &self.pieces {
-                    piece.advise(libc::MADV_NORMAL);
-                }
+                thread::sleep(delay);
+                self.advise(advice);
             });
     }
 
@@ -494,20 +516,6 @@ impl Piece {
         }
     }
 
-    // A mapping with MADV_HUGEPAGE reads 2 MiB of the memory file for each page
-    // fault, even with MADV_RANDOM. That advice does nothing else for it: the
-    // private copies of a file's pages are never huge.
-    fn read_little(&self) {
-        // Fails if the kernel has no huge pages.
-        self.advise(libc::MADV_NOHUGEPAGE);
-    }
-
-    // Makes a page fault read only its page from the memory file.
-    fn read_alone(&self) {
-        self.read_little();
-        self.advise(libc::MADV_RANDOM);
-    }
-
     fn advise(&self, advice: libc::c_int) -> bool {
         // SAFETY: the piece lies inside guest memory that `RestorePages` keeps
         // mapped, and none of the advice used here changes its content.
@@ -613,7 +621,7 @@ mod tests {
             2 * page
         );
         fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
-        let pages = RestorePages::populate(directory.path(), 8 * page, &gm, &saved)
+        let pages = RestorePages::populate(directory.path(), 8 * page, &gm, &saved, false)
             .unwrap()
             .unwrap();
         assert_eq!(pages.bytes(true), 3 * page);
@@ -665,7 +673,7 @@ mod tests {
             listed.join(",")
         );
         fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
-        let populate = || RestorePages::populate(directory.path(), 600 * page, &gm, &saved);
+        let populate = || RestorePages::populate(directory.path(), 600 * page, &gm, &saved, true);
         let pages = populate().unwrap().unwrap();
         assert_eq!(pages.bytes(true), 400 * page);
 
