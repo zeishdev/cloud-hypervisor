@@ -50,6 +50,7 @@ struct PageList {
     #[serde(default)]
     record: bool,
     // A file with the content of all ranges, one after the other in this order.
+    // A relative path starts at the directory of the list.
     data: Option<PathBuf>,
 }
 
@@ -102,7 +103,7 @@ impl RestorePages {
             return Ok(None);
         }
         if let Some(data) = list.data {
-            pages.fill(&File::open(data)?, guest_memory)?;
+            pages.fill(&File::open(directory.join(data))?, guest_memory)?;
             info!(
                 "Restore (mode=copyonwrite): read {} packed bytes in {:?}",
                 pages.bytes(true),
@@ -491,7 +492,7 @@ mod tests {
         let data = directory.path().join("data");
         fs::write(&data, &packed).unwrap();
         let list = format!(
-            r#"{{"file_bytes":{},"ranges":[{}],"data":{data:?}}}"#,
+            r#"{{"file_bytes":{},"ranges":[{}],"data":"data"}}"#,
             600 * page,
             listed.join(",")
         );
