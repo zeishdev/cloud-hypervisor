@@ -39,8 +39,9 @@ const PIECE_BYTES: u64 = 1 << 20;
 // Pages that are not in the page cache wait for the disk. The guest does not
 // need all of them at once, so it starts after this time at the latest.
 const TIME_LIMIT: Duration = Duration::from_millis(100);
-// Covers the first answer of the guest and some seconds after it.
-const RECORD_TIME: Duration = Duration::from_secs(20);
+// Covers the first answer of the guest and its first command, also on a slow disk.
+// The recorder has to be done by then.
+const RECORD_TIME: Duration = Duration::from_secs(60);
 const MAX_THREADS: usize = 4;
 // Each piece can become two more mappings, and Linux allows 65530 by default.
 const MAX_PACKED_PIECES: usize = 20_000;
