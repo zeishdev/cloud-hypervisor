@@ -395,7 +395,7 @@ pub struct MemoryManager {
     user_provided_zones: bool,
     snapshot_memory_ranges: MemoryRangeTable,
     cow_source: Option<CowSource>,
-    restore_pages: Option<RestorePages>,
+    restore_pages: Option<Arc<RestorePages>>,
     memory_zones: MemoryZones,
     log_dirty: bool, // Enable dirty logging for created RAM regions
     arch_mem_regions: Vec<ArchMemRegion>,
@@ -1142,7 +1142,7 @@ impl MemoryManager {
     }
 
     /// Takes the pages to map in the guest before it runs.
-    pub(crate) fn take_restore_pages(&mut self) -> Option<RestorePages> {
+    pub(crate) fn take_restore_pages(&mut self) -> Option<Arc<RestorePages>> {
         self.restore_pages.take()
     }
 

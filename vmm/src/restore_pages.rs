@@ -11,7 +11,7 @@
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use std::{io, thread};
 
@@ -31,7 +31,9 @@ const MAX_LIST_BYTES: u64 = 16 << 20;
 const PIECE_BYTES: u64 = 1 << 20;
 // Pages that are not in the page cache wait for the disk. The guest does not
 // need all of them at once, so it starts after this time at the latest.
-const TIME_LIMIT: Duration = Duration::from_millis(150);
+const TIME_LIMIT: Duration = Duration::from_millis(100);
+// Covers the first answer of the guest and some seconds after it.
+const RECORD_TIME: Duration = Duration::from_secs(20);
 const MAX_THREADS: usize = 4;
 
 // The pages of a memory file in the order in which the guest needs them.
@@ -39,6 +41,9 @@ const MAX_THREADS: usize = 4;
 struct PageList {
     file_bytes: u64,
     ranges: Vec<PageRange>,
+    // The used pages of this restore become the list of later ones.
+    #[serde(default)]
+    record: bool,
 }
 
 #[derive(Deserialize)]
@@ -58,44 +63,56 @@ struct Piece {
     populated: AtomicBool,
 }
 
-/// Guest memory whose host pages are mapped.
+/// Guest memory whose host pages are mapped, or still being mapped.
 pub(crate) struct RestorePages {
     pieces: Vec<Piece>,
+    next: AtomicUsize,
+    // Keeps the mappings that the pieces point into.
+    _guest_memory: GuestMemory,
 }
 
 impl RestorePages {
-    /// Maps the listed pages in this process, or returns None without a list.
+    /// Maps the listed pages in this process. Returns None if there are none.
+    /// What takes longer than the time limit continues while the guest runs.
     pub(crate) fn populate(
         directory: &Path,
         file_bytes: u64,
         guest_memory: &GuestMemory,
         saved_regions: &MemoryRangeTable,
-    ) -> Option<Self> {
+    ) -> Option<Arc<Self>> {
         let started = Instant::now();
-        let pages = match Self::load(directory, file_bytes, guest_memory, saved_regions) {
-            Ok(pages) => pages,
+        let (pages, record) = match Self::load(directory, file_bytes, guest_memory, saved_regions) {
+            Ok(loaded) => loaded,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
             Err(e) => {
                 warn!("Restore (mode=copyonwrite): cannot use the page list: {e}");
                 return None;
             }
         };
-        let next = AtomicUsize::new(0);
+        if record {
+            pages.map_single_pages();
+            return None;
+        }
+        let pages = Arc::new(pages);
+        let (done, finished) = mpsc::channel::<()>();
         let threads = thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS));
-        let work = || {
-            while started.elapsed() < TIME_LIMIT
-                && let Some(piece) = pages.pieces.get(next.fetch_add(1, Ordering::Relaxed))
-            {
-                piece.populate();
-            }
-        };
-        thread::scope(|s| {
-            for _ in 1..threads {
-                // This thread does the work of one that cannot start.
-                let _ = thread::Builder::new().spawn_scoped(s, work);
-            }
-            work();
-        });
+        for _ in 0..threads {
+            let pages = Arc::clone(&pages);
+            let done = done.clone();
+            let _ = thread::Builder::new()
+                .name("restore_pages".to_string())
+                .spawn(move || {
+                    while let Some(piece) =
+                        pages.pieces.get(pages.next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        piece.populate();
+                    }
+                    drop(done);
+                });
+        }
+        drop(done);
+        // Nothing is sent: this waits until the last thread is done.
+        let _ = finished.recv_timeout(TIME_LIMIT);
         info!(
             "Restore (mode=copyonwrite): mapped {} of {} listed bytes in {:?}",
             pages.bytes(true),
@@ -105,12 +122,31 @@ impl RestorePages {
         Some(pages)
     }
 
+    // Without readahead only the pages that the guest uses get mapped, so that
+    // the list made from them is short. Readahead returns
+    // once the list must be complete.
+    fn map_single_pages(self) {
+        self.advise(libc::MADV_RANDOM);
+        let _ = thread::Builder::new()
+            .name("restore_pages".to_string())
+            .spawn(move || {
+                thread::sleep(RECORD_TIME);
+                self.advise(libc::MADV_NORMAL);
+            });
+    }
+
+    fn advise(&self, advice: libc::c_int) {
+        for piece in &self.pieces {
+            piece.advise(advice);
+        }
+    }
+
     fn load(
         directory: &Path,
         file_bytes: u64,
         guest_memory: &GuestMemory,
         saved_regions: &MemoryRangeTable,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, bool)> {
         let file = File::open(directory.join(PAGE_LIST_FILENAME))?;
         if file.metadata()?.len() > MAX_LIST_BYTES {
             return Err(io::Error::other("the list is too large"));
@@ -123,7 +159,21 @@ impl RestorePages {
         for range in list.ranges {
             push_pieces(&mut pieces, guest_memory, saved_regions, &range)?;
         }
-        Ok(Self { pieces })
+        if list.record {
+            let whole = PageRange {
+                offset: 0,
+                length: file_bytes,
+                written: false,
+            };
+            pieces.clear();
+            push_pieces(&mut pieces, guest_memory, saved_regions, &whole)?;
+        }
+        let pages = Self {
+            pieces,
+            next: AtomicUsize::new(0),
+            _guest_memory: guest_memory.clone(),
+        };
+        Ok((pages, list.record))
     }
 
     fn bytes(&self, populated_only: bool) -> u64 {
@@ -146,7 +196,7 @@ impl RestorePages {
                 && started.elapsed() < TIME_LIMIT
                 && let Some(piece) = self.pieces.get(next.fetch_add(1, Ordering::Relaxed))
             {
-                if !piece.populated.load(Ordering::Relaxed) {
+                if !piece.populated.load(Ordering::Acquire) {
                     continue;
                 }
                 if let Err(e) = vcpu
@@ -185,12 +235,16 @@ impl Piece {
         } else {
             libc::MADV_POPULATE_READ
         };
-        // SAFETY: the piece lies inside a mapping of guest memory, which
-        // outlives the restore, and populating does not change its content.
-        let ret = unsafe { libc::madvise(self.host_addr as *mut _, self.len as usize, advice) };
-        if ret == 0 {
-            self.populated.store(true, Ordering::Relaxed);
+        if self.advise(advice) {
+            self.populated.store(true, Ordering::Release);
         }
+    }
+
+    fn advise(&self, advice: libc::c_int) -> bool {
+        // SAFETY: the piece lies inside guest memory that `RestorePages` keeps
+        // mapped, and none of the advice used here changes its content.
+        let ret = unsafe { libc::madvise(self.host_addr as *mut _, self.len as usize, advice) };
+        ret == 0
     }
 }
 
@@ -313,5 +367,10 @@ mod tests {
             fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
             load().err().unwrap();
         }
+        let list = format!(r#"{{"file_bytes":{},"ranges":[],"record":true}}"#, 2 * page);
+        fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
+        let (pages, record) = load().unwrap();
+        assert!(record);
+        assert_eq!(pages.bytes(false), 2 * page);
     }
 }
