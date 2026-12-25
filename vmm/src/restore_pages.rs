@@ -59,10 +59,10 @@ struct PageList {
     // A file with the content of all ranges, one after the other in this order.
     // A relative path starts at the directory of the list.
     data: Option<PathBuf>,
-    // With packed pages, a page that is not listed is read alone, without those
-    // around it. The guest needs few of them then.
+    // With packed pages, an unlisted page brings only the usual readahead and not
+    // 2 MiB. The guest needs few of them then.
     #[serde(default)]
-    single_pages: bool,
+    small_reads: bool,
 }
 
 #[derive(Deserialize)]
@@ -128,9 +128,9 @@ impl RestorePages {
             return Ok(None);
         }
         if let Some(data) = list.data {
-            if list.single_pages {
+            if list.small_reads {
                 for piece in whole_file(guest_memory, saved_regions, file_bytes)? {
-                    piece.read_alone();
+                    piece.read_little();
                 }
             }
             pages.fill(&File::open(directory.join(data))?, guest_memory)?;
@@ -494,12 +494,17 @@ impl Piece {
         }
     }
 
-    // Makes a page fault read only its page from the memory file. A mapping with
-    // MADV_HUGEPAGE reads 2 MiB for each, even with MADV_RANDOM. That advice does
-    // nothing else for it: the private copies of a file's pages are never huge.
-    fn read_alone(&self) {
+    // A mapping with MADV_HUGEPAGE reads 2 MiB of the memory file for each page
+    // fault, even with MADV_RANDOM. That advice does nothing else for it: the
+    // private copies of a file's pages are never huge.
+    fn read_little(&self) {
         // Fails if the kernel has no huge pages.
         self.advise(libc::MADV_NOHUGEPAGE);
+    }
+
+    // Makes a page fault read only its page from the memory file.
+    fn read_alone(&self) {
+        self.read_little();
         self.advise(libc::MADV_RANDOM);
     }
 
@@ -655,7 +660,7 @@ mod tests {
         let data = directory.path().join("data");
         fs::write(&data, &packed).unwrap();
         let list = format!(
-            r#"{{"file_bytes":{},"ranges":[{}],"data":"data","single_pages":true}}"#,
+            r#"{{"file_bytes":{},"ranges":[{}],"data":"data","small_reads":true}}"#,
             600 * page,
             listed.join(",")
         );
@@ -664,12 +669,11 @@ mod tests {
         let pages = populate().unwrap().unwrap();
         assert_eq!(pages.bytes(true), 400 * page);
 
-        // "rr" is how smaps says that a page is read without those around it.
+        // "hg" is how smaps shows MADV_HUGEPAGE.
         let base = gm.get_host_address(GuestAddress(0)).unwrap() as usize;
         let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
         let mapping = smaps.split_once(&format!("\n{base:x}-")).unwrap().1;
         let flags = mapping.lines().find(|line| line.starts_with("VmFlags:"));
-        assert!(flags.unwrap().contains(" rr"), "{flags:?}");
         assert!(!flags.unwrap().contains(" hg"), "{flags:?}");
 
         let mut expected = vec![7u8; 600];
