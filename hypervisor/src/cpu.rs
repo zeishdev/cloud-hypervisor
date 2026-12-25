@@ -212,6 +212,9 @@ pub enum HypervisorCpuError {
     #[cfg(target_arch = "aarch64")]
     #[error("Unsupported SysReg registers: {0}")]
     UnsupportedSysReg(u32),
+    /// Error mapping guest memory before the vCPU runs
+    #[error("Failed to map guest memory before the vCPU runs")]
+    PreFaultMemory(#[source] anyhow::Error),
     /// Error injecting NMI
     #[error("Failed to inject NMI")]
     Nmi(#[source] anyhow::Error),
@@ -358,6 +361,13 @@ pub trait Vcpu: Send + Sync {
     /// Set the vCPU state.
     /// This function is required when restoring the VM
     fn set_state(&self, state: &CpuState) -> Result<()>;
+    /// Maps guest memory in the second-level page table, so that the vCPU does
+    /// not have to exit for it.
+    fn pre_fault_memory(&self, _gpa: u64, _size: u64) -> Result<()> {
+        Err(HypervisorCpuError::PreFaultMemory(anyhow!(
+            "not supported by this hypervisor"
+        )))
+    }
     /// Triggers the running of the current virtual CPU returning an exit reason.
     fn run(&mut self) -> result::Result<VmExit, HypervisorCpuError>;
     #[cfg(target_arch = "x86_64")]

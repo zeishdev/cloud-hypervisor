@@ -140,9 +140,9 @@ use log::error;
 use thiserror::Error;
 use vfio_ioctls::VfioDeviceFd;
 #[cfg(target_arch = "x86_64")]
-use vmm_sys_util::ioctl::ioctl_with_ref;
+use vmm_sys_util::ioctl::{ioctl_with_mut_ref, ioctl_with_ref};
 #[cfg(target_arch = "x86_64")]
-use vmm_sys_util::{fam::FamStruct, ioctl_io_nr, ioctl_iow_nr};
+use vmm_sys_util::{fam::FamStruct, ioctl_io_nr, ioctl_iow_nr, ioctl_iowr_nr};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::RegList;
@@ -191,6 +191,14 @@ ioctl_iow_nr!(
     kvm_bindings::KVMIO,
     0xe2,
     kvm_bindings::kvm_device_attr
+);
+// Missing in kvm-ioctls.
+#[cfg(target_arch = "x86_64")]
+ioctl_iowr_nr!(
+    KVM_PRE_FAULT_MEMORY,
+    kvm_bindings::KVMIO,
+    0xd5,
+    kvm_bindings::kvm_pre_fault_memory
 );
 #[cfg(target_arch = "x86_64")]
 const SHSTK_ECX_BIT: u8 = 7; // CET shadow stack, CPUID leaf 7 subleaf 0 ECX
@@ -3314,6 +3322,27 @@ impl cpu::Vcpu for KvmVcpu {
         self.fd
             .set_device_attr(&cpu_attr)
             .map_err(|e| cpu::HypervisorCpuError::InitializePmu(e.into()))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn pre_fault_memory(&self, gpa: u64, size: u64) -> cpu::Result<()> {
+        let mut range = kvm_bindings::kvm_pre_fault_memory {
+            gpa,
+            size,
+            ..Default::default()
+        };
+        // KVM moves the range forward and can return before its end.
+        while range.size > 0 {
+            // SAFETY: the vCPU fd is valid and `range` is the struct for this ioctl.
+            let ret = unsafe { ioctl_with_mut_ref(&self.fd, KVM_PRE_FAULT_MEMORY(), &mut range) };
+            if ret < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(cpu::HypervisorCpuError::PreFaultMemory(e.into()));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(target_arch = "x86_64")]

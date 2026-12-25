@@ -101,6 +101,7 @@ pub mod migration;
 mod pagemap;
 mod pci_segment;
 mod prefault;
+mod restore_pages;
 pub mod seccomp_filters;
 mod serial_manager;
 #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]

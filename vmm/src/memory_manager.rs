@@ -58,6 +58,7 @@ use crate::coredump::{
 use crate::migration::transport::SocketStream;
 use crate::migration::url_to_path;
 use crate::pagemap::PageMap;
+use crate::restore_pages::RestorePages;
 use crate::sparse::{clone_file_range, next_data_extent, write_region_sparse};
 use crate::uffd::{
     self, FileUffdMemorySource, SocketUffdMemorySource, Uffd, UffdHole, UffdMemorySource, UffdRange,
@@ -394,6 +395,7 @@ pub struct MemoryManager {
     user_provided_zones: bool,
     snapshot_memory_ranges: MemoryRangeTable,
     cow_source: Option<CowSource>,
+    restore_pages: Option<RestorePages>,
     memory_zones: MemoryZones,
     log_dirty: bool, // Enable dirty logging for created RAM regions
     arch_mem_regions: Vec<ArchMemRegion>,
@@ -1139,6 +1141,11 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// Takes the pages to map in the guest before it runs.
+    pub(crate) fn take_restore_pages(&mut self) -> Option<RestorePages> {
+        self.restore_pages.take()
+    }
+
     // Restore guest memory by mapping the snapshot file copy-on-write over
     // the anonymous guest mappings — before any KVM memslot or device
     // consumes them, so overlay identity concerns do not apply. Falls back
@@ -1156,7 +1163,7 @@ impl MemoryManager {
         }
         let memory_file = OpenOptions::new()
             .read(true)
-            .open(file_path)
+            .open(&file_path)
             .map_err(Error::SnapshotOpen)?;
         // A range mapped past EOF faults SIGBUS at run time, not restore time.
         let mapped_len: u64 = saved_regions.ranges().iter().map(|r| r.length).sum();
@@ -1168,6 +1175,9 @@ impl MemoryManager {
             )));
         }
         do_mmap_cow_saved_regions(&guest_memory, &memory_file, saved_regions, self.thp)?;
+        self.restore_pages = file_path.parent().and_then(|directory| {
+            RestorePages::populate(directory, file_len, &guest_memory, saved_regions)
+        });
         // Landlock applies after the restore, so the pagemap is opened here.
         self.cow_source = match PageMap::open() {
             Ok(pagemap) => Some(CowSource {
@@ -2506,6 +2516,7 @@ impl MemoryManager {
             user_provided_zones,
             snapshot_memory_ranges: MemoryRangeTable::default(),
             cow_source: None,
+            restore_pages: None,
             memory_zones,
             guest_ram_mappings: Vec::new(),
             uffd_handler: None,
@@ -4071,7 +4082,7 @@ fn is_restore_cow_compatible(guest_memory: &GuestMemory, saved_regions: &MemoryR
 // Maps each saved range over its guest RAM window, re-applying the owning
 // region's reserve policy and the THP policy. Ranges must have passed
 // `is_restore_cow_compatible`.
-fn do_mmap_cow_saved_regions(
+pub(crate) fn do_mmap_cow_saved_regions(
     guest_memory: &GuestMemory,
     memory_file: &File,
     saved_regions: &MemoryRangeTable,

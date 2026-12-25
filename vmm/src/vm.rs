@@ -2620,6 +2620,11 @@ impl Vm {
             .regenerate_vmgenid()
             .map_err(Error::DeviceManager)?;
 
+        let restore_pages = self.memory_manager.lock().unwrap().take_restore_pages();
+        if let Some(pages) = restore_pages {
+            pages.map_in_guest(&self.cpu_manager.lock().unwrap().vcpus());
+        }
+
         // Now we can start all vCPUs from here.
         self.cpu_manager
             .lock()
