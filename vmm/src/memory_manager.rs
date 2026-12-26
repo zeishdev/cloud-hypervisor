@@ -1519,6 +1519,8 @@ impl MemoryManager {
                 "snapshot memory file is shorter than the saved ranges",
             )));
         }
+        // Pages without a page table entry now read from the file.
+        self.unused_pages = None;
         do_mmap_cow_saved_regions(&*guest_memory, &memory_file, saved_regions, self.thp)?;
         let directory = file_path.parent().unwrap_or(Path::new("/"));
         self.restore_pages = match RestorePages::populate(
@@ -2883,13 +2885,9 @@ impl MemoryManager {
             user_provided_zones,
             snapshot_memory_ranges: MemoryRangeTable::default(),
             // Landlock can forbid to open this later.
-            unused_pages: if restore_data.is_none() {
-                PageMap::open()
-                    .inspect_err(|e| info!("Snapshots will read all guest memory: {e}"))
-                    .ok()
-            } else {
-                None
-            },
+            unused_pages: PageMap::open()
+                .inspect_err(|e| info!("Snapshots will read all guest memory: {e}"))
+                .ok(),
             cow_source: None,
             restore_pages: None,
             memory_zones,
@@ -3603,7 +3601,34 @@ impl MemoryManager {
         &self,
         mode: MemoryRangePolicy,
     ) -> result::Result<MemoryRangeTable, MigratableError> {
-        Self::memory_range_table_from_zones(&self.memory_zones, mode)
+        let table = Self::memory_range_table_from_zones(&self.memory_zones, mode)?;
+        if matches!(mode, MemoryRangePolicy::Sparse) {
+            return self.used_ranges(table);
+        }
+        Ok(table)
+    }
+
+    // Leaves out the anonymous pages of `table` that the guest never used, which
+    // are zero here and in the fresh memory of a migration destination.
+    fn used_ranges(
+        &self,
+        table: MemoryRangeTable,
+    ) -> result::Result<MemoryRangeTable, MigratableError> {
+        let Some(pagemap) = self
+            .cow_source
+            .as_ref()
+            .map(|source| &source.pagemap)
+            .or(self.unused_pages.as_ref())
+        else {
+            return Ok(table);
+        };
+        used_guest_ranges(
+            &*self.guest_memory.memory(),
+            pagemap,
+            self.cow_source.as_ref(),
+            &table,
+        )
+        .map_err(|e| MigratableError::MigrateSend(e.into()))
     }
 
     fn memory_range_table_from_zones(
@@ -4204,7 +4229,8 @@ impl Drop for MemoryManager {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MemoryManagerSnapshotData {
     memory_ranges: MemoryRangeTable,
-    #[serde(alias = "guest_ram_mappings")]
+    // Written under its old name, so that v55 can read snapshots of this version
+    #[serde(rename = "guest_ram_mappings", alias = "guest_ram_region_states")]
     guest_ram_region_states: Vec<GuestRamRegionState>,
     start_of_device_area: u64,
     boot_ram: u64,
@@ -4605,6 +4631,71 @@ fn private_guest_ranges<M: GuestMemoryBackend>(
     Ok(found)
 }
 
+// Returns the parts of `ranges` that can hold something else than zeros: pages
+// with a page table entry, and what the restore source has data for. Memory with
+// a backing file of its own is returned whole.
+fn used_guest_ranges<M: GuestMemoryBackend>(
+    guest_memory: &M,
+    pagemap: &PageMap,
+    source: Option<&CowSource>,
+    ranges: &MemoryRangeTable,
+) -> Result<MemoryRangeTable, Error> {
+    let mut used: Vec<Range<u64>> = Vec::new();
+    for range in ranges.ranges() {
+        let region = guest_memory.find_region(GuestAddress(range.gpa));
+        if region.is_none_or(|region| region.file_offset().is_some()) {
+            used.push(range.gpa..range.gpa + range.length);
+            continue;
+        }
+        let host_addr = guest_memory
+            .get_host_address(GuestAddress(range.gpa))
+            .map_err(Error::LocateGuestRange)?;
+        used.extend(
+            pagemap
+                .private_ranges(host_addr as u64, range.length, PRIVATE_PAGES_MERGE_GAP)
+                .map_err(Error::ReadPagemap)?
+                .into_iter()
+                .map(|part| range.gpa + part.start..range.gpa + part.end),
+        );
+    }
+
+    let mut file_offset = 0;
+    for range in source.iter().flat_map(|source| source.ranges.ranges()) {
+        let file = source.expect("ranges come from the source").file.as_fd();
+        let end = file_offset + range.length;
+        let mut cursor = file_offset;
+        while cursor < end {
+            // Without support for holes, all of the file is data
+            let Some((data, length)) =
+                next_data_extent(file, cursor, end).unwrap_or(Some((cursor, end - cursor)))
+            else {
+                break;
+            };
+            let gpa = range.gpa + (data - file_offset);
+            used.push(gpa..gpa + length);
+            cursor = data + length;
+        }
+        file_offset = end;
+    }
+
+    used.sort_unstable_by_key(|part| part.start);
+    let mut merged: Vec<Range<u64>> = Vec::new();
+    for part in used {
+        match merged.last_mut() {
+            Some(last) if part.start <= last.end => last.end = cmp::max(last.end, part.end),
+            _ => merged.push(part),
+        }
+    }
+    let mut table = MemoryRangeTable::default();
+    for part in merged {
+        table.push(MemoryRange {
+            gpa: part.start,
+            length: part.end - part.start,
+        });
+    }
+    Ok(table)
+}
+
 // Writes the guest pages that no longer read from the restore source over
 // the clone of that source in `file`.
 fn write_private_pages<M: GuestMemoryBackend>(
@@ -4867,6 +4958,59 @@ mod tests {
         file.seek(SeekFrom::Start(0)).unwrap();
         file.read_exact(&mut back).unwrap();
         assert_eq!(back[0], 0xab);
+    }
+
+    #[test]
+    fn migration_leaves_out_unused_memory() {
+        let page = get_page_size();
+        let table = |ranges: &[(u64, u64)]| {
+            let mut table = MemoryRangeTable::default();
+            for (first, pages) in ranges {
+                table.push(MemoryRange {
+                    gpa: first * page,
+                    length: pages * page,
+                });
+            }
+            table
+        };
+        let pagemap = PageMap::open().unwrap();
+        let gm = GuestMemory::from_ranges(&[
+            (GuestAddress(0), (64 * page) as usize),
+            (GuestAddress(64 * page), (64 * page) as usize),
+        ])
+        .unwrap()
+        .memory();
+        let all = table(&[(0, 64), (64, 64)]);
+        // SAFETY: the pages lie inside the mapping that `gm` owns.
+        let ret = unsafe {
+            libc::madvise(
+                gm.get_host_address(GuestAddress(0)).unwrap().cast(),
+                (128 * page) as usize,
+                libc::MADV_NOHUGEPAGE,
+            )
+        };
+        assert!(ret == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL));
+
+        // The page at 100 was added after the restore of the first region.
+        gm.write_obj::<u8>(1, GuestAddress(100 * page)).unwrap();
+        let used = used_guest_ranges(&*gm, &pagemap, None, &all).unwrap();
+        assert_eq!(used.ranges(), table(&[(100, 1)]).ranges());
+
+        // The file has data in its first 4 pages, and a hole after them.
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![1u8; (4 * page) as usize]).unwrap();
+        file.set_len(64 * page).unwrap();
+        let ranges = table(&[(0, 64)]);
+        do_mmap_cow_saved_regions(&*gm, &file, &ranges, false).unwrap();
+        gm.write_obj::<u8>(1, GuestAddress(2 * page)).unwrap();
+        gm.write_obj::<u8>(1, GuestAddress(40 * page)).unwrap();
+        let source = CowSource {
+            file,
+            ranges,
+            pagemap,
+        };
+        let used = used_guest_ranges(&*gm, &source.pagemap, Some(&source), &all).unwrap();
+        assert_eq!(used.ranges(), table(&[(0, 4), (40, 1), (100, 1)]).ranges());
     }
 
     #[test]

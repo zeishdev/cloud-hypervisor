@@ -2234,7 +2234,10 @@ impl Vmm {
             // We might lose an ACK, but this is preferable to an inconsistent
             // source VM or both VMs running. This is a known postcopy tradeoff.
             *vm_moved_to_destination = true;
-            transport::send_request_expect_ok(&mut socket, complete_req)
+            transport::send_request_expect_ok(&mut socket, complete_req).inspect_err(|e| {
+                // A destination that reports an error does not run the VM.
+                *vm_moved_to_destination = !matches!(e, MigratableError::MigrateSend(_));
+            })
         })?;
 
         let ctx = ctx
@@ -2565,6 +2568,19 @@ impl Vmm {
                     self.vm = VmOwnership::None;
                     let mut vm = vm;
                     vm.shutdown();
+                } else if vm_moved_to_destination {
+                    // Two running copies of one VM would corrupt its disks. The
+                    // user has to find out if the destination runs the VM, and
+                    // then either resume or delete this one.
+                    warn!("The destination may run the VM: keeping it paused here");
+                    let mut vm = vm;
+                    let _ = vm.stop_dirty_log().inspect_err(|e| {
+                        warn!(
+                            "Failed stopping dirty log: {}",
+                            flatten_error_chain_to_string(e)
+                        );
+                    });
+                    self.vm = VmOwnership::Owned(vm);
                 } else {
                     try_resume_vm_after_failed_migration(vm);
                 }
