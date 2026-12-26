@@ -8,6 +8,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
+use std::error::Error as StdError;
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::{io, result};
@@ -35,9 +36,13 @@ pub enum EpollHelperError {
     #[error("Failed to get virtio-queue index")]
     QueueRingIndex(#[source] virtio_queue::Error),
     #[error("Failed to handle virtio device events")]
-    HandleEvent(#[source] anyhow::Error),
+    HandleEvent(#[source] Box<dyn StdError + Send + Sync>),
+    #[error("Failed to process queue")]
+    ProcessQueue(#[source] Box<dyn StdError + Send + Sync>),
     #[error("Failed to handle timeout")]
-    HandleTimeout(#[source] anyhow::Error),
+    HandleTimeout(#[source] Box<dyn StdError + Send + Sync>),
+    #[error("Unexpected event {0}")]
+    UnexpectedEvent(u16),
 }
 
 pub const EPOLL_HELPER_EVENT_PAUSE: u16 = 0;

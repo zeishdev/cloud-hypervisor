@@ -148,7 +148,7 @@ where
             if !seccomp_filter.is_empty()
                 && let Err(e) = apply_filter(&seccomp_filter)
             {
-                error!("Error applying seccomp filter: {e:?}");
+                error!("Error applying seccomp filter: {e}");
                 thread_exit_evt.write(1).ok();
                 return;
             }
@@ -161,15 +161,16 @@ where
                     mark_device_needs_reset(
                         &device_status,
                         interrupt_cb.as_ref(),
-                        format_args!("{thread_name}: worker exited with error: {e:?}"),
+                        format_args!("Virtio device worker {thread_name} stopped with an error"),
+                        &e,
                     );
                 }
                 Ok(Ok(())) => {}
             });
         })
         .map(|thread| epoll_threads.push(thread))
-        .map_err(|e| {
-            error!("Failed to spawn thread for {name}: {e}");
-            ActivateError::ThreadSpawn(e)
+        .map_err(|e| ActivateError::ThreadSpawn {
+            name: name.to_owned(),
+            source: e,
         })
 }

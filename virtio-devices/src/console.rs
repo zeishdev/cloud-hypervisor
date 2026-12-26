@@ -5,32 +5,32 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::io::AsRawFd;
+use std::num::Wrapping;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{cmp, io, result};
 
-use anyhow::anyhow;
 use event_monitor::event;
 use libc::{EFD_NONBLOCK, TIOCGWINSZ};
 use log::{error, info, warn};
 use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
-use serial_buffer::{SerialBuffer, SocketConsole};
-use smallvec::SmallVec;
+use serial_buffer::{SerialBuffer, SocketConsole, TeeWriter};
 use thiserror::Error;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{ByteValued, Bytes, GuestAddressSpace, GuestMemoryAtomic};
+use vm_memory::{Bytes, GuestAddressSpace};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
-use vm_virtio::AccessPlatform;
-use vm_virtio::checked_descriptor::DescriptorChainExt;
+use vm_virtio::checked_descriptor::QueueExt;
+use vm_virtio::{AccessPlatform, AccessType};
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::{
     ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError, EpollHelperHandler,
-    Error as DeviceError, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice,
-    VirtioDeviceType, VirtioInterruptType,
+    Error as DeviceError, FeatureResult, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1,
+    VirtioCommon, VirtioDevice, VirtioDeviceType, VirtioInterruptType,
 };
 use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
@@ -53,16 +53,32 @@ const RESIZE_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 5;
 // New client on the listening socket
 const SOCKET_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 6;
 
+const MAX_INPUT_READ: usize = 4096;
+
 //Console size feature bit
 const VIRTIO_CONSOLE_F_SIZE: u64 = 0;
 
 #[derive(Error, Debug)]
 enum Error {
-    #[error("Failed to add used index")]
-    QueueAddUsed(#[source] virtio_queue::Error),
+    #[error("Failed to add used index to input queue")]
+    InputQueueAddUsed(#[source] virtio_queue::Error),
+    #[error("Failed to add used index to output queue")]
+    OutputQueueAddUsed(#[source] virtio_queue::Error),
+    #[error("Failed to get queue event")]
+    ReadQueueEvent(#[source] io::Error),
+    #[error("Failed to signal used queue")]
+    SignalUsedQueue(#[source] DeviceError),
+    #[error("Failed to get config event")]
+    ReadConfigEvent(#[source] io::Error),
+    #[error("Failed to signal console driver")]
+    SignalConsoleDriver(#[source] io::Error),
+    #[error("Failed to get resize event")]
+    ReadResizeEvent(#[source] io::Error),
+    #[error("Failed to flush PTY")]
+    FlushPty(#[source] io::Error),
 }
 
-#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioConsoleConfig {
     cols: u16,
@@ -82,11 +98,8 @@ impl Default for VirtioConsoleConfig {
     }
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioConsoleConfig {}
-
 struct ConsoleEpollHandler {
-    mem: GuestMemoryAtomic<GuestMemory>,
+    mem: GuestMemory,
     input_queue: Queue,
     output_queue: Queue,
     interrupt_cb: Arc<dyn VirtioInterrupt>,
@@ -104,6 +117,10 @@ struct ConsoleEpollHandler {
     write_out: Option<Arc<AtomicBool>>,
     socket_console: Option<SocketConsole>,
     file_event_registered: bool,
+    // Set while input is not read because the guest has no receive buffers.
+    input_paused: bool,
+    // Set while a client that hung up is kept until its input is read.
+    client_hung_up: bool,
 }
 
 #[derive(Clone)]
@@ -151,13 +168,14 @@ impl Endpoint {
 impl ConsoleEpollHandler {
     #[expect(clippy::too_many_arguments)]
     fn new(
-        mem: GuestMemoryAtomic<GuestMemory>,
+        mem: GuestMemory,
         input_queue: Queue,
         output_queue: Queue,
         interrupt_cb: Arc<dyn VirtioInterrupt>,
         in_buffer: Arc<Mutex<VecDeque<u8>>>,
         resizer: Arc<ConsoleResizer>,
         endpoint: Endpoint,
+        tee: Option<Arc<File>>,
         input_queue_evt: EventFd,
         output_queue_evt: EventFd,
         config_evt: EventFd,
@@ -166,7 +184,7 @@ impl ConsoleEpollHandler {
         pause_evt: EventFd,
         access_platform: Option<Arc<dyn AccessPlatform>>,
     ) -> Self {
-        let (socket_console, out, write_out) = if endpoint.is_socket() {
+        let (socket_console, primary_out, write_out) = if endpoint.is_socket() {
             let console = SocketConsole::new();
             let out = console.out_sink();
             (Some(console), Some(out), None)
@@ -187,6 +205,8 @@ impl ConsoleEpollHandler {
         } else {
             (None, None, None)
         };
+        let tee = tee.map(|file| Box::new(file) as Box<dyn Write + Send>);
+        let out = TeeWriter::combine(primary_out, tee);
 
         ConsoleEpollHandler {
             mem,
@@ -207,6 +227,8 @@ impl ConsoleEpollHandler {
             write_out,
             socket_console,
             file_event_registered: false,
+            input_paused: false,
+            client_hung_up: false,
         }
     }
 
@@ -225,24 +247,16 @@ impl ConsoleEpollHandler {
             return Ok(false);
         }
 
-        while let Some(mut desc_chain) = recv_queue.pop_descriptor_chain(self.mem.memory()) {
+        while let Some(mut desc_chain) = recv_queue.pop_checked_chain(
+            self.mem.memory(),
+            self.access_platform.as_deref(),
+            AccessType::Write,
+        ) {
             let mut total_len = 0;
 
-            // Validate all descriptors upfront so we never partially fill
-            // buffers for a chain that turns out to be invalid.
-            let descs: SmallVec<[_; 4]> = desc_chain
-                .checked_iter(self.access_platform.as_deref())
-                .collect::<Result<_, _>>()
-                .unwrap_or_default();
-
-            for desc in &descs {
-                if in_buffer.is_empty() {
-                    break;
-                }
-                if !desc.is_write_only() {
-                    warn!("Skipping device-readable descriptor on receiveq");
-                    continue;
-                }
+            while !in_buffer.is_empty()
+                && let Some(Ok(desc)) = desc_chain.next()
+            {
                 let len = cmp::min(desc.len() as usize, in_buffer.len());
                 let source: Vec<u8> = in_buffer.range(..len).copied().collect();
                 if let Err(e) = desc_chain.memory().write_slice(&source, desc.addr()) {
@@ -255,7 +269,7 @@ impl ConsoleEpollHandler {
 
             recv_queue
                 .add_used(desc_chain.memory(), desc_chain.head_index(), total_len)
-                .map_err(Error::QueueAddUsed)?;
+                .map_err(Error::InputQueueAddUsed)?;
             used_descs = true;
 
             if in_buffer.is_empty() {
@@ -277,19 +291,12 @@ impl ConsoleEpollHandler {
         let trans_queue = &mut self.output_queue; //transmitq
         let mut used_descs = false;
 
-        while let Some(mut desc_chain) = trans_queue.pop_descriptor_chain(self.mem.memory()) {
-            let results: SmallVec<[_; 4]> = desc_chain
-                .checked_iter(self.access_platform.as_deref())
-                .collect();
-            for result in results {
-                let desc = match result {
-                    Ok(d) => d,
-                    Err(_) => break,
-                };
-                if desc.is_write_only() {
-                    warn!("Skipping device-writable descriptor on transmitq");
-                    continue;
-                }
+        while let Some(mut desc_chain) = trans_queue.pop_checked_chain(
+            self.mem.memory(),
+            self.access_platform.as_deref(),
+            AccessType::Read,
+        ) {
+            while let Some(Ok(desc)) = desc_chain.next() {
                 if let Some(out) = &mut self.out {
                     let mut buf: Vec<u8> = Vec::new();
                     if let Err(e) = desc_chain.memory().write_all_volatile_to(
@@ -307,7 +314,7 @@ impl ConsoleEpollHandler {
             }
             trans_queue
                 .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
-                .map_err(Error::QueueAddUsed)?;
+                .map_err(Error::OutputQueueAddUsed)?;
             used_descs = true;
         }
 
@@ -325,7 +332,7 @@ impl ConsoleEpollHandler {
         self.interrupt_cb
             .trigger(VirtioInterruptType::Queue(queue_index))
             .map_err(|e| {
-                error!("Failed to signal used queue: {e:?}");
+                error!("Failed to signal used queue: {e}");
                 DeviceError::FailedSignalingUsedQueue(e)
             })
     }
@@ -376,14 +383,13 @@ impl ConsoleEpollHandler {
     // connected. It verifies if this is the first time it's been invoked
     // after the connection happened, and if that's the case it flushes
     // all output from the console to the PTY. Otherwise, it's a no-op.
-    fn trigger_pty_flush(&mut self) -> result::Result<(), anyhow::Error> {
+    fn trigger_pty_flush(&mut self) -> result::Result<(), Error> {
         if let (Some(pty_write_out), Some(out)) = (&self.write_out, &mut self.out) {
             if pty_write_out.load(Ordering::Acquire) {
                 return Ok(());
             }
             pty_write_out.store(true, Ordering::Release);
-            out.flush()
-                .map_err(|e| anyhow!("Failed to flush PTY: {e:?}"))
+            out.flush().map_err(Error::FlushPty)
         } else {
             Ok(())
         }
@@ -397,15 +403,37 @@ impl ConsoleEpollHandler {
             return Ok(());
         }
 
-        // Re-arm the file event.
+        // Re-arm the file event. While input is paused it only reports a hang-up.
+        let mut events = epoll::Events::EPOLLONESHOT;
+        if !self.input_paused {
+            events |= epoll::Events::EPOLLIN;
+        }
         helper.mod_event_custom(
             self.endpoint.in_file().unwrap().as_raw_fd(),
             FILE_EVENT,
-            epoll::Events::EPOLLIN | epoll::Events::EPOLLONESHOT,
+            events,
         )?;
         self.file_event_registered = true;
 
         Ok(())
+    }
+
+    // Whether the guest has receive buffers for new input.
+    fn can_take_input(&self) -> bool {
+        if !self.in_buffer.lock().unwrap().is_empty() {
+            return false;
+        }
+        let mem = self.mem.memory();
+        self.input_queue
+            .avail_idx(&*mem, Ordering::Acquire)
+            .is_ok_and(|idx| idx != Wrapping(self.input_queue.next_avail()))
+    }
+
+    fn input_fd(&self) -> Option<RawFd> {
+        match self.socket_console.as_ref() {
+            Some(console) => console.client_fd(),
+            None => self.endpoint.in_file().map(|f| f.as_raw_fd()),
+        }
     }
 }
 
@@ -419,56 +447,73 @@ impl EpollHelperHandler for ConsoleEpollHandler {
 
         match ev_type {
             INPUT_QUEUE_EVENT => {
-                self.input_queue_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to get queue event: {e:?}"))
-                })?;
-                let needs_notification = self.process_input_queue().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to process input queue : {e:?}"))
-                })?;
+                self.input_queue_evt
+                    .read()
+                    .map_err(Error::ReadQueueEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
+                let needs_notification = self
+                    .process_input_queue()
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
                 if needs_notification {
-                    self.signal_used_queue(0).map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!("Failed to signal used queue: {e:?}"))
-                    })?;
+                    self.signal_used_queue(0)
+                        .map_err(Error::SignalUsedQueue)
+                        .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
+                }
+                if self.input_paused && self.can_take_input() {
+                    self.input_paused = false;
+                    if self.endpoint.is_pty() {
+                        self.file_event_registered = false;
+                        self.register_file_event(helper)?;
+                    } else if let Some(fd) = self.input_fd() {
+                        helper.mod_event_custom(fd, FILE_EVENT, epoll::Events::EPOLLIN)?;
+                    }
                 }
             }
             OUTPUT_QUEUE_EVENT => {
-                self.output_queue_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to get queue event: {e:?}"))
-                })?;
-                let needs_notification = self.process_output_queue().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to process output queue : {e:?}"))
-                })?;
+                self.output_queue_evt
+                    .read()
+                    .map_err(Error::ReadQueueEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
+                let needs_notification = self
+                    .process_output_queue()
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
                 if needs_notification {
-                    self.signal_used_queue(1).map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!("Failed to signal used queue: {e:?}"))
-                    })?;
+                    self.signal_used_queue(1)
+                        .map_err(Error::SignalUsedQueue)
+                        .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                 }
             }
             CONFIG_EVENT => {
-                self.config_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to get config event: {e:?}"))
-                })?;
+                self.config_evt
+                    .read()
+                    .map_err(Error::ReadConfigEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                 self.interrupt_cb
                     .trigger(VirtioInterruptType::Config)
-                    .map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!(
-                            "Failed to signal console driver: {e:?}"
-                        ))
-                    })?;
+                    .map_err(Error::SignalConsoleDriver)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
             }
             RESIZE_EVENT => {
                 self.resize_pipe
                     .as_ref()
                     .unwrap()
                     .read_exact(&mut [0])
-                    .map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!("Failed to get resize event: {e:?}"))
-                    })?;
+                    .map_err(Error::ReadResizeEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                 self.resizer.update_console_size();
             }
             SOCKET_EVENT => {
                 if let Some(console) = self.socket_console.as_mut() {
                     if let Endpoint::TcpListen(listener) = &self.endpoint {
+                        // A new client replaces one that hung up.
+                        if let Some(fd) = console.client_fd() {
+                            helper.del_event_custom(fd, FILE_EVENT, epoll::Events::EPOLLIN)?;
+                            if let Err(e) = console.shutdown() {
+                                warn!("Failed to shut down console socket client: {e}");
+                            }
+                            self.client_hung_up = false;
+                            self.input_paused = false;
+                        }
                         if console
                             .accept_tcp(listener)
                             .map_err(EpollHelperError::IoError)?
@@ -480,12 +525,14 @@ impl EpollHelperHandler for ConsoleEpollHandler {
                                 epoll::Events::EPOLLIN,
                             )?;
                             helper.add_event_custom(fd, FILE_EVENT, epoll::Events::EPOLLIN)?;
+                            self.input_paused = false;
                         }
                         return Ok(());
                     }
                     if let Some(fd) = console.client_fd() {
                         helper.del_event_custom(fd, FILE_EVENT, epoll::Events::EPOLLIN)?;
                         console.shutdown().map_err(EpollHelperError::IoError)?;
+                        self.client_hung_up = false;
                     }
                     if let Endpoint::Socket(listener) = &self.endpoint {
                         console
@@ -495,25 +542,44 @@ impl EpollHelperHandler for ConsoleEpollHandler {
                     if let Some(fd) = console.client_fd() {
                         helper.add_event_custom(fd, FILE_EVENT, epoll::Events::EPOLLIN)?;
                     }
+                    self.input_paused = false;
                 }
             }
             FILE_EVENT => {
-                if event.events & libc::EPOLLIN as u32 != 0
-                    || matches!(self.endpoint, Endpoint::TcpListen(_))
-                        && event.events & (libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0
+                // A client that hangs up while input is paused is kept until its input
+                // is read, and a new client can replace it.
+                if self.input_paused
+                    && let Some(console) = self.socket_console.as_ref()
+                    && console.client_fd().is_some()
                 {
-                    let mut input = [0u8; 64];
+                    console.detach();
+                    if !self.client_hung_up
+                        && let Endpoint::TcpListen(listener) = &self.endpoint
+                    {
+                        helper.add_event(listener.as_raw_fd(), SOCKET_EVENT)?;
+                    }
+                    self.client_hung_up = true;
+                    return Ok(());
+                }
+                let readable = event.events & libc::EPOLLIN as u32 != 0
+                    || matches!(self.endpoint, Endpoint::TcpListen(_))
+                        && event.events & (libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0;
+                if readable && self.can_take_input() {
+                    let mut input = [0u8; MAX_INPUT_READ];
                     let count = if let Some(console) = self.socket_console.as_mut() {
                         let was_connected = console.client_fd().is_some();
                         let count = console.read(&mut input).unwrap_or_else(|e| {
                             warn!("Failed to read console input: {e}");
                             0
                         });
-                        if was_connected
-                            && console.client_fd().is_none()
-                            && let Endpoint::TcpListen(listener) = &self.endpoint
-                        {
-                            helper.add_event(listener.as_raw_fd(), SOCKET_EVENT)?;
+                        if was_connected && console.client_fd().is_none() {
+                            // The listener is registered already if the client hung up.
+                            if !self.client_hung_up
+                                && let Endpoint::TcpListen(listener) = &self.endpoint
+                            {
+                                helper.add_event(listener.as_raw_fd(), SOCKET_EVENT)?;
+                            }
+                            self.client_hung_up = false;
                         }
                         count
                     } else if let Some(mut in_file) = self.endpoint.in_file() {
@@ -525,18 +591,28 @@ impl EpollHelperHandler for ConsoleEpollHandler {
                         self.in_buffer.lock().unwrap().extend(&input[..count]);
                     }
 
-                    let needs_notification = self.process_input_queue().map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!(
-                            "Failed to process input queue : {e:?}"
-                        ))
-                    })?;
+                    let needs_notification = self
+                        .process_input_queue()
+                        .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
                     if needs_notification {
-                        self.signal_used_queue(0).map_err(|e| {
-                            EpollHelperError::HandleEvent(anyhow!(
-                                "Failed to signal used queue: {e:?}"
-                            ))
-                        })?;
+                        self.signal_used_queue(0)
+                            .map_err(Error::SignalUsedQueue)
+                            .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                     }
+                }
+                // Leave the input with the sender until the guest posts receive buffers.
+                if readable && !self.can_take_input() {
+                    // Watch for a hang-up only. A PTY is re-armed below.
+                    if !self.endpoint.is_pty()
+                        && let Some(fd) = self.input_fd()
+                    {
+                        helper.mod_event_custom(
+                            fd,
+                            FILE_EVENT,
+                            epoll::Events::EPOLLRDHUP | epoll::Events::EPOLLONESHOT,
+                        )?;
+                    }
+                    self.input_paused = true;
                 }
                 if self.endpoint.is_pty() {
                     self.file_event_registered = false;
@@ -550,16 +626,14 @@ impl EpollHelperHandler for ConsoleEpollHandler {
                         // can assume the other end of the PTY is connected and therefore
                         // we can flush the output of the serial to it.
                         self.trigger_pty_flush()
-                            .map_err(EpollHelperError::HandleTimeout)?;
+                            .map_err(|e| EpollHelperError::HandleTimeout(e.into()))?;
 
                         self.register_file_event(helper)?;
                     }
                 }
             }
             _ => {
-                return Err(EpollHelperError::HandleEvent(anyhow!(
-                    "Unknown event for virtio-console"
-                )));
+                return Err(EpollHelperError::UnexpectedEvent(ev_type));
             }
         }
         Ok(())
@@ -578,7 +652,7 @@ impl EpollHelperHandler for ConsoleEpollHandler {
             // connected at the other end of the PTY. That's why getting no event
             // means we can flush the output of the console through the PTY.
             self.trigger_pty_flush()
-                .map_err(EpollHelperError::HandleTimeout)?;
+                .map_err(|e| EpollHelperError::HandleTimeout(e.into()))?;
         }
 
         // Every time we hit the timeout, let's register the FILE_EVENT to give
@@ -608,7 +682,7 @@ impl EpollHelperHandler for ConsoleEpollHandler {
             // connected at the other end of the PTY. That's why getting no event
             // means we can flush the output of the console through the PTY.
             self.trigger_pty_flush()
-                .map_err(EpollHelperError::HandleTimeout)?;
+                .map_err(|e| EpollHelperError::HandleTimeout(e.into()))?;
         }
 
         self.register_file_event(helper)
@@ -651,6 +725,7 @@ pub struct Console {
     resizer: Arc<ConsoleResizer>,
     resize_pipe: Option<File>,
     endpoint: Endpoint,
+    tee: Option<Arc<File>>,
     seccomp_action: SeccompAction,
     in_buffer: Arc<Mutex<VecDeque<u8>>>,
     exit_evt: EventFd,
@@ -685,9 +760,11 @@ fn get_win_size(tty: &dyn AsRawFd) -> (u16, u16) {
 
 impl Console {
     /// Create a new virtio console device
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         id: String,
         endpoint: Endpoint,
+        tee: Option<Arc<File>>,
         resize_pipe: Option<File>,
         access_platform_enabled: bool,
         seccomp_action: SeccompAction,
@@ -745,6 +822,7 @@ impl Console {
                 resizer: Arc::clone(&resizer),
                 resize_pipe,
                 endpoint,
+                tee,
                 seccomp_action,
                 in_buffer: Arc::new(Mutex::new(in_buffer)),
                 exit_evt,
@@ -785,8 +863,12 @@ impl VirtioDevice for Console {
         self.common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.common.check_features()
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        self.read_config_from_slice(self.config.lock().unwrap().as_slice(), offset, data);
+        self.read_config_from_slice(self.config.lock().unwrap().as_bytes(), offset, data);
     }
 
     fn activate(&mut self, context: ActivationContext) -> ActivateResult {
@@ -795,6 +877,7 @@ impl VirtioDevice for Console {
             interrupt_cb,
             mut queues,
             device_status,
+            ..
         } = context;
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
         self.resizer
@@ -804,7 +887,7 @@ impl VirtioDevice for Console {
         if self.common.feature_acked(VIRTIO_CONSOLE_F_SIZE)
             && let Err(e) = interrupt_cb.trigger(VirtioInterruptType::Config)
         {
-            error!("Failed to signal console driver: {e:?}");
+            error!("Failed to signal console driver: {e}");
         }
 
         let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
@@ -820,6 +903,7 @@ impl VirtioDevice for Console {
             Arc::clone(&self.in_buffer),
             Arc::clone(&self.resizer),
             self.endpoint.clone(),
+            self.tee.clone(),
             input_queue_evt,
             output_queue_evt,
             self.resizer.config_evt.try_clone().unwrap(),
@@ -878,3 +962,166 @@ impl Snapshottable for Console {
 }
 impl Transportable for Console {}
 impl Migratable for Console {}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::io::Result as IoResult;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
+    use vm_memory::GuestAddress;
+    use vm_virtio::queue::testing::VirtQueue as GuestQ;
+
+    use super::*;
+
+    struct NoopInterrupt;
+    impl VirtioInterrupt for NoopInterrupt {
+        fn trigger(&self, _: VirtioInterruptType) -> IoResult<()> {
+            Ok(())
+        }
+    }
+
+    fn setup_handler(
+        guest_memory: GuestMemory,
+        rx: Queue,
+        tx: Queue,
+        endpoint: Endpoint,
+        tee: Option<Arc<File>>,
+    ) -> (ConsoleEpollHandler, EpollHelper) {
+        let evt = || EventFd::new(EFD_NONBLOCK).unwrap();
+        let resizer = Arc::new(ConsoleResizer {
+            config_evt: evt(),
+            tty: None,
+            config: Arc::new(Mutex::new(VirtioConsoleConfig::default())),
+            acked_features: AtomicU64::new(0),
+        });
+        let handler = ConsoleEpollHandler::new(
+            guest_memory,
+            rx,
+            tx,
+            Arc::new(NoopInterrupt),
+            Arc::new(Mutex::new(VecDeque::new())),
+            resizer,
+            endpoint,
+            tee,
+            evt(),
+            evt(),
+            evt(),
+            None,
+            evt(),
+            evt(),
+            None,
+        );
+        let helper = EpollHelper::new(&handler.kill_evt, &handler.pause_evt).unwrap();
+        (handler, helper)
+    }
+
+    #[test]
+    fn input_waits_for_receive_buffers() {
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = guest_memory.memory();
+        let rx = GuestQ::new(GuestAddress(0x1000), &*mem, 4);
+        let tx = GuestQ::new(GuestAddress(0x2000), &*mem, 4);
+        let (mut sender, input) = UnixStream::pair().unwrap();
+        let output = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let endpoint =
+            Endpoint::FilePair(Arc::new(output), Arc::new(File::from(OwnedFd::from(input))));
+        let (mut handler, mut helper) = setup_handler(
+            guest_memory.clone(),
+            rx.create_queue(),
+            tx.create_queue(),
+            endpoint,
+            None,
+        );
+        let input_fd = handler.endpoint.in_file().unwrap().as_raw_fd();
+        helper.add_event(input_fd, FILE_EVENT).unwrap();
+        let file_event = epoll::Event::new(epoll::Events::EPOLLIN, FILE_EVENT.into());
+        let queue_event = epoll::Event::new(epoll::Events::EPOLLIN, INPUT_QUEUE_EVENT.into());
+
+        sender.write_all(b"hello").unwrap();
+        handler.handle_event(&mut helper, &file_event).unwrap();
+        assert!(handler.in_buffer.lock().unwrap().is_empty());
+        assert_eq!(rx.used.idx.get(), 0);
+
+        rx.dtable[0].set(0x3000, 16, VRING_DESC_F_WRITE as u16, 0);
+        rx.avail.ring[0].set(0);
+        rx.avail.idx.set(1);
+        handler.input_queue_evt.write(1).unwrap();
+        handler.handle_event(&mut helper, &queue_event).unwrap();
+        handler.handle_event(&mut helper, &file_event).unwrap();
+        assert_eq!(rx.used.idx.get(), 1);
+        let mut received = [0u8; 5];
+        mem.read_slice(&mut received, GuestAddress(0x3000)).unwrap();
+        assert_eq!(&received, b"hello");
+    }
+
+    #[test]
+    fn tee_duplicates_output_and_keeps_input_on_primary() {
+        use std::fs;
+
+        use vmm_sys_util::tempdir::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let sock_path = tmp.as_path().join("console.sock");
+        let tee_path = tmp.as_path().join("console.log");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let tee_file = File::create(&tee_path).unwrap();
+
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = guest_memory.memory();
+        let rx = GuestQ::new(GuestAddress(0x1000), &*mem, 4);
+        let tx = GuestQ::new(GuestAddress(0x2000), &*mem, 4);
+        let (mut handler, mut helper) = setup_handler(
+            guest_memory.clone(),
+            rx.create_queue(),
+            tx.create_queue(),
+            Endpoint::Socket(Arc::new(listener)),
+            Some(Arc::new(tee_file)),
+        );
+        let output_event = epoll::Event::new(epoll::Events::EPOLLIN, OUTPUT_QUEUE_EVENT.into());
+        let socket_event = epoll::Event::new(epoll::Events::EPOLLIN, SOCKET_EVENT.into());
+        let file_event = epoll::Event::new(epoll::Events::EPOLLIN, FILE_EVENT.into());
+
+        // Guest output reaches the tee file before any primary client connects.
+        mem.write_slice(b"boot\n", GuestAddress(0x4000)).unwrap();
+        tx.dtable[0].set(0x4000, 5, 0, 0);
+        tx.avail.ring[0].set(0);
+        tx.avail.idx.set(1);
+        handler.output_queue_evt.write(1).unwrap();
+        handler.handle_event(&mut helper, &output_event).unwrap();
+        assert_eq!(fs::read(&tee_path).unwrap(), b"boot\n");
+
+        // Primary client connects and receives buffered output.
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        handler.handle_event(&mut helper, &socket_event).unwrap();
+        let mut got = [0u8; 5];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"boot\n");
+
+        // Live output reaches both the primary socket and the tee file.
+        mem.write_slice(b"live\n", GuestAddress(0x4100)).unwrap();
+        tx.dtable[1].set(0x4100, 5, 0, 0);
+        tx.avail.ring[1].set(1);
+        tx.avail.idx.set(2);
+        handler.output_queue_evt.write(1).unwrap();
+        handler.handle_event(&mut helper, &output_event).unwrap();
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"live\n");
+        assert_eq!(fs::read(&tee_path).unwrap(), b"boot\nlive\n");
+
+        // Input from the primary client reaches the guest without touching the tee file.
+        rx.dtable[0].set(0x3000, 16, VRING_DESC_F_WRITE as u16, 0);
+        rx.avail.ring[0].set(0);
+        rx.avail.idx.set(1);
+        client.write_all(b"cmd").unwrap();
+        client.flush().unwrap();
+        handler.handle_event(&mut helper, &file_event).unwrap();
+        assert_eq!(rx.used.idx.get(), 1);
+        let mut received = [0u8; 3];
+        mem.read_slice(&mut received, GuestAddress(0x3000)).unwrap();
+        assert_eq!(&received, b"cmd");
+        assert_eq!(fs::read(&tee_path).unwrap(), b"boot\nlive\n");
+    }
+}

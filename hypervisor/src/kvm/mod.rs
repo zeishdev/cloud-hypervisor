@@ -12,6 +12,8 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+#[cfg(feature = "sev_snp")]
+use std::error::Error as StdError;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use std::mem::offset_of;
 #[cfg(feature = "sev_snp")]
@@ -31,14 +33,11 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io, result};
 
-#[cfg(target_arch = "x86_64")]
-use anyhow::Context;
-use anyhow::anyhow;
 #[cfg(feature = "sev_snp")]
 use igvm::snp_defs::{SevSelector, SevVmsa};
 use kvm_bindings::fam_wrappers::KvmIrqRouting;
 use kvm_bindings::kvm_create_guest_memfd;
-use kvm_ioctls::{NoDatamatch, VcpuFd, VmFd};
+use kvm_ioctls::{IoEventAddress as KvmIoEventAddress, NoDatamatch, VcpuFd, VmFd};
 #[cfg(feature = "sev_snp")]
 use log::debug;
 #[cfg(target_arch = "x86_64")]
@@ -72,9 +71,9 @@ use crate::riscv64_reg_id;
 pub mod x86_64;
 #[cfg(target_arch = "x86_64")]
 use kvm_bindings::{
-    KVM_CAP_HYPERV_SYNIC, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_X2APIC_API, KVM_GUESTDBG_USE_HW_BP,
-    KVM_REG_GUEST_SSP, KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK, KVM_X2APIC_API_USE_32BIT_IDS,
-    MsrList, kvm_enable_cap, kvm_msr_entry, kvm_x86_reg_kvm,
+    KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_HYPERV_SYNIC, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_X2APIC_API,
+    KVM_GUESTDBG_USE_HW_BP, KVM_REG_GUEST_SSP, KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK,
+    KVM_X2APIC_API_USE_32BIT_IDS, MsrList, kvm_enable_cap, kvm_msr_entry, kvm_x86_reg_kvm,
 };
 #[cfg(target_arch = "x86_64")]
 use x86_64::check_required_kvm_extensions;
@@ -85,13 +84,15 @@ pub use x86_64::{CpuId, ExtendedControlRegisters, MsrEntries, VcpuKvmState};
 
 #[cfg(target_arch = "x86_64")]
 use crate::ClockData;
+#[cfg(all(target_arch = "x86_64", feature = "sev_snp"))]
+use crate::CvmConfig;
 #[cfg(target_arch = "x86_64")]
 use crate::arch::x86::{
     CpuIdEntry, FpuState, LapicState, MTRR_ENABLE, MTRR_MEM_TYPE_WB, MTRR_MSR_INDICES, MsrEntry,
     NUM_IOAPIC_PINS, SpecialRegisters, VcpuMsrConfigUpdate, XsaveState, msr_index,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::{ClockRestoreMode, ClockState};
+use crate::{ClockRestoreMode, ClockState, SnapshotClockMode};
 use crate::{
     CpuState, HypervisorType, HypervisorVmConfig, InterruptSourceConfig, IoEventAddress,
     IrqRoutingEntry, MpState, StandardRegisters, VmOps, cpu, hypervisor, vm,
@@ -142,7 +143,10 @@ use vfio_ioctls::VfioDeviceFd;
 #[cfg(target_arch = "x86_64")]
 use vmm_sys_util::ioctl::{ioctl_with_mut_ref, ioctl_with_ref};
 #[cfg(target_arch = "x86_64")]
-use vmm_sys_util::{fam::FamStruct, ioctl_io_nr, ioctl_iow_nr, ioctl_iowr_nr};
+use vmm_sys_util::{
+    fam::{self, FamStruct},
+    ioctl_io_nr, ioctl_iow_nr, ioctl_iowr_nr,
+};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::RegList;
@@ -451,17 +455,6 @@ impl From<IrqRoutingEntry> for kvm_irq_routing_entry {
     }
 }
 
-struct KvmDirtyLogSlot {
-    slot: u32,
-    guest_phys_addr: u64,
-    memory_size: u64,
-    userspace_addr: u64,
-    flags: u32,
-    // Following fields are used by kvm_userspace_memory_region2.
-    guest_memfd_offset: u64,
-    guest_memfd: u32,
-}
-
 struct KvmMemorySlot {
     #[cfg_attr(not(feature = "sev_snp"), expect(dead_code))]
     guest_memfd: OwnedFd,
@@ -473,6 +466,16 @@ struct KvmMemorySlot {
     userspace_addr: u64,
 }
 
+fn device_type_name(device_type: u32) -> &'static str {
+    match device_type {
+        kvm_bindings::kvm_device_type_KVM_DEV_TYPE_VFIO => "VFIO",
+        kvm_bindings::kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3 => "GICv3",
+        kvm_bindings::kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_ITS => "GIC ITS",
+        kvm_bindings::kvm_device_type_KVM_DEV_TYPE_RISCV_AIA => "AIA",
+        _ => "unknown",
+    }
+}
+
 /// Wrapper over KVM VM ioctls.
 pub struct KvmVm {
     fd: Arc<VmFd>,
@@ -482,21 +485,46 @@ pub struct KvmVm {
     sev_fd: Option<x86_64::sev::SevFd>,
     #[cfg(feature = "sev_snp")]
     snp_guest_policy: OnceLock<u64>,
-    dirty_log_slots: RwLock<HashMap<u32, KvmDirtyLogSlot>>,
     memory_slots: Option<Arc<RwLock<HashMap<u32, KvmMemorySlot>>>>,
     #[cfg(feature = "sev_snp")]
     memory_conversion_handler: Arc<OnceLock<Arc<dyn vm::MemoryConversionHandler>>>,
 }
 
 impl KvmVm {
+    // SAFETY: The arguments must identify a live slot registered for dirty logging.
+    unsafe fn set_dirty_log_region(
+        &self,
+        slot: u32,
+        base_gpa: u64,
+        memory_size: u64,
+        userspace_addr: *mut u8,
+        enable: bool,
+    ) -> Result<(), kvm_ioctls::Error> {
+        // Logging is only supported for writable slots without a guest_memfd.
+        let region = kvm_userspace_memory_region2 {
+            slot,
+            guest_phys_addr: base_gpa,
+            memory_size,
+            userspace_addr: userspace_addr as u64,
+            flags: if enable { KVM_MEM_LOG_DIRTY_PAGES } else { 0 },
+            ..Default::default()
+        };
+        // SAFETY: The caller supplies the existing slot and keeps its mapping alive.
+        unsafe { self.fd.set_user_memory_region2(region) }
+    }
+
     /// Creates an emulated device in the kernel.
     ///
     /// See the documentation for `KVM_CREATE_DEVICE`.
     fn create_device(&self, device: &mut CreateDevice) -> vm::Result<vfio_ioctls::VfioDeviceFd> {
-        let device_fd = self
-            .fd
-            .create_device(device)
-            .map_err(|e| vm::HypervisorVmError::CreateDevice(e.into()))?;
+        let device_fd =
+            self.fd
+                .create_device(device)
+                .map_err(|e| vm::HypervisorVmError::CreateDevice {
+                    name: device_type_name(device.type_),
+                    device_type: device.type_,
+                    source: e.into(),
+                })?;
         Ok(VfioDeviceFd::new_from_kvm(device_fd))
     }
     /// Checks if a particular `Cap` is available.
@@ -670,14 +698,20 @@ impl vm::Vm for KvmVm {
     fn register_irqfd(&self, fd: &EventFd, gsi: u32) -> vm::Result<()> {
         self.fd
             .register_irqfd(fd, gsi)
-            .map_err(|e| vm::HypervisorVmError::RegisterIrqFd(e.into()))
+            .map_err(|e| vm::HypervisorVmError::RegisterIrqFd {
+                gsi,
+                source: e.into(),
+            })
     }
 
     /// Unregisters an event that will, when signaled, trigger the `gsi` IRQ.
     fn unregister_irqfd(&self, fd: &EventFd, gsi: u32) -> vm::Result<()> {
         self.fd
             .unregister_irqfd(fd, gsi)
-            .map_err(|e| vm::HypervisorVmError::UnregisterIrqFd(e.into()))
+            .map_err(|e| vm::HypervisorVmError::UnregisterIrqFd {
+                gsi,
+                source: e.into(),
+            })
     }
 
     /// Creates a VcpuFd object from a vcpu RawFd.
@@ -690,7 +724,10 @@ impl vm::Vm for KvmVm {
         let fd = self
             .fd
             .create_vcpu(id as u64)
-            .map_err(|e| vm::HypervisorVmError::CreateVcpu(e.into()))?;
+            .map_err(|e| vm::HypervisorVmError::CreateVcpu {
+                id,
+                source: e.into(),
+            })?;
 
         #[cfg(all(target_arch = "x86_64", feature = "sev_snp"))]
         if self.sev_fd.is_some() && id != 0 {
@@ -698,7 +735,10 @@ impl vm::Vm for KvmVm {
             fd.set_mp_state(kvm_bindings::kvm_mp_state {
                 mp_state: kvm_bindings::KVM_MP_STATE_HALTED,
             })
-            .map_err(|e| vm::HypervisorVmError::CreateVcpu(e.into()))?;
+            .map_err(|e| vm::HypervisorVmError::CreateVcpu {
+                id,
+                source: e.into(),
+            })?;
         }
 
         #[cfg(target_arch = "riscv64")]
@@ -713,10 +753,9 @@ impl vm::Vm for KvmVm {
                 | u64::from(kvm_bindings::KVM_REG_RISCV_CSR)
                 | u64::from(kvm_bindings::KVM_REG_RISCV_CSR_SMSTATEEN);
             fd.set_one_reg(sstateen0_id, &sstateen0.to_le_bytes())
-                .map_err(|e| {
-                    vm::HypervisorVmError::CreateVcpu(anyhow!(
-                        "Failed to enable RISC-V sstateen0 for vCPU {id}: {e}"
-                    ))
+                .map_err(|e| vm::HypervisorVmError::CreateVcpu {
+                    id,
+                    source: KvmError::EnableSstateen0(e).into(),
                 })?;
         }
 
@@ -753,10 +792,10 @@ impl vm::Vm for KvmVm {
             }
             let min_size = size_of::<kvm_bindings::kvm_xsave>() as i32;
             if size < min_size {
-                return Err(vm::HypervisorVmError::CreateVcpu(anyhow!(
-                    "KVM_CAP_XSAVE2 reports {size} bytes, less than the \
-                     {min_size} bytes of kvm_xsave"
-                )));
+                return Err(vm::HypervisorVmError::CreateVcpu {
+                    id,
+                    source: KvmError::Xsave2SizeTooSmall { size, min_size }.into(),
+                });
             }
             size
         };
@@ -787,7 +826,7 @@ impl vm::Vm for KvmVm {
     /// Creates a virtual GIC device.
     fn create_vgic(&self, config: &VgicConfig) -> vm::Result<Arc<Mutex<dyn Vgic>>> {
         let gic_device = KvmGicV3Its::new(self, config)
-            .map_err(|e| vm::HypervisorVmError::CreateVgic(anyhow!("Vgic error {e:?}")))?;
+            .map_err(|e| vm::HypervisorVmError::CreateVgic(e.into()))?;
         Ok(Arc::new(Mutex::new(gic_device)))
     }
 
@@ -795,7 +834,7 @@ impl vm::Vm for KvmVm {
     /// Creates a virtual AIA device.
     fn create_vaia(&self, config: &VaiaConfig) -> vm::Result<Arc<Mutex<dyn Vaia>>> {
         let aia_device = KvmAiaImsics::new(self, config)
-            .map_err(|e| vm::HypervisorVmError::CreateVaia(anyhow!("Vaia error {e:?}")))?;
+            .map_err(|e| vm::HypervisorVmError::CreateVaia(e.into()))?;
         Ok(Arc::new(Mutex::new(aia_device)))
     }
 
@@ -806,31 +845,41 @@ impl vm::Vm for KvmVm {
         addr: &IoEventAddress,
         datamatch: Option<vm::DataMatch>,
     ) -> vm::Result<()> {
-        let addr = &kvm_ioctls::IoEventAddress::from(*addr);
         if let Some(dm) = datamatch {
             match dm {
                 vm::DataMatch::DataMatch32(kvm_dm32) => self
                     .fd
-                    .register_ioevent(fd, addr, kvm_dm32)
-                    .map_err(|e| vm::HypervisorVmError::RegisterIoEvent(e.into())),
+                    .register_ioevent(fd, &KvmIoEventAddress::from(*addr), kvm_dm32)
+                    .map_err(|e| vm::HypervisorVmError::RegisterIoEvent {
+                        addr: *addr,
+                        source: e.into(),
+                    }),
                 vm::DataMatch::DataMatch64(kvm_dm64) => self
                     .fd
-                    .register_ioevent(fd, addr, kvm_dm64)
-                    .map_err(|e| vm::HypervisorVmError::RegisterIoEvent(e.into())),
+                    .register_ioevent(fd, &KvmIoEventAddress::from(*addr), kvm_dm64)
+                    .map_err(|e| vm::HypervisorVmError::RegisterIoEvent {
+                        addr: *addr,
+                        source: e.into(),
+                    }),
             }
         } else {
             self.fd
-                .register_ioevent(fd, addr, NoDatamatch)
-                .map_err(|e| vm::HypervisorVmError::RegisterIoEvent(e.into()))
+                .register_ioevent(fd, &KvmIoEventAddress::from(*addr), NoDatamatch)
+                .map_err(|e| vm::HypervisorVmError::RegisterIoEvent {
+                    addr: *addr,
+                    source: e.into(),
+                })
         }
     }
 
     /// Unregisters an event from a certain address it has been previously registered to.
     fn unregister_ioevent(&self, fd: &EventFd, addr: &IoEventAddress) -> vm::Result<()> {
-        let addr = &kvm_ioctls::IoEventAddress::from(*addr);
         self.fd
-            .unregister_ioevent(fd, addr, NoDatamatch)
-            .map_err(|e| vm::HypervisorVmError::UnregisterIoEvent(e.into()))
+            .unregister_ioevent(fd, &KvmIoEventAddress::from(*addr), NoDatamatch)
+            .map_err(|e| vm::HypervisorVmError::UnregisterIoEvent {
+                addr: *addr,
+                source: e.into(),
+            })
     }
 
     /// Constructs a routing entry
@@ -943,9 +992,7 @@ impl vm::Vm for KvmVm {
             .is_some()
         {
             if log_dirty_pages {
-                return Err(vm::HypervisorVmError::CreateUserMemory(anyhow!(
-                    "Error creating regions with both 'dirty-pages-log' and 'private' visibility."
-                )));
+                return Err(vm::HypervisorVmError::DirtyLogWithPrivateMemory { slot });
             }
             flags |= KVM_MEM_GUEST_MEMFD;
             // SAFETY: Safe because guest regions are guaranteed not to overlap.
@@ -956,7 +1003,12 @@ impl vm::Vm for KvmVm {
                             size: memory_size as u64,
                             ..Default::default()
                         })
-                        .map_err(|e| vm::HypervisorVmError::CreateUserMemory(e.into()))?,
+                        .map_err(|e| vm::HypervisorVmError::CreateUserMemory {
+                            slot,
+                            guest_phys_addr,
+                            size: memory_size as u64,
+                            source: e.into(),
+                        })?,
                 )
             };
             Some(fd)
@@ -977,16 +1029,19 @@ impl vm::Vm for KvmVm {
             ..Default::default()
         };
         if log_dirty_pages && (region.flags & KVM_MEM_READONLY) != 0 {
-            return Err(vm::HypervisorVmError::CreateUserMemory(anyhow!(
-                "Error creating regions with both 'dirty-pages-log' and 'read-only'."
-            )));
+            return Err(vm::HypervisorVmError::DirtyLogWithReadOnlyMemory { slot });
         }
 
         // SAFETY: Safe because guest regions are guaranteed not to overlap.
         unsafe {
-            self.fd
-                .set_user_memory_region2(region)
-                .map_err(|e| vm::HypervisorVmError::CreateUserMemory(e.into()))?;
+            self.fd.set_user_memory_region2(region).map_err(|e| {
+                vm::HypervisorVmError::CreateUserMemory {
+                    slot,
+                    guest_phys_addr,
+                    size: memory_size as u64,
+                    source: e.into(),
+                }
+            })?;
         }
 
         #[cfg(feature = "sev_snp")]
@@ -1005,10 +1060,15 @@ impl vm::Vm for KvmVm {
             };
             // SAFETY: the region was installed above and its backing is still alive.
             if let Err(rollback) = unsafe { self.fd.set_user_memory_region2(removed) } {
-                error!("Failed to roll back memory slot {slot}: {rollback}");
+                error!("FATAL: Failed to roll back memory slot {slot}: {rollback}");
                 process::exit(1);
             }
-            return Err(vm::HypervisorVmError::CreateUserMemory(e.into()));
+            return Err(vm::HypervisorVmError::CreateUserMemory {
+                slot,
+                guest_phys_addr,
+                size: memory_size as u64,
+                source: e.into(),
+            });
         }
         if let Some(fd) = guest_memfd {
             self.memory_slots.as_ref().unwrap().write().unwrap().insert(
@@ -1018,21 +1078,6 @@ impl vm::Vm for KvmVm {
                     guest_phys_addr,
                     memory_size: memory_size as u64,
                     userspace_addr: userspace_addr as usize as u64,
-                },
-            );
-        }
-        if log_dirty_pages {
-            // Keep track of the regions that need dirty pages log
-            self.dirty_log_slots.write().unwrap().insert(
-                region.slot,
-                KvmDirtyLogSlot {
-                    slot: region.slot,
-                    guest_phys_addr: region.guest_phys_addr,
-                    memory_size: region.memory_size,
-                    userspace_addr: region.userspace_addr,
-                    flags: region.flags,
-                    guest_memfd_offset: region.guest_memfd_offset,
-                    guest_memfd: region.guest_memfd,
                 },
             );
         }
@@ -1069,13 +1114,15 @@ impl vm::Vm for KvmVm {
         region.memory_size = 0;
         // SAFETY: Safe because guest regions are guaranteed not to overlap.
         unsafe {
-            self.fd
-                .set_user_memory_region2(region)
-                .map_err(|e| vm::HypervisorVmError::RemoveUserMemory(e.into()))?;
+            self.fd.set_user_memory_region2(region).map_err(|e| {
+                vm::HypervisorVmError::RemoveUserMemory {
+                    slot,
+                    guest_phys_addr,
+                    size: memory_size as u64,
+                    source: e.into(),
+                }
+            })?;
         }
-
-        // Remove the corresponding entry from "self.dirty_log_slots" if needed
-        self.dirty_log_slots.write().unwrap().remove(&region.slot);
 
         // Close the per-region guest_memfd if one was created for this slot
         if let Some(slots) = &self.memory_slots {
@@ -1198,8 +1245,16 @@ impl vm::Vm for KvmVm {
         state: &ClockState,
         mode: ClockRestoreMode,
     ) -> vm::Result<()> {
+        if mode == ClockRestoreMode::SnapshotRestore(SnapshotClockMode::Preserve) {
+            // KVM_SET_CLOCK adds elapsed wall time when KVM_CLOCK_REALTIME is set.
+            let mut data = kvm_clock_data::from(state.data);
+            data.flags &= !kvm_bindings::KVM_CLOCK_REALTIME;
+            return self.set_clock(&data.into());
+        }
         self.set_clock(&state.data)?;
-        if mode != ClockRestoreMode::SnapshotRestore || !state.data.has_realtime() {
+        if mode != ClockRestoreMode::SnapshotRestore(SnapshotClockMode::Advance)
+            || !state.data.has_realtime()
+        {
             return Ok(());
         }
         if let (Some(tsc), Some(vcpu)) = (state.tsc, vcpus.first()) {
@@ -1254,9 +1309,8 @@ impl vm::Vm for KvmVm {
         Ok(())
     }
 
-    /// Advance the guest virtual counter to current wall time before the vCPUs
-    /// resume. A no-op for a `SameHostResume` (the counter free-ran across the
-    /// pause); on `SnapshotRestore`/migration-receive it must catch up.
+    /// Same-host resume leaves the counter running. Restore or migration may
+    /// advance the guest wall clock.
     #[cfg(target_arch = "aarch64")]
     fn restore_clock(
         &self,
@@ -1264,9 +1318,9 @@ impl vm::Vm for KvmVm {
         saved: &ClockState,
         mode: ClockRestoreMode,
     ) -> vm::Result<()> {
-        if mode == ClockRestoreMode::SameHostResume {
+        let ClockRestoreMode::SnapshotRestore(clock_mode) = mode else {
             return Ok(());
-        }
+        };
         // KVM does not rescale the counter frequency across hosts (unlike x86
         // TSC), so a differing destination frequency would scale the elapsed
         // ticks incorrectly. Reject rather than corrupt the guest clock.
@@ -1277,13 +1331,19 @@ impl vm::Vm for KvmVm {
                 host: host_cntfrq,
             });
         }
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| vm::HypervisorVmError::RestoreTimerState(e.into()))?
-            .as_nanos() as u64;
-        let elapsed_ns = now_ns.saturating_sub(saved.host_realtime_ns);
-        let elapsed_ticks = (elapsed_ns as u128 * saved.cntfrq as u128 / NANOS_PER_SECOND) as u64;
-        let target = saved.cntvct.wrapping_add(elapsed_ticks);
+        let target = match clock_mode {
+            SnapshotClockMode::Preserve => saved.cntvct,
+            SnapshotClockMode::Advance => {
+                let now_ns = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|e| vm::HypervisorVmError::RestoreTimerState(e.into()))?
+                    .as_nanos() as u64;
+                let elapsed_ns = now_ns.saturating_sub(saved.host_realtime_ns);
+                let elapsed_ticks =
+                    (elapsed_ns as u128 * saved.cntfrq as u128 / NANOS_PER_SECOND) as u64;
+                saved.cntvct.wrapping_add(elapsed_ticks)
+            }
+        };
         // KVM shares the vtimer offset across the VM, so one write advances every vCPU.
         vcpus[0]
             .set_cntvct(target)
@@ -1302,54 +1362,28 @@ impl vm::Vm for KvmVm {
             .map_err(|e| vm::HypervisorVmError::CreatePassthroughDevice(e.into()))
     }
 
-    /// Start logging dirty pages
-    fn start_dirty_log(&self) -> vm::Result<()> {
-        let dirty_log_slots = self.dirty_log_slots.read().unwrap();
-        for s in dirty_log_slots.values() {
-            let region = kvm_userspace_memory_region2 {
-                slot: s.slot,
-                guest_phys_addr: s.guest_phys_addr,
-                memory_size: s.memory_size,
-                userspace_addr: s.userspace_addr,
-                flags: s.flags | KVM_MEM_LOG_DIRTY_PAGES,
-                guest_memfd: s.guest_memfd,
-                guest_memfd_offset: s.guest_memfd_offset,
-                ..Default::default()
-            };
-            // SAFETY: Safe because guest regions are guaranteed not to overlap.
-            unsafe {
-                self.fd
-                    .set_user_memory_region2(region)
-                    .map_err(|e| vm::HypervisorVmError::StartDirtyLog(e.into()))?;
-            }
-        }
-
-        Ok(())
+    unsafe fn start_dirty_log_region(
+        &self,
+        slot: u32,
+        base_gpa: u64,
+        memory_size: u64,
+        userspace_addr: *mut u8,
+    ) -> vm::Result<()> {
+        // SAFETY: The caller supplies a live slot registered for logging.
+        unsafe { self.set_dirty_log_region(slot, base_gpa, memory_size, userspace_addr, true) }
+            .map_err(|e| vm::HypervisorVmError::StartDirtyLog(e.into()))
     }
 
-    /// Stop logging dirty pages
-    fn stop_dirty_log(&self) -> vm::Result<()> {
-        let dirty_log_slots = self.dirty_log_slots.read().unwrap();
-        for s in dirty_log_slots.values() {
-            let region = kvm_userspace_memory_region2 {
-                slot: s.slot,
-                guest_phys_addr: s.guest_phys_addr,
-                memory_size: s.memory_size,
-                userspace_addr: s.userspace_addr,
-                flags: s.flags & !KVM_MEM_LOG_DIRTY_PAGES,
-                guest_memfd: s.guest_memfd,
-                guest_memfd_offset: s.guest_memfd_offset,
-                ..Default::default()
-            };
-            // SAFETY: Safe because guest regions are guaranteed not to overlap.
-            unsafe {
-                self.fd
-                    .set_user_memory_region2(region)
-                    .map_err(|e| vm::HypervisorVmError::StartDirtyLog(e.into()))?;
-            }
-        }
-
-        Ok(())
+    unsafe fn stop_dirty_log_region(
+        &self,
+        slot: u32,
+        base_gpa: u64,
+        memory_size: u64,
+        userspace_addr: *mut u8,
+    ) -> vm::Result<()> {
+        // SAFETY: The caller supplies a live slot registered for logging.
+        unsafe { self.set_dirty_log_region(slot, base_gpa, memory_size, userspace_addr, false) }
+            .map_err(|e| vm::HypervisorVmError::StopDirtyLog(e.into()))
     }
 
     /// Get dirty pages bitmap (one bit per page)
@@ -1395,13 +1429,56 @@ impl KvmHypervisor {
 /// Enum for KVM related error
 #[derive(Debug, Error)]
 pub enum KvmError {
-    #[error("Capability missing: {0:?}")]
+    #[error("{0:?} is not supported")]
     CapabilityMissing(Cap),
     #[cfg(feature = "sev_snp")]
     #[error(
         "Memory attributes {0:#b} do not include required private attribute ({KVM_MEMORY_ATTRIBUTE_PRIVATE:#b})"
     )]
     MemoryAttributePrivateMissing(u32),
+    #[error("Failed to open /dev/kvm")]
+    OpenKvm(#[source] kvm_ioctls::Error),
+    #[cfg(target_arch = "riscv64")]
+    #[error("Failed to enable RISC-V sstateen0")]
+    EnableSstateen0(#[source] kvm_ioctls::Error),
+    #[cfg(target_arch = "x86_64")]
+    #[error("KVM_CAP_XSAVE2 reports {size} bytes, less than the {min_size} bytes of kvm_xsave")]
+    Xsave2SizeTooSmall { size: i32, min_size: i32 },
+    #[cfg(target_arch = "x86_64")]
+    #[error("Failed to create CpuId")]
+    CreateCpuId(#[source] fam::Error),
+    #[cfg(target_arch = "x86_64")]
+    #[error("Invalid GVA {0:#x}")]
+    InvalidGva(u64),
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[error("Unexpected system event with type {event_type:#x}, flags {flags:#x?}")]
+    UnexpectedSystemEvent { event_type: u32, flags: Vec<u64> },
+    #[cfg(feature = "sev_snp")]
+    #[error("Cannot convert {num_pages} pages at {gpa:#x} without guest_memfd backing to private")]
+    ConvertToPrivateWithoutGuestMemfd { gpa: u64, num_pages: u64 },
+    #[cfg(feature = "sev_snp")]
+    #[error("Unknown memory fault exit flags {0:#x}")]
+    UnknownMemoryFaultFlags(u64),
+    #[error("Unexpected exit reason on vCPU run: {0}")]
+    UnexpectedExit(String),
+    #[cfg(target_arch = "aarch64")]
+    #[error("Unsupported register family")]
+    UnsupportedRegisterFamily,
+    #[cfg(feature = "sev_snp")]
+    #[error("KVM_SET_MSRS did not set EFER")]
+    SetEfer,
+    #[cfg(feature = "sev_snp")]
+    #[error(
+        "Failed to convert {size:#x} bytes at {gpa:#x} to {}",
+        if *.to_shared { "shared" } else { "private" }
+    )]
+    ConvertMemory {
+        gpa: u64,
+        size: u64,
+        to_shared: bool,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
 }
 
 pub type KvmResult<T> = result::Result<T, KvmError>;
@@ -1410,7 +1487,10 @@ impl KvmHypervisor {
     /// Create a hypervisor based on Kvm
     #[expect(clippy::new_ret_no_self)]
     pub fn new() -> hypervisor::Result<Arc<dyn hypervisor::Hypervisor>> {
-        let kvm_obj = Kvm::new().map_err(|e| hypervisor::HypervisorError::VmCreate(e.into()))?;
+        let kvm_obj = Kvm::new().map_err(|e| hypervisor::HypervisorError::HypervisorCreate {
+            backend: HypervisorType::Kvm,
+            source: KvmError::OpenKvm(e).into(),
+        })?;
         let api_version = kvm_obj.get_api_version();
 
         if api_version != kvm_bindings::KVM_API_VERSION as i32 {
@@ -1478,12 +1558,11 @@ impl hypervisor::Hypervisor for KvmHypervisor {
 
         #[cfg(target_arch = "x86_64")]
         {
-            vm_type = KVM_X86_DEFAULT_VM.into();
-
-            #[cfg(feature = "sev_snp")]
-            if _config.sev_snp_enabled {
-                vm_type = KVM_X86_SNP_VM.into();
-            }
+            vm_type = match _config.cvm {
+                None => KVM_X86_DEFAULT_VM.into(),
+                #[cfg(feature = "sev_snp")]
+                Some(CvmConfig::SevSnp { .. }) => KVM_X86_SNP_VM.into(),
+            };
         }
 
         loop {
@@ -1509,6 +1588,23 @@ impl hypervisor::Hypervisor for KvmHypervisor {
 
         #[cfg(target_arch = "x86_64")]
         {
+            if _config.nested {
+                if !fd.check_extension(Cap::NestedState) {
+                    return Err(hypervisor::HypervisorError::NestedStateNotSupported);
+                }
+                if fd.check_extension_raw(KVM_CAP_EXCEPTION_PAYLOAD as libc::c_ulong) <= 0 {
+                    return Err(hypervisor::HypervisorError::NestedExceptionPayloadNotSupported);
+                }
+
+                let cap = kvm_enable_cap {
+                    cap: KVM_CAP_EXCEPTION_PAYLOAD,
+                    args: [1, 0, 0, 0],
+                    ..Default::default()
+                };
+                fd.enable_cap(&cap)
+                    .map_err(|e| hypervisor::HypervisorError::EnableExceptionPayload(e.into()))?;
+            }
+
             let msr_list = self.get_msr_list()?;
             let num_msrs = msr_list.as_fam_struct_ref().nmsrs as usize;
             let mut msrs = vec![
@@ -1525,7 +1621,7 @@ impl hypervisor::Hypervisor for KvmHypervisor {
             #[allow(unused_mut)]
             let mut memory_slots = None;
             #[cfg(feature = "sev_snp")]
-            if _config.sev_snp_enabled {
+            if matches!(_config.cvm, Some(CvmConfig::SevSnp { .. })) {
                 check_required_sev_snp_extensions(&fd)
                     .map_err(|e| hypervisor::HypervisorError::CheckExtensions(e.into()))?;
                 memory_slots = Some(Arc::new(RwLock::new(HashMap::new())));
@@ -1533,8 +1629,7 @@ impl hypervisor::Hypervisor for KvmHypervisor {
 
             #[cfg(feature = "sev_snp")]
             let sev_fd = {
-                let sev_snp_enabled = vm_type == KVM_X86_SNP_VM as u64;
-                if sev_snp_enabled {
+                if let Some(CvmConfig::SevSnp { vmsa_features }) = _config.cvm {
                     let mask = self.kvm.check_extension_int(Cap::ExitHypercall);
                     if mask < 0 {
                         return Err(hypervisor::HypervisorError::CheckExitHypercall(
@@ -1549,9 +1644,9 @@ impl hypervisor::Hypervisor for KvmHypervisor {
                     fd.enable_cap(&cap)
                         .map_err(|e| hypervisor::HypervisorError::VmCreate(e.into()))?;
                     let sev_dev = x86_64::sev::SevFd::new("/dev/sev")
-                        .map_err(|e| hypervisor::HypervisorError::SevSnpCapabilities(e.into()))?;
+                        .map_err(|e| hypervisor::HypervisorError::OpenSevDevice(e.into()))?;
                     sev_dev
-                        .init2(&fd, _config.vmsa_features)
+                        .init2(&fd, vmsa_features)
                         .map_err(|e| hypervisor::HypervisorError::VmCreate(e.into()))?;
                     Some(sev_dev)
                 } else {
@@ -1562,7 +1657,6 @@ impl hypervisor::Hypervisor for KvmHypervisor {
             Ok(Arc::new(KvmVm {
                 fd: Arc::new(fd),
                 msrs,
-                dirty_log_slots: RwLock::new(HashMap::new()),
                 #[cfg(feature = "sev_snp")]
                 sev_fd,
                 #[cfg(feature = "sev_snp")]
@@ -1577,7 +1671,6 @@ impl hypervisor::Hypervisor for KvmHypervisor {
         {
             Ok(Arc::new(KvmVm {
                 fd: Arc::new(fd),
-                dirty_log_slots: RwLock::new(HashMap::new()),
                 memory_slots: None,
             }))
         }
@@ -1667,6 +1760,31 @@ impl hypervisor::Hypervisor for KvmHypervisor {
     }
 }
 
+#[derive(Error, Debug)]
+/// Enum for GPA range validation errors.
+pub enum GpaRangeValidationError {
+    /// Zero sized are illegal and cannot be validated.
+    #[error("Encountered a zero-sized range for {0:#x}")]
+    ZeroSizedRange(u64),
+    /// The provided GPA is not page-aligned.
+    #[error("GPA {0:#x} not page-aligned")]
+    GpaNotPageAligned(u64),
+    /// The calculated memory range size overflows 64 bit.
+    #[error("GPA range size overflows 64 bits: GPA: {gpa:#x} Num pages: {num_pages:#x}")]
+    RangeSizeOverflows { gpa: u64, num_pages: u64 },
+    /// The calculated memory range's end address overflows 64 bit.
+    #[error("GPA range end overflows 64 bits: GPA: {gpa:#x} Num pages: {num_pages:#x}")]
+    RangeEndOverflows { gpa: u64, num_pages: u64 },
+    /// The range mixes MMIO memory and guest RAM.
+    #[error(
+        "The GPA range mixes MMIO memory and guest RAM: GPA: {gpa:#x} Num pages: {num_pages:#x}"
+    )]
+    MmioAndRamMixed { gpa: u64, num_pages: u64 },
+    /// The hypervisor doesn't use a supported backend.
+    #[error("GPA range verification requires guest_memfd backend")]
+    UnsupportedMemoryBackend,
+}
+
 /// Vcpu struct for KVM
 pub struct KvmVcpu {
     fd: VcpuFd,
@@ -1691,13 +1809,26 @@ pub struct KvmVcpu {
 
 #[cfg(feature = "sev_snp")]
 impl KvmVcpu {
-    fn validate_gpa_range(&self, gpa: u64, num_pages: u64) -> cpu::Result<u64> {
-        if gpa.is_multiple_of(PAGE_SIZE_4K)
-            && let Some(size) = num_pages.checked_mul(PAGE_SIZE_4K)
-            && size != 0
-            && let Some(end) = gpa.checked_add(size)
-            && let Some(slots) = &self.memory_slots
-        {
+    /// Returns the range size in bytes if guest_memfd slots cover it fully. Returns None if no slot
+    /// overlaps the range. Rejects partial overlap.
+    fn validate_gpa_range(
+        &self,
+        gpa: u64,
+        num_pages: u64,
+    ) -> Result<Option<u64>, GpaRangeValidationError> {
+        if num_pages == 0 {
+            return Err(GpaRangeValidationError::ZeroSizedRange(gpa));
+        }
+        if !gpa.is_multiple_of(PAGE_SIZE_4K) {
+            return Err(GpaRangeValidationError::GpaNotPageAligned(gpa));
+        }
+        let size = num_pages
+            .checked_mul(PAGE_SIZE_4K)
+            .ok_or(GpaRangeValidationError::RangeSizeOverflows { gpa, num_pages })?;
+        let end = gpa
+            .checked_add(size)
+            .ok_or(GpaRangeValidationError::RangeEndOverflows { gpa, num_pages })?;
+        if let Some(slots) = &self.memory_slots {
             let slots = slots.read().unwrap();
             // Memory slots do not overlap, so their intersections must cover the range.
             let covered: u64 = slots
@@ -1708,13 +1839,14 @@ impl KvmVcpu {
                     end.saturating_sub(start)
                 })
                 .sum();
-            if covered == size {
-                return Ok(size);
+            match covered {
+                n if n == size => Ok(Some(size)),
+                0 => Ok(None),
+                _ => Err(GpaRangeValidationError::MmioAndRamMixed { gpa, num_pages }),
             }
+        } else {
+            Err(GpaRangeValidationError::UnsupportedMemoryBackend)
         }
-        Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-            "Invalid GPA range: address={gpa:#x}, pages={num_pages}"
-        )))
     }
 
     fn notify_memory_conversion_handler(
@@ -1726,7 +1858,13 @@ impl KvmVcpu {
         if let Some(handler) = self.memory_conversion_handler.get() {
             handler
                 .handle_conversion(gpa, size, to_shared)
-                .map_err(cpu::HypervisorCpuError::RunVcpu)?;
+                .map_err(|e| KvmError::ConvertMemory {
+                    gpa,
+                    size,
+                    to_shared,
+                    source: e,
+                })
+                .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()))?;
         }
         Ok(())
     }
@@ -2201,8 +2339,8 @@ impl cpu::Vcpu for KvmVcpu {
         let cpuid: Vec<kvm_bindings::kvm_cpuid_entry2> =
             cpuid.iter().map(|e| (*e).into()).collect();
         let kvm_cpuid = <CpuId>::from_entries(&cpuid)
-            .context("failed to create CpuId")
-            .map_err(cpu::HypervisorCpuError::SetCpuid)?;
+            .map_err(KvmError::CreateCpuId)
+            .map_err(|e| cpu::HypervisorCpuError::SetCpuid(e.into()))?;
 
         self.fd
             .set_cpuid2(&kvm_cpuid)
@@ -2313,9 +2451,9 @@ impl cpu::Vcpu for KvmVcpu {
             .map_err(|e| cpu::HypervisorCpuError::TranslateVirtualAddress(e.into()))?;
         // tr.valid is set if the GVA is mapped to valid GPA.
         match tr.valid {
-            0 => Err(cpu::HypervisorCpuError::TranslateVirtualAddress(anyhow!(
-                "Invalid GVA: {gva:#x}"
-            ))),
+            0 => Err(cpu::HypervisorCpuError::TranslateVirtualAddress(
+                KvmError::InvalidGva(gva).into(),
+            )),
             _ => Ok((tr.physical_address, 0)),
         }
     }
@@ -2367,9 +2505,13 @@ impl cpu::Vcpu for KvmVcpu {
                     } else if event_type == KVM_SYSTEM_EVENT_SHUTDOWN {
                         Ok(cpu::VmExit::Shutdown)
                     } else {
-                        Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                            "Unexpected system event with type 0x{event_type:x}, flags 0x{flags:x?}",
-                        )))
+                        Err(cpu::HypervisorCpuError::RunVcpu(
+                            KvmError::UnexpectedSystemEvent {
+                                event_type,
+                                flags: flags.to_vec(),
+                            }
+                            .into(),
+                        ))
                     }
                 }
 
@@ -2411,7 +2553,9 @@ impl cpu::Vcpu for KvmVcpu {
                             // bits[5-63] = zero
                             let attributes = hypercall.args[2];
                             // The hypercall page count is always in 4 KiB units.
-                            let size = self.validate_gpa_range(address, num_pages)?;
+                            let validated = self
+                                .validate_gpa_range(address, num_pages)
+                                .map_err(cpu::HypervisorCpuError::HcMapGpaRange)?;
                             // bit 4 = private attribute encoding
                             const PRIVATE_ENCODING_BITMASK: u64 = 0b10000;
                             debug!(
@@ -2423,6 +2567,19 @@ impl cpu::Vcpu for KvmVcpu {
                                 // the only attribute available is private, o/w 0
                                 // https://docs.kernel.org/virt/kvm/api.html#kvm-set-memory-attributes
                                 0u64
+                            };
+                            let Some(size) = validated else {
+                                // Converting a shared MMIO region to shared is a no-op, otherwise its illegal.
+                                if set_private_attr != 0 {
+                                    return Err(cpu::HypervisorCpuError::RunVcpu(
+                                        KvmError::ConvertToPrivateWithoutGuestMemfd {
+                                            gpa: address,
+                                            num_pages,
+                                        }
+                                        .into(),
+                                    ));
+                                }
+                                return Ok(cpu::VmExit::Ignore);
                             };
                             let mem_attributes = kvm_memory_attributes {
                                 address,
@@ -2447,7 +2604,6 @@ impl cpu::Vcpu for KvmVcpu {
                             if set_private_attr != 0 {
                                 Self::discard_shared_mapping(&self.memory_slots, address, size);
                             }
-
                             Ok(cpu::VmExit::Ignore)
                         }
                         _ => Ok(cpu::VmExit::Ignore),
@@ -2462,9 +2618,9 @@ impl cpu::Vcpu for KvmVcpu {
                         kvm_bindings::KVM_MEMORY_EXIT_FLAG_PRIVATE as u64;
 
                     if flags & !KVM_MEMORY_EXIT_FLAG_PRIVATE != 0 {
-                        return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                            "VcpuExit::MemoryFault: unknown flags {flags:#x}"
-                        )));
+                        return Err(cpu::HypervisorCpuError::RunVcpu(
+                            KvmError::UnknownMemoryFaultFlags(flags).into(),
+                        ));
                     }
 
                     let attributes = if flags & KVM_MEMORY_EXIT_FLAG_PRIVATE != 0 {
@@ -2497,16 +2653,14 @@ impl cpu::Vcpu for KvmVcpu {
                     Ok(cpu::VmExit::Ignore)
                 }
 
-                r => Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                    "Unexpected exit reason on vcpu run: {r:?}"
-                ))),
+                r => Err(cpu::HypervisorCpuError::RunVcpu(
+                    KvmError::UnexpectedExit(format!("{r:?}")).into(),
+                )),
             },
 
-            Err(ref e) => match e.errno() {
+            Err(e) => match e.errno() {
                 libc::EAGAIN | libc::EINTR => Ok(cpu::VmExit::Ignore),
-                _ => Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                    "VCPU error {e:?}"
-                ))),
+                _ => Err(cpu::HypervisorCpuError::RunVcpu(e.into())),
             },
         }
     }
@@ -2658,9 +2812,12 @@ impl cpu::Vcpu for KvmVcpu {
     #[cfg(target_arch = "aarch64")]
     fn set_pre_finalize_regs(&self, regs: &[ExtendedReg]) -> cpu::Result<()> {
         for reg in regs {
-            self.fd
-                .set_one_reg(reg.id, &reg.data)
-                .map_err(|e| cpu::HypervisorCpuError::SetExtendedRegister(e.into()))?;
+            self.fd.set_one_reg(reg.id, &reg.data).map_err(|e| {
+                cpu::HypervisorCpuError::SetExtendedRegister {
+                    id: reg.id,
+                    source: e.into(),
+                }
+            })?;
         }
         Ok(())
     }
@@ -2702,9 +2859,12 @@ impl cpu::Vcpu for KvmVcpu {
                     | KVM_REG_ARM64_SYSREG_CRM_MASK
                     | KVM_REG_ARM64_SYSREG_OP2_MASK)) as u64);
         let mut bytes = [0_u8; 8];
-        self.fd
-            .get_one_reg(id, &mut bytes)
-            .map_err(|e| cpu::HypervisorCpuError::GetSysRegister(e.into()))?;
+        self.fd.get_one_reg(id, &mut bytes).map_err(|e| {
+            cpu::HypervisorCpuError::GetSysRegister {
+                id,
+                source: e.into(),
+            }
+        })?;
         Ok(u64::from_le_bytes(bytes))
     }
 
@@ -2714,7 +2874,10 @@ impl cpu::Vcpu for KvmVcpu {
         let mut bytes = [0_u8; 8];
         self.fd
             .get_one_reg(KVM_REG_ARM_TIMER_CNT, &mut bytes)
-            .map_err(|e| cpu::HypervisorCpuError::GetSysRegister(e.into()))?;
+            .map_err(|e| cpu::HypervisorCpuError::GetSysRegister {
+                id: KVM_REG_ARM_TIMER_CNT,
+                source: e.into(),
+            })?;
         Ok(u64::from_le_bytes(bytes))
     }
 
@@ -2723,7 +2886,10 @@ impl cpu::Vcpu for KvmVcpu {
     fn set_cntvct(&self, val: u64) -> cpu::Result<()> {
         self.fd
             .set_one_reg(KVM_REG_ARM_TIMER_CNT, &val.to_le_bytes())
-            .map_err(|e| cpu::HypervisorCpuError::SetSysRegister(e.into()))?;
+            .map_err(|e| cpu::HypervisorCpuError::SetSysRegister {
+                id: KVM_REG_ARM_TIMER_CNT,
+                source: e.into(),
+            })?;
         Ok(())
     }
 
@@ -2733,9 +2899,12 @@ impl cpu::Vcpu for KvmVcpu {
         let freq_offset = offset_of!(kvm_riscv_timer, frequency);
         let id = riscv64_reg_id!(KVM_REG_RISCV_TIMER, freq_offset);
         let mut freq_bytes = [0u8; 8];
-        self.fd
-            .get_one_reg(id, &mut freq_bytes)
-            .map_err(|e| cpu::HypervisorCpuError::GetNonCoreRegister(e.into()))?;
+        self.fd.get_one_reg(id, &mut freq_bytes).map_err(|e| {
+            cpu::HypervisorCpuError::GetSysRegister {
+                id,
+                source: e.into(),
+            }
+        })?;
         Ok(u64::from_le_bytes(freq_bytes))
     }
 
@@ -2999,9 +3168,12 @@ impl cpu::Vcpu for KvmVcpu {
                 // Handled by get_regs() above.
             } else if is_system_register(regid) {
                 let mut bytes = [0_u8; 8];
-                self.fd
-                    .get_one_reg(regid, &mut bytes)
-                    .map_err(|e| cpu::HypervisorCpuError::GetSysRegister(e.into()))?;
+                self.fd.get_one_reg(regid, &mut bytes).map_err(|e| {
+                    cpu::HypervisorCpuError::GetSysRegister {
+                        id: regid,
+                        source: e.into(),
+                    }
+                })?;
                 sys_regs.push(kvm_bindings::kvm_one_reg {
                     id: regid,
                     addr: u64::from_le_bytes(bytes),
@@ -3009,9 +3181,12 @@ impl cpu::Vcpu for KvmVcpu {
             } else if is_sve_register(regid) {
                 let size = reg_size(regid);
                 let mut bytes = vec![0u8; size];
-                self.fd
-                    .get_one_reg(regid, &mut bytes)
-                    .map_err(|e| cpu::HypervisorCpuError::GetExtendedRegister(e.into()))?;
+                self.fd.get_one_reg(regid, &mut bytes).map_err(|e| {
+                    cpu::HypervisorCpuError::GetExtendedRegister {
+                        id: regid,
+                        source: e.into(),
+                    }
+                })?;
                 has_sve = true;
                 let reg = ExtendedReg {
                     id: regid,
@@ -3023,9 +3198,10 @@ impl cpu::Vcpu for KvmVcpu {
                     extended_regs.push(reg);
                 }
             } else {
-                return Err(cpu::HypervisorCpuError::GetExtendedRegister(anyhow!(
-                    "Unsupported register family: {regid:#x}"
-                )));
+                return Err(cpu::HypervisorCpuError::GetExtendedRegister {
+                    id: regid,
+                    source: KvmError::UnsupportedRegisterFamily.into(),
+                });
             }
         }
 
@@ -3080,9 +3256,12 @@ impl cpu::Vcpu for KvmVcpu {
         let indices = reg_list.as_slice();
         for index in indices.iter() {
             let mut bytes = [0_u8; 8];
-            self.fd
-                .get_one_reg(*index, &mut bytes)
-                .map_err(|e| cpu::HypervisorCpuError::GetSysRegister(e.into()))?;
+            self.fd.get_one_reg(*index, &mut bytes).map_err(|e| {
+                cpu::HypervisorCpuError::GetSysRegister {
+                    id: *index,
+                    source: e.into(),
+                }
+            })?;
             sys_regs.push(kvm_bindings::kvm_one_reg {
                 id: *index,
                 addr: u64::from_le_bytes(bytes),
@@ -3223,9 +3402,12 @@ impl cpu::Vcpu for KvmVcpu {
             .any(|r| is_sve_register(r.id));
         for reg in &state.extended_regs {
             has_sve |= is_sve_register(reg.id);
-            self.fd
-                .set_one_reg(reg.id, &reg.data)
-                .map_err(|e| cpu::HypervisorCpuError::SetExtendedRegister(e.into()))?;
+            self.fd.set_one_reg(reg.id, &reg.data).map_err(|e| {
+                cpu::HypervisorCpuError::SetExtendedRegister {
+                    id: reg.id,
+                    source: e.into(),
+                }
+            })?;
         }
         if !has_sve {
             self.set_fpsimd_regs(&state.core_regs)?;
@@ -3235,7 +3417,10 @@ impl cpu::Vcpu for KvmVcpu {
         for reg in &state.sys_regs {
             self.fd
                 .set_one_reg(reg.id, &reg.addr.to_le_bytes())
-                .map_err(|e| cpu::HypervisorCpuError::SetSysRegister(e.into()))?;
+                .map_err(|e| cpu::HypervisorCpuError::SetSysRegister {
+                    id: reg.id,
+                    source: e.into(),
+                })?;
         }
 
         self.set_mp_state(state.mp_state.into())?;
@@ -3253,7 +3438,10 @@ impl cpu::Vcpu for KvmVcpu {
         for reg in &state.non_core_regs {
             self.fd
                 .set_one_reg(reg.id, &reg.addr.to_le_bytes())
-                .map_err(|e| cpu::HypervisorCpuError::SetSysRegister(e.into()))?;
+                .map_err(|e| cpu::HypervisorCpuError::SetSysRegister {
+                    id: reg.id,
+                    source: e.into(),
+                })?;
         }
 
         self.set_mp_state(state.mp_state.into())?;
@@ -3447,17 +3635,13 @@ impl cpu::Vcpu for KvmVcpu {
             .idtr
             .limit
             .try_into()
-            .map_err(|e: num::TryFromIntError| {
-                cpu::HypervisorCpuError::SetSpecialRegs(anyhow!(e))
-            })?;
+            .map_err(|e: num::TryFromIntError| cpu::HypervisorCpuError::SetSpecialRegs(e.into()))?;
         sregs.gdt.base = vmsa.gdtr.base;
         sregs.gdt.limit = vmsa
             .gdtr
             .limit
             .try_into()
-            .map_err(|e: num::TryFromIntError| {
-                cpu::HypervisorCpuError::SetSpecialRegs(anyhow!(e))
-            })?;
+            .map_err(|e: num::TryFromIntError| cpu::HypervisorCpuError::SetSpecialRegs(e.into()))?;
         self.fd
             .set_sregs(&sregs)
             .map_err(|e: kvm_ioctls::Error| cpu::HypervisorCpuError::SetSpecialRegs(e.into()))?;
@@ -3468,9 +3652,9 @@ impl cpu::Vcpu for KvmVcpu {
                 data: vmsa.efer,
             };
             if self.set_msrs(&[efer_entry])? != 1 {
-                return Err(cpu::HypervisorCpuError::SetMsrEntries(anyhow!(
-                    "KVM_SET_MSRS did not set EFER"
-                )));
+                return Err(cpu::HypervisorCpuError::SetMsrEntries(
+                    KvmError::SetEfer.into(),
+                ));
             }
         }
 
@@ -3694,7 +3878,7 @@ impl KvmVcpu {
     fn set_nested_state(&self, state: &KvmNestedStateBuffer) -> cpu::Result<()> {
         self.fd
             .set_nested_state(state)
-            .map_err(|e| cpu::HypervisorCpuError::GetNestedState(e.into()))
+            .map_err(|e| cpu::HypervisorCpuError::SetNestedState(e.into()))
     }
 }
 
@@ -3765,7 +3949,7 @@ mod tests {
                 .restore_clock(
                     &[self.vcpu.as_ref()],
                     state,
-                    ClockRestoreMode::SnapshotRestore,
+                    ClockRestoreMode::SnapshotRestore(SnapshotClockMode::Advance),
                 )
                 .unwrap();
         }
@@ -3786,6 +3970,26 @@ mod tests {
         assert_eq!(vcpu.tsc_offset().unwrap(), Some(target));
         vcpu.set_tsc_offset(offset).unwrap();
         assert_eq!(vcpu.tsc_offset().unwrap(), Some(offset));
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn test_restore_clock_preserve() {
+        let vm = TscDeadlineVm::new();
+        let state = vm.clock_state_with_gap(3600);
+        let deadline = vm.arm_deadline_after_secs(1800);
+        vm.vm
+            .restore_clock(
+                &[vm.vcpu.as_ref()],
+                &state,
+                ClockRestoreMode::SnapshotRestore(SnapshotClockMode::Preserve),
+            )
+            .unwrap();
+        let saved = kvm_clock_data::from(state.data).clock;
+        let restored = kvm_clock_data::from(vm.vm.get_clock().unwrap()).clock;
+        assert!((saved..saved + 1_800_000_000_000).contains(&restored));
+        assert!(vm.read_msr(msr_index::MSR_IA32_TSC) < deadline);
+        assert_eq!(vm.read_msr(msr_index::MSR_IA32_TSC_DEADLINE), deadline);
     }
 
     #[test]
@@ -3819,7 +4023,7 @@ mod tests {
             [
                 (0, 0x1000, 0x2000),
                 (1, 0x3000, 0x1000),
-                (2, 0x5000, 0x1000),
+                (2, 0x5000, 0x2000),
             ]
             .into_iter()
             .map(|(id, guest_phys_addr, memory_size)| {
@@ -3855,24 +4059,55 @@ mod tests {
             memory_conversion_handler: Arc::new(OnceLock::new()),
         };
 
-        assert_eq!(vcpu.validate_gpa_range(0x1000, 1).unwrap(), 0x1000);
-        assert_eq!(vcpu.validate_gpa_range(0x1000, 3).unwrap(), 0x3000);
-        assert_eq!(vcpu.validate_gpa_range(0x5000, 1).unwrap(), 0x1000);
-        for (gpa, pages) in [
-            (0, 1),
-            (0x1001, 1),
-            (0x1fff, 1),
-            (0x6000, 1),
-            (0x3000, 2),
-            (0x3000, 3),
-            (0x1000, 0),
-            (0x1000, u64::MAX / PAGE_SIZE_4K + 1),
-            (u64::MAX - PAGE_SIZE_4K + 1, 1),
-        ] {
-            vcpu.validate_gpa_range(gpa, pages).unwrap_err();
+        assert_eq!(vcpu.validate_gpa_range(0x0, 1).unwrap(), None);
+        assert_eq!(vcpu.validate_gpa_range(0x1000, 1).unwrap(), Some(0x1000));
+        assert_eq!(vcpu.validate_gpa_range(0x1000, 3).unwrap(), Some(0x3000));
+        assert_eq!(vcpu.validate_gpa_range(0x5000, 1).unwrap(), Some(0x1000));
+        assert_eq!(vcpu.validate_gpa_range(0x6000, 1).unwrap(), Some(0x1000));
+
+        for (gpa_input, num_pages_input) in [(0x6000, 2), (0x3000, 2), (0x3000, 3)] {
+            let result = vcpu.validate_gpa_range(gpa_input, num_pages_input);
+            assert!(
+                matches!(result, Err(GpaRangeValidationError::MmioAndRamMixed{gpa, num_pages}) if gpa == gpa_input && num_pages == num_pages_input),
+                "Got {result:?}, GPA {gpa_input:x?}, num_pages: {num_pages_input:x?}"
+            );
         }
+
+        for (gpa_input, num_pages_input) in [(0x1001, 1), (0x1fff, 1)] {
+            let result = vcpu.validate_gpa_range(gpa_input, num_pages_input);
+            assert!(
+                matches!(result, Err(GpaRangeValidationError::GpaNotPageAligned(gpa)) if gpa == gpa_input),
+                "Got {result:?}"
+            );
+        }
+
+        let result = vcpu.validate_gpa_range(0x1000, 0);
+        assert!(
+            matches!(result, Err(GpaRangeValidationError::ZeroSizedRange(gpa)) if gpa == 0x1000),
+            "Got {result:?}"
+        );
+
+        let result = vcpu.validate_gpa_range(0x1000, u64::MAX / PAGE_SIZE_4K + 1);
+        assert!(
+            matches!(result, Err(GpaRangeValidationError::RangeSizeOverflows { gpa, num_pages }) if gpa == 0x1000 && num_pages == u64::MAX / PAGE_SIZE_4K + 1),
+            "Got {result:?}"
+        );
+
+        let result = vcpu.validate_gpa_range(u64::MAX - PAGE_SIZE_4K + 1, 1);
+        assert!(
+            matches!(result, Err(GpaRangeValidationError::RangeEndOverflows { gpa, num_pages }) if gpa == u64::MAX - PAGE_SIZE_4K + 1 && num_pages == 1),
+            "Got {result:?}"
+        );
+
         vcpu.memory_slots = None;
-        vcpu.validate_gpa_range(0x1000, 1).unwrap_err();
+        let result = vcpu.validate_gpa_range(0x1000, 1);
+        assert!(
+            matches!(
+                result,
+                Err(GpaRangeValidationError::UnsupportedMemoryBackend)
+            ),
+            "Got {result:?}"
+        );
     }
 
     #[test]

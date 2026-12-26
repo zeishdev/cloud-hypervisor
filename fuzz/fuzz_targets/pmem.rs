@@ -18,7 +18,7 @@ use virtio_devices::{Pmem, VirtioDevice, VirtioInterrupt, VirtioInterruptType};
 use virtio_queue::{Queue, QueueT};
 use vm_allocator::{GuestMemory, GuestRegion};
 use vm_memory::guest_memory::FileOffset;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryAtomic, MmapRegion};
+use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, MmapRegion};
 use vm_migration::{Pausable, Snapshottable};
 use vm_virtio::{AccessPlatform, AccessType};
 use vmm_sys_util::eventfd::{EventFd, EFD_NONBLOCK};
@@ -50,6 +50,13 @@ struct ChainCase {
     status_flags: u16,
 }
 
+#[derive(Copy, Clone)]
+enum FlushBacking {
+    File,
+    FailFile,
+    None,
+}
+
 fuzz_target!(|bytes: &[u8]| -> Corpus {
     if bytes.is_empty() || bytes.len() > 4096 {
         return Corpus::Reject;
@@ -57,10 +64,11 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
 
     let mut cursor = FuzzCursor::new(bytes);
     let mut keep = false;
-    keep |= run_pmem_case(&mut cursor, false, false, false, false);
-    keep |= run_pmem_case(&mut cursor, false, true, false, false);
-    keep |= run_pmem_case(&mut cursor, true, true, false, false);
-    keep |= run_pmem_case(&mut cursor, false, true, true, true);
+    keep |= run_pmem_case(&mut cursor, false, false, FlushBacking::File, false);
+    keep |= run_pmem_case(&mut cursor, false, true, FlushBacking::File, false);
+    keep |= run_pmem_case(&mut cursor, true, true, FlushBacking::File, false);
+    keep |= run_pmem_case(&mut cursor, false, true, FlushBacking::FailFile, true);
+    keep |= run_pmem_case(&mut cursor, false, false, FlushBacking::None, false);
     keep |= run_restore_case(&mut cursor);
     keep |= run_bad_activate_case(&mut cursor);
 
@@ -75,13 +83,13 @@ fn run_pmem_case(
     cursor: &mut FuzzCursor<'_>,
     fail_interrupt: bool,
     enable_access_platform: bool,
-    fail_flush: bool,
+    flush_backing: FlushBacking,
     bad_used_ring: bool,
 ) -> bool {
     let constructor_access_platform = cursor.next_bool();
     let mut pmem = match create_dummy_pmem(
         enable_access_platform || constructor_access_platform,
-        fail_flush,
+        flush_backing,
     ) {
         Ok(pmem) => pmem,
         Err(_) => return false,
@@ -89,18 +97,17 @@ fn run_pmem_case(
 
     exercise_device_api(&mut pmem, cursor, enable_access_platform);
 
-    let mem = match GuestMemory::from_ranges(&[(GuestAddress(0), MEM_SIZE)]) {
-        Ok(mem) => mem,
+    let guest_memory = match GuestMemory::from_ranges(&[(GuestAddress(0), MEM_SIZE)]) {
+        Ok(guest_memory) => guest_memory,
         Err(_) => return false,
     };
 
     let chain_cases = build_chain_cases(cursor);
-    if !populate_queue(&mem, &chain_cases) {
+    if !populate_queue(&*guest_memory.memory(), &chain_cases) {
         return false;
     }
 
     let queue = setup_virt_queue(cursor.next_bool(), bad_used_ring);
-    let guest_memory = GuestMemoryAtomic::new(mem);
     let evt = match EventFd::new(0) {
         Ok(evt) => evt,
         Err(_) => return false,
@@ -124,6 +131,7 @@ fn run_pmem_case(
             interrupt_cb: Arc::new(HarnessInterrupt { fail_interrupt }),
             queues: vec![(0, queue, evt)],
             device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            restoring: false,
         })
         .is_err()
     {
@@ -138,7 +146,7 @@ fn run_pmem_case(
 }
 
 fn run_restore_case(cursor: &mut FuzzCursor<'_>) -> bool {
-    let mut source = match create_dummy_pmem(cursor.next_bool(), false) {
+    let mut source = match create_dummy_pmem(cursor.next_bool(), FlushBacking::File) {
         Ok(pmem) => pmem,
         Err(_) => return false,
     };
@@ -151,7 +159,7 @@ fn run_restore_case(cursor: &mut FuzzCursor<'_>) -> bool {
         Err(_) => return false,
     };
 
-    let (file, guest_addr, mapping) = match create_backing_file_and_mapping() {
+    let (file, mapping) = match create_backing_file_and_mapping() {
         Ok(parts) => parts,
         Err(_) => return false,
     };
@@ -160,11 +168,12 @@ fn run_restore_case(cursor: &mut FuzzCursor<'_>) -> bool {
         Err(_) => return false,
     };
 
+    let bar_backed = cursor.next_bool();
     let mut restored = match Pmem::new(
         "restored".to_owned(),
-        file,
-        guest_addr,
-        mapping,
+        Some(file),
+        mapping.into(),
+        bar_backed,
         true,
         SeccompAction::Allow,
         exit_evt,
@@ -174,6 +183,7 @@ fn run_restore_case(cursor: &mut FuzzCursor<'_>) -> bool {
         Err(_) => return false,
     };
 
+    assert_eq!(restored.get_shm_regions().is_some(), bar_backed);
     exercise_device_api(&mut restored, cursor, true);
     let _ = restored.pause();
     let _ = restored.resume();
@@ -184,7 +194,7 @@ fn run_restore_case(cursor: &mut FuzzCursor<'_>) -> bool {
 }
 
 fn run_bad_activate_case(cursor: &mut FuzzCursor<'_>) -> bool {
-    let mut pmem = match create_dummy_pmem(cursor.next_bool(), false) {
+    let mut pmem = match create_dummy_pmem(cursor.next_bool(), FlushBacking::File) {
         Ok(pmem) => pmem,
         Err(_) => return false,
     };
@@ -194,12 +204,13 @@ fn run_bad_activate_case(cursor: &mut FuzzCursor<'_>) -> bool {
     };
 
     pmem.activate(virtio_devices::ActivationContext {
-        mem: GuestMemoryAtomic::new(mem),
+        mem,
         interrupt_cb: Arc::new(HarnessInterrupt {
             fail_interrupt: false,
         }),
         queues: vec![],
         device_status: Arc::new(std::sync::atomic::AtomicU8::new(cursor.next_u8())),
+        restoring: false,
     })
     .is_err()
 }
@@ -328,7 +339,7 @@ fn build_chain_cases(cursor: &mut FuzzCursor<'_>) -> Vec<ChainCase> {
     ]
 }
 
-fn populate_queue(mem: &GuestMemory, chain_cases: &[ChainCase]) -> bool {
+fn populate_queue<M: GuestMemoryBackend>(mem: &M, chain_cases: &[ChainCase]) -> bool {
     if chain_cases.is_empty() || chain_cases.len() > (QUEUE_SIZE as usize / 2) {
         return false;
     }
@@ -395,7 +406,14 @@ fn populate_queue(mem: &GuestMemory, chain_cases: &[ChainCase]) -> bool {
     write_u16(mem, AVAIL_RING_ADDR + 2, chain_cases.len() as u16)
 }
 
-fn write_desc(mem: &GuestMemory, idx: u16, addr: u64, len: u32, flags: u16, next: u16) -> bool {
+fn write_desc<M: GuestMemoryBackend>(
+    mem: &M,
+    idx: u16,
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+) -> bool {
     let desc_addr = DESC_TABLE_ADDR + u64::from(idx) * 16;
     write_u64(mem, desc_addr, addr)
         && write_u32(mem, desc_addr + 8, len)
@@ -403,17 +421,17 @@ fn write_desc(mem: &GuestMemory, idx: u16, addr: u64, len: u32, flags: u16, next
         && write_u16(mem, desc_addr + 14, next)
 }
 
-fn write_u16(mem: &GuestMemory, addr: u64, value: u16) -> bool {
+fn write_u16<M: GuestMemoryBackend>(mem: &M, addr: u64, value: u16) -> bool {
     mem.write_slice(&value.to_le_bytes(), GuestAddress(addr))
         .is_ok()
 }
 
-fn write_u32(mem: &GuestMemory, addr: u64, value: u32) -> bool {
+fn write_u32<M: GuestMemoryBackend>(mem: &M, addr: u64, value: u32) -> bool {
     mem.write_slice(&value.to_le_bytes(), GuestAddress(addr))
         .is_ok()
 }
 
-fn write_u64(mem: &GuestMemory, addr: u64, value: u64) -> bool {
+fn write_u64<M: GuestMemoryBackend>(mem: &M, addr: u64, value: u64) -> bool {
     mem.write_slice(&value.to_le_bytes(), GuestAddress(addr))
         .is_ok()
 }
@@ -446,15 +464,6 @@ impl VirtioInterrupt for HarnessInterrupt {
             Ok(())
         }
     }
-
-    fn set_notifier(
-        &self,
-        _interrupt: u32,
-        _eventfd: Option<EventFd>,
-        _vm: &dyn hypervisor::Vm,
-    ) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
@@ -480,7 +489,7 @@ impl AccessPlatform for FuzzAccessPlatform {
     }
 }
 
-fn create_backing_file_and_mapping() -> io::Result<(File, GuestAddress, GuestRegion)> {
+fn create_backing_file_and_mapping() -> io::Result<(File, GuestRegion)> {
     let shm = memfd_create_with_size(&ffi::CString::new("fuzz").unwrap(), 0, PMEM_FILE_SIZE)?;
     let file: File = unsafe { File::from_raw_fd(shm) };
 
@@ -493,30 +502,34 @@ fn create_backing_file_and_mapping() -> io::Result<(File, GuestAddress, GuestReg
         MAP_NORESERVE | MAP_PRIVATE,
     )
     .map_err(|e| io::Error::other(format!("failed building mmap region: {e}")))?;
-    let guest_addr = GuestAddress(0);
-    let dummy_user_mapping = vm_memory::GuestRegionMmap::new(dummy_mmap_region, guest_addr)
+    let dummy_user_mapping = vm_memory::GuestRegionMmap::new(dummy_mmap_region, GuestAddress(0))
         .unwrap()
         .into();
 
-    Ok((file, guest_addr, dummy_user_mapping))
+    Ok((file, dummy_user_mapping))
 }
 
-fn create_dummy_pmem(access_platform_enabled: bool, fail_flush: bool) -> io::Result<Pmem> {
-    let (file, guest_addr, dummy_user_mapping) = create_backing_file_and_mapping()?;
-    let disk = if fail_flush {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/null")?
-    } else {
-        file
+fn create_dummy_pmem(
+    access_platform_enabled: bool,
+    flush_backing: FlushBacking,
+) -> io::Result<Pmem> {
+    let (file, dummy_user_mapping) = create_backing_file_and_mapping()?;
+    let disk = match flush_backing {
+        FlushBacking::File => Some(file),
+        FlushBacking::FailFile => Some(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")?,
+        ),
+        FlushBacking::None => None,
     };
 
     Pmem::new(
         "tmp".to_owned(),
         disk,
-        guest_addr,
-        dummy_user_mapping,
+        dummy_user_mapping.into(),
+        true,
         access_platform_enabled,
         SeccompAction::Allow,
         EventFd::new(EFD_NONBLOCK)?,

@@ -11,7 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::sync::mpsc::Sender;
-use std::{panic, result, thread};
+use std::{io, panic, result, thread};
 
 use log::{error, info};
 use micro_http::{
@@ -20,6 +20,7 @@ use micro_http::{
 use seccompiler::{SeccompAction, apply_filter};
 use serde_json::Error as SerdeError;
 use thiserror::Error;
+use util::{error_chain_messages, flatten_error_chain_to_string};
 use vm_migration::MigratableError;
 use vmm_sys_util::eventfd::EventFd;
 
@@ -40,8 +41,8 @@ use crate::device_manager::DeviceManagerError;
 use crate::external_fds::{ScmRightsError, UpdateFdsError};
 use crate::landlock::Landlock;
 use crate::locked_unix_listener::{LockedUnixListener, LockedUnixListenerError};
+use crate::memory_manager::Error as MemoryManagerError;
 use crate::seccomp_filters::{Thread, get_seccomp_filter};
-use crate::util::{error_chain_messages, flatten_error_chain_to_string};
 use crate::vm::Error as VmError;
 use crate::{Error as VmmError, Result};
 
@@ -67,16 +68,20 @@ pub enum HttpError {
     BadRequest,
 
     /// Undefined endpoints
-    #[error("Not Found")]
-    NotFound,
+    #[error("Unknown API endpoint {0:?}")]
+    NotFound(String),
 
     /// Too many requests
     #[error("Too Many Requests")]
     TooManyRequests,
 
-    /// Internal Server Error
-    #[error("Internal Server Error")]
-    InternalServerError,
+    /// Cannot duplicate the file descriptors passed with the request
+    #[error("Failed to duplicate request file descriptors")]
+    CloneRequestFiles(#[source] io::Error),
+
+    /// Cannot duplicate the API notifier
+    #[error("Failed to duplicate the API notifier")]
+    CloneApiNotifier(#[source] io::Error),
 
     /// Error from internal API
     #[error("Error from API")]
@@ -99,9 +104,11 @@ impl HttpError {
             | HttpError::BadRequest
             | HttpError::ScmRightsError(_)
             | HttpError::FdError(_) => StatusCode::BadRequest,
-            HttpError::NotFound => StatusCode::NotFound,
+            HttpError::NotFound(_) => StatusCode::NotFound,
             HttpError::TooManyRequests => StatusCode::TooManyRequests,
-            HttpError::InternalServerError => StatusCode::InternalServerError,
+            HttpError::CloneRequestFiles(_) | HttpError::CloneApiNotifier(_) => {
+                StatusCode::InternalServerError
+            }
             HttpError::ApiError(e) => api_error_status_code(e),
         }
     }
@@ -129,6 +136,7 @@ fn api_error_status_code(error: &ApiError) -> StatusCode {
         Some(
             VmError::VmMigrating
             | VmError::VmRestoring
+            | VmError::MemoryManager(MemoryManagerError::HotplugDuringRestore)
             | VmError::DeviceManager(DeviceManagerError::IdentifierNotUnique(_)),
         ) => StatusCode::Conflict,
         Some(VmError::ConfigValidation(e)) => match e {
@@ -180,8 +188,9 @@ pub trait EndpointHandler {
         api_sender: Sender<ApiRequest>,
     ) -> Response {
         // Obtain ownership independently of the borrowed HTTP request.
-        let Ok(files) = req.files.iter().map(File::try_clone).collect() else {
-            return error_response(HttpError::InternalServerError);
+        let files = match req.files.iter().map(File::try_clone).collect() {
+            Ok(files) => files,
+            Err(e) => return error_response(HttpError::CloneRequestFiles(e)),
         };
         let res = match req.method() {
             Method::Put => self.put_handler(api_notifier, api_sender, &req.body, files),
@@ -374,9 +383,9 @@ fn handle_http_request(
     let mut response = match HTTP_ROUTES.routes.get(&path) {
         Some(route) => match api_notifier.try_clone() {
             Ok(notifier) => route.handle_request(request, notifier, api_sender.clone()),
-            Err(_) => error_response(HttpError::InternalServerError),
+            Err(e) => error_response(HttpError::CloneApiNotifier(e)),
         },
-        None => error_response(HttpError::NotFound),
+        None => error_response(HttpError::NotFound(path)),
     };
 
     response.set_server("Cloud Hypervisor API");
@@ -412,10 +421,12 @@ fn start_http_thread(
             if !api_seccomp_filter.is_empty() {
                 apply_filter(&api_seccomp_filter)
                     .map_err(VmmError::ApplySeccompFilter)
-                    .map_err(|e| {
-                        error!("Error applying seccomp filter: {e:?}");
+                    .inspect_err(|e| {
+                        error!(
+                            "Error applying seccomp filter: {}",
+                            flatten_error_chain_to_string(e)
+                        );
                         exit_evt.write(1).ok();
-                        e
                     })?;
             }
 
@@ -424,10 +435,12 @@ fn start_http_thread(
                     .map_err(VmmError::CreateLandlock)?
                     .restrict_self()
                     .map_err(VmmError::ApplyLandlock)
-                    .map_err(|e| {
-                        error!("Error applying landlock to http-server thread: {e:?}");
+                    .inspect_err(|e| {
+                        error!(
+                            "Error applying landlock to http-server thread: {}",
+                            flatten_error_chain_to_string(e)
+                        );
                         exit_evt.write(1).ok();
-                        e
                     })?;
             }
 
@@ -479,13 +492,17 @@ pub fn start_http_path_thread(
 
     let locked_listener = LockedUnixListener::bind(&socket_path).map_err(|e| match e {
         LockedUnixListenerError::InUse(path) => VmmError::ApiSocketInUse(path),
-        LockedUnixListenerError::Io(e) => VmmError::CreateApiServerSocket(e),
+        LockedUnixListenerError::Io { path, source } => {
+            VmmError::CreateApiServerSocket { path, source }
+        }
     })?;
 
-    let server_fd = locked_listener
-        .as_fd()
-        .try_clone_to_owned()
-        .map_err(VmmError::CreateApiServerSocket)?;
+    let server_fd = locked_listener.as_fd().try_clone_to_owned().map_err(|e| {
+        VmmError::CreateApiServerSocket {
+            path: socket_path,
+            source: e,
+        }
+    })?;
 
     // SAFETY: Valid FD just duplicated
     let server = unsafe { HttpServer::new_from_fd(server_fd.into_raw_fd()) }
@@ -536,9 +553,8 @@ pub fn http_api_graceful_shutdown(http_handle: HttpApiHandle) -> Result<()> {
 mod tests {
     use std::io;
 
-    use anyhow::anyhow;
-
     use super::*;
+    use crate::MigrationConflictError;
 
     #[test]
     fn test_missing_target_maps_to_not_found() {
@@ -633,13 +649,13 @@ mod tests {
         );
         assert_eq!(
             api_error_status_code(&ApiError::VmSendMigration(MigratableError::Conflict(
-                anyhow!("A migration is already in progress")
+                MigrationConflictError::MigrationInProgress.into()
             ))),
             StatusCode::Conflict
         );
         assert_eq!(
             api_error_status_code(&ApiError::VmReceiveMigration(MigratableError::Conflict(
-                anyhow!("A VM already exists on this VMM")
+                MigrationConflictError::VmAlreadyExists.into()
             ))),
             StatusCode::Conflict
         );

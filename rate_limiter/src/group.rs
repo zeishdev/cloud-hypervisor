@@ -4,9 +4,9 @@
 // Copyright 2023 Crusoe Energy Systems LLC
 // SPDX-License-Identifier: Apache-2.0
 
-use core::panic::AssertUnwindSafe;
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::{io, panic, result, thread};
 
@@ -20,8 +20,14 @@ use crate::{RateLimiter, TokenBucket, TokenType};
 #[derive(Debug, Error)]
 pub enum Error {
     /// Cannot create thread
-    #[error("Error spawning rate-limiter thread {0}")]
-    ThreadSpawn(#[source] io::Error),
+    #[error("Error spawning rate-limiter thread for group {id}")]
+    ThreadSpawn {
+        /// ID of the rate limit group.
+        id: String,
+        /// Error returned by the thread spawn.
+        #[source]
+        source: io::Error,
+    },
 
     /// Cannot create epoll context.
     #[error("Error creating epoll context")]
@@ -255,7 +261,7 @@ impl RateLimiterGroup {
                 match res {
                     Ok(res) => {
                         if let Err(e) = res {
-                            error!("Error running rate-limit-group worker: {e:?}");
+                            error!("Error running rate-limit-group worker: {e}");
                             exit_evt.write(1).unwrap();
                         }
                     }
@@ -266,7 +272,10 @@ impl RateLimiterGroup {
                 }
             })
             .map(|thread| self.epoll_thread.insert(thread))
-            .map_err(Error::ThreadSpawn)?;
+            .map_err(|e| Error::ThreadSpawn {
+                id: self.inner.id.clone(),
+                source: e,
+            })?;
 
         Ok(())
     }

@@ -9,23 +9,23 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{io, result};
 
-use anyhow::anyhow;
 use event_monitor::event;
 use log::{error, info, warn};
 use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Address, ByteValued, Bytes, GuestAddressSpace, GuestMemoryAtomic, guest_memory};
+use vm_memory::{Address, Bytes, GuestAddressSpace, guest_memory};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
-use vm_virtio::AccessPlatform;
-use vm_virtio::checked_descriptor::DescriptorChainExt;
+use vm_virtio::checked_descriptor::{CheckedDescriptorError, DescriptorChainExt};
+use vm_virtio::{AccessPlatform, AccessType};
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
 use super::{
     ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError, EpollHelperHandler,
-    Error as DeviceError, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice,
-    VirtioDeviceType,
+    Error as DeviceError, FeatureResult, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1,
+    VirtioCommon, VirtioDevice, VirtioDeviceType,
 };
 use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
@@ -59,40 +59,31 @@ const VIRTIO_RTC_SMEAR_UNSPECIFIED: u8 = 0;
 const NUM_CLOCKS: u16 = 1;
 
 /// Request header: 8 bytes
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioRtcReqHead {
     msg_type: u16,
     reserved: [u8; 6],
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioRtcReqHead {}
-
 /// Response header: 8 bytes
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioRtcRespHead {
     status: u8,
     reserved: [u8; 7],
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioRtcRespHead {}
-
 /// Request body for READ and CLOCK_CAP (after head): 8 bytes
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioRtcReqClockBody {
     clock_id: u16,
     reserved: [u8; 6],
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioRtcReqClockBody {}
-
 /// Request body for CROSS_CAP (after head): 8 bytes
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioRtcReqCrossCapBody {
     clock_id: u16,
@@ -100,11 +91,8 @@ struct VirtioRtcReqCrossCapBody {
     reserved: [u8; 5],
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioRtcReqCrossCapBody {}
-
 /// CFG response: head (8) + num_clocks (2) + reserved (6) = 16 bytes
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioRtcRespCfg {
     head: VirtioRtcRespHead,
@@ -112,11 +100,8 @@ struct VirtioRtcRespCfg {
     reserved: [u8; 6],
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioRtcRespCfg {}
-
 /// CLOCK_CAP response: head (8) + type (1) + leap_second_smearing (1) + flags (1) + reserved (5) = 16 bytes
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioRtcRespClockCap {
     head: VirtioRtcRespHead,
@@ -126,31 +111,22 @@ struct VirtioRtcRespClockCap {
     reserved: [u8; 5],
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioRtcRespClockCap {}
-
 /// READ response: head (8) + clock_reading (8) = 16 bytes
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioRtcRespRead {
     head: VirtioRtcRespHead,
     clock_reading: u64,
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioRtcRespRead {}
-
 /// CROSS_CAP response: head (8) + flags (1) + reserved (7) = 16 bytes
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioRtcRespCrossCap {
     head: VirtioRtcRespHead,
     flags: u8,
     reserved: [u8; 7],
 }
-
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioRtcRespCrossCap {}
 
 /// Parsed request from guest.
 enum VirtioRtcRequest {
@@ -176,17 +152,23 @@ enum Error {
     #[error("Descriptor chain too short")]
     DescriptorChainTooShort,
     #[error("Invalid descriptor")]
-    InvalidDescriptor,
+    InvalidDescriptor(#[source] CheckedDescriptorError),
+    #[error("Descriptor too short")]
+    DescriptorTooShort,
     #[error("Failed to read request from guest memory")]
     GuestMemoryRead(#[source] guest_memory::Error),
     #[error("Failed to write to guest memory")]
     GuestMemoryWrite(#[source] guest_memory::Error),
     #[error("Failed adding used index")]
     QueueAddUsed(#[source] virtio_queue::Error),
+    #[error("Failed to get queue event")]
+    ReadQueueEvent(#[source] io::Error),
+    #[error("Failed to signal used queue")]
+    SignalUsedQueue(#[source] DeviceError),
 }
 
 struct RtcEpollHandler {
-    mem: GuestMemoryAtomic<GuestMemory>,
+    mem: GuestMemory,
     queue: Queue,
     interrupt_cb: Arc<dyn VirtioInterrupt>,
     queue_evt: EventFd,
@@ -232,26 +214,28 @@ impl RtcEpollHandler {
         M::Target: vm_memory::GuestMemoryBackend,
     {
         let req_desc = desc_chain
-            .next_checked(access_platform)
-            .map_err(|addr| Error::GuestMemoryRead(guest_memory::Error::InvalidGuestAddress(addr)))?
+            .next_checked(access_platform, AccessType::Read)
+            .map_err(Error::InvalidDescriptor)?
             .ok_or(Error::DescriptorChainTooShort)?;
         let req_len = req_desc.len();
 
-        // The request descriptor must be readable by the device.
-        if req_desc.is_write_only() || req_len < size_of::<VirtioRtcReqHead>() as u32 {
-            return Err(Error::InvalidDescriptor);
+        if req_len < size_of::<VirtioRtcReqHead>() as u32 {
+            return Err(Error::DescriptorTooShort);
         }
 
         // Read the request header
-        let req_head: VirtioRtcReqHead = desc_chain
+        let mut req_head = VirtioRtcReqHead::new_zeroed();
+        desc_chain
             .memory()
-            .read_obj(req_desc.addr())
+            .read_slice(req_head.as_mut_bytes(), req_desc.addr())
             .map_err(Error::GuestMemoryRead)?;
 
         let body_addr = req_desc
             .addr()
             .checked_add(size_of::<VirtioRtcReqHead>() as u64)
-            .ok_or(Error::InvalidDescriptor)?;
+            .ok_or_else(|| {
+                Error::GuestMemoryRead(guest_memory::Error::InvalidGuestAddress(req_desc.addr()))
+            })?;
 
         // Parse the full request based on msg_type
         let request = match req_head.msg_type {
@@ -262,9 +246,10 @@ impl RtcEpollHandler {
                 {
                     VirtioRtcRequest::Invalid
                 } else {
-                    let body: VirtioRtcReqClockBody = desc_chain
+                    let mut body = VirtioRtcReqClockBody::new_zeroed();
+                    desc_chain
                         .memory()
-                        .read_obj(body_addr)
+                        .read_slice(body.as_mut_bytes(), body_addr)
                         .map_err(Error::GuestMemoryRead)?;
                     VirtioRtcRequest::ClockCap {
                         clock_id: body.clock_id,
@@ -277,9 +262,10 @@ impl RtcEpollHandler {
                 {
                     VirtioRtcRequest::Invalid
                 } else {
-                    let body: VirtioRtcReqClockBody = desc_chain
+                    let mut body = VirtioRtcReqClockBody::new_zeroed();
+                    desc_chain
                         .memory()
-                        .read_obj(body_addr)
+                        .read_slice(body.as_mut_bytes(), body_addr)
                         .map_err(Error::GuestMemoryRead)?;
                     VirtioRtcRequest::Read {
                         clock_id: body.clock_id,
@@ -292,9 +278,10 @@ impl RtcEpollHandler {
                 {
                     VirtioRtcRequest::Invalid
                 } else {
-                    let body: VirtioRtcReqCrossCapBody = desc_chain
+                    let mut body = VirtioRtcReqCrossCapBody::new_zeroed();
+                    desc_chain
                         .memory()
-                        .read_obj(body_addr)
+                        .read_slice(body.as_mut_bytes(), body_addr)
                         .map_err(Error::GuestMemoryRead)?;
                     VirtioRtcRequest::CrossCap {
                         clock_id: body.clock_id,
@@ -308,16 +295,9 @@ impl RtcEpollHandler {
         let response = Self::handle_request(&request);
 
         let resp_desc = desc_chain
-            .next_checked(access_platform)
-            .map_err(|addr| {
-                Error::GuestMemoryWrite(guest_memory::Error::InvalidGuestAddress(addr))
-            })?
+            .next_checked(access_platform, AccessType::Write)
+            .map_err(Error::InvalidDescriptor)?
             .ok_or(Error::DescriptorChainTooShort)?;
-
-        // The response descriptor must be writable by the device.
-        if !resp_desc.is_write_only() {
-            return Err(Error::InvalidDescriptor);
-        }
 
         let resp_len = match &response {
             VirtioRtcResponse::Cfg(_) => size_of::<VirtioRtcRespCfg>() as u32,
@@ -337,43 +317,43 @@ impl RtcEpollHandler {
                 };
                 desc_chain
                     .memory()
-                    .write_obj(einval, resp_desc.addr())
+                    .write_slice(einval.as_bytes(), resp_desc.addr())
                     .map_err(Error::GuestMemoryWrite)?;
                 return Ok(size_of::<VirtioRtcRespHead>() as u32);
             }
-            return Err(Error::InvalidDescriptor);
+            return Err(Error::DescriptorTooShort);
         }
 
         match &response {
             VirtioRtcResponse::Cfg(resp) => {
                 desc_chain
                     .memory()
-                    .write_obj(*resp, resp_desc.addr())
+                    .write_slice((*resp).as_bytes(), resp_desc.addr())
                     .map_err(Error::GuestMemoryWrite)?;
             }
             VirtioRtcResponse::ClockCap(resp) => {
                 desc_chain
                     .memory()
-                    .write_obj(*resp, resp_desc.addr())
+                    .write_slice((*resp).as_bytes(), resp_desc.addr())
                     .map_err(Error::GuestMemoryWrite)?;
             }
             VirtioRtcResponse::Read(resp) => {
                 desc_chain
                     .memory()
-                    .write_obj(*resp, resp_desc.addr())
+                    .write_slice((*resp).as_bytes(), resp_desc.addr())
                     .map_err(Error::GuestMemoryWrite)?;
             }
             VirtioRtcResponse::CrossCap(resp) => {
                 desc_chain
                     .memory()
-                    .write_obj(*resp, resp_desc.addr())
+                    .write_slice((*resp).as_bytes(), resp_desc.addr())
                     .map_err(Error::GuestMemoryWrite)?;
             }
             VirtioRtcResponse::Error(resp) => {
                 warn!("virtio-rtc: responding with error status {}", resp.status);
                 desc_chain
                     .memory()
-                    .write_obj(*resp, resp_desc.addr())
+                    .write_slice((*resp).as_bytes(), resp_desc.addr())
                     .map_err(Error::GuestMemoryWrite)?;
             }
         }
@@ -483,7 +463,7 @@ impl RtcEpollHandler {
         self.interrupt_cb
             .trigger(VirtioInterruptType::Queue(0))
             .map_err(|e| {
-                error!("Failed to signal used queue: {e:?}");
+                error!("Failed to signal used queue: {e}");
                 DeviceError::FailedSignalingUsedQueue(e)
             })
     }
@@ -506,22 +486,21 @@ impl EpollHelperHandler for RtcEpollHandler {
         let ev_type = event.data as u16;
         match ev_type {
             QUEUE_AVAIL_EVENT => {
-                self.queue_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to get queue event: {e:?}"))
-                })?;
-                let needs_notification = self.process_queue().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to process queue : {e:?}"))
-                })?;
+                self.queue_evt
+                    .read()
+                    .map_err(Error::ReadQueueEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
+                let needs_notification = self
+                    .process_queue()
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
                 if needs_notification {
-                    self.signal_used_queue().map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!("Failed to signal used queue: {e:?}"))
-                    })?;
+                    self.signal_used_queue()
+                        .map_err(Error::SignalUsedQueue)
+                        .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                 }
             }
             _ => {
-                return Err(EpollHelperError::HandleEvent(anyhow!(
-                    "Unexpected event: {ev_type}"
-                )));
+                return Err(EpollHelperError::UnexpectedEvent(ev_type));
             }
         }
         Ok(())
@@ -613,12 +592,17 @@ impl VirtioDevice for Rtc {
         self.common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.common.check_features()
+    }
+
     fn activate(&mut self, context: ActivationContext) -> ActivateResult {
         let ActivationContext {
             mem,
             interrupt_cb,
             mut queues,
             device_status,
+            ..
         } = context;
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
         let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
@@ -632,7 +616,7 @@ impl VirtioDevice for Rtc {
             queue_evt,
             kill_evt,
             pause_evt,
-            access_platform: self.common.access_platform.clone(),
+            access_platform: self.common.access_platform(),
         };
 
         self.common.spawn_worker(

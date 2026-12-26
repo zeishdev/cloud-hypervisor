@@ -14,22 +14,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use std::{ptr, result};
 
-use anyhow::anyhow;
 use event_monitor::event;
 use log::{error, info};
 use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestAddressSpace, GuestMemoryAtomic, guest_memory};
+use vm_memory::{Bytes, GuestAddressSpace, guest_memory};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
-use vm_virtio::checked_descriptor::DescriptorChainExt;
+use vm_virtio::checked_descriptor::{CheckedDescriptorError, QueueExt};
+use vm_virtio::{AccessPlatform, AccessType};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::{
     ActivateError, ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError,
-    EpollHelperHandler, Error as DeviceError, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1,
-    VirtioCommon, VirtioDevice, VirtioDeviceType,
+    EpollHelperHandler, Error as DeviceError, FeatureResult, VIRTIO_F_ACCESS_PLATFORM,
+    VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice, VirtioDeviceType,
 };
 use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
@@ -60,13 +60,23 @@ enum Error {
     #[error("Failed adding used index")]
     QueueAddUsed(#[source] virtio_queue::Error),
     #[error("Invalid descriptor")]
-    InvalidDescriptor,
+    InvalidDescriptor(#[source] CheckedDescriptorError),
     #[error("Failed to write to guest memory")]
     GuestMemoryWrite(#[source] guest_memory::Error),
+    #[error("Failed to get queue event")]
+    ReadQueueEvent(#[source] io::Error),
+    #[error("Failed to signal used queue")]
+    SignalUsedQueue(#[source] DeviceError),
+    #[error("Error reading from timer fd")]
+    ReadTimer(#[source] io::Error),
+    #[error("Error clearing timer")]
+    ClearTimer(#[source] io::Error),
+    #[error("Error setting timer")]
+    SetTimer(#[source] io::Error),
 }
 
 struct WatchdogEpollHandler {
-    mem: GuestMemoryAtomic<GuestMemory>,
+    mem: GuestMemory,
     queue: Queue,
     interrupt_cb: Arc<dyn VirtioInterrupt>,
     queue_evt: EventFd,
@@ -75,6 +85,7 @@ struct WatchdogEpollHandler {
     timer: File,
     last_ping_time: Arc<Mutex<Option<Instant>>>,
     reset_evt: EventFd,
+    access_platform: Option<Arc<dyn AccessPlatform>>,
 }
 
 impl WatchdogEpollHandler {
@@ -83,16 +94,15 @@ impl WatchdogEpollHandler {
     fn process_queue(&mut self) -> result::Result<bool, Error> {
         let queue = &mut self.queue;
         let mut used_descs = false;
-        while let Some(mut desc_chain) = queue.pop_descriptor_chain(self.mem.memory()) {
-            let mut descs = desc_chain.checked_iter(None);
-            let desc = descs
+        while let Some(mut desc_chain) = queue.pop_checked_chain(
+            self.mem.memory(),
+            self.access_platform.as_deref(),
+            AccessType::Write,
+        ) {
+            let desc = desc_chain
                 .next()
                 .ok_or(Error::DescriptorChainTooShort)?
-                .map_err(|_| Error::InvalidDescriptor)?;
-
-            if !desc.is_write_only() || desc.is_empty() {
-                return Err(Error::InvalidDescriptor);
-            }
+                .map_err(Error::InvalidDescriptor)?;
 
             desc_chain
                 .memory()
@@ -122,7 +132,7 @@ impl WatchdogEpollHandler {
         self.interrupt_cb
             .trigger(VirtioInterruptType::Queue(0))
             .map_err(|e| {
-                error!("Failed to signal used queue: {e:?}");
+                error!("Failed to signal used queue: {e}");
                 DeviceError::FailedSignalingUsedQueue(e)
             })
     }
@@ -146,26 +156,28 @@ impl EpollHelperHandler for WatchdogEpollHandler {
         let ev_type = event.data as u16;
         match ev_type {
             QUEUE_AVAIL_EVENT => {
-                self.queue_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to get queue event: {e:?}"))
-                })?;
+                self.queue_evt
+                    .read()
+                    .map_err(Error::ReadQueueEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
 
-                let needs_notification = self.process_queue().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to process queue : {e:?}"))
-                })?;
+                let needs_notification = self
+                    .process_queue()
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
                 if needs_notification {
-                    self.signal_used_queue().map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!("Failed to signal used queue: {e:?}"))
-                    })?;
+                    self.signal_used_queue()
+                        .map_err(Error::SignalUsedQueue)
+                        .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                 }
             }
             TIMER_EXPIRED_EVENT => {
                 // When reading from the timerfd you get 8 bytes indicating
                 // the number of times this event has elapsed since the last read.
                 let mut buf = vec![0; 8];
-                self.timer.read_exact(&mut buf).map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Error reading from timer fd: {e:}"))
-                })?;
+                self.timer
+                    .read_exact(&mut buf)
+                    .map_err(Error::ReadTimer)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
 
                 if let Some(last_ping_time) = self.last_ping_time.lock().unwrap().as_ref() {
                     let now = Instant::now();
@@ -177,9 +189,7 @@ impl EpollHelperHandler for WatchdogEpollHandler {
                 }
             }
             _ => {
-                return Err(EpollHelperError::HandleEvent(anyhow!(
-                    "Unexpected event: {ev_type}"
-                )));
+                return Err(EpollHelperError::UnexpectedEvent(ev_type));
             }
         }
         Ok(())
@@ -361,25 +371,30 @@ impl VirtioDevice for Watchdog {
         self.common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.common.check_features()
+    }
+
     fn activate(&mut self, context: ActivationContext) -> ActivateResult {
         let ActivationContext {
             mem,
             interrupt_cb,
             mut queues,
             device_status,
+            ..
         } = context;
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
         let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
 
-        let reset_evt = self.reset_evt.try_clone().map_err(|e| {
-            error!("Failed to clone reset_evt eventfd: {e}");
-            ActivateError::BadActivate
-        })?;
+        let reset_evt = self
+            .reset_evt
+            .try_clone()
+            .map_err(ActivateError::CloneEventFd)?;
 
-        let timer = self.timer.try_clone().map_err(|e| {
-            error!("Failed to clone timer fd: {e}");
-            ActivateError::BadActivate
-        })?;
+        let timer = self
+            .timer
+            .try_clone()
+            .map_err(ActivateError::CloneTimerFd)?;
 
         let (_, queue, queue_evt) = queues.remove(0);
 
@@ -393,6 +408,7 @@ impl VirtioDevice for Watchdog {
             timer,
             last_ping_time: Arc::clone(&self.last_ping_time),
             reset_evt,
+            access_platform: self.common.access_platform(),
         };
 
         self.common.spawn_worker(
@@ -413,13 +429,22 @@ impl VirtioDevice for Watchdog {
         self.common.reset();
         event!("virtio-device", "reset", "id", &self.id);
     }
+
+    fn set_access_platform(&mut self, access_platform: Arc<dyn AccessPlatform>) {
+        self.common.set_access_platform(access_platform);
+    }
+
+    fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
+        self.common.access_platform()
+    }
 }
 
 impl Pausable for Watchdog {
     fn pause(&mut self) -> result::Result<(), MigratableError> {
         info!("Watchdog paused - disabling timer");
         timerfd_setup(&self.timer, 0)
-            .map_err(|e| MigratableError::Pause(anyhow!("Error clearing timer: {e:?}")))?;
+            .map_err(Error::ClearTimer)
+            .map_err(|e| MigratableError::Pause(e.into()))?;
         self.common.pause()
     }
 
@@ -436,7 +461,9 @@ impl Pausable for Watchdog {
             };
             #[cfg(not(fuzzing))]
             let setup = timerfd_setup(&self.timer, WATCHDOG_TIMER_INTERVAL);
-            setup.map_err(|e| MigratableError::Resume(anyhow!("Error setting timer: {e:?}")))?;
+            setup
+                .map_err(Error::SetTimer)
+                .map_err(|e| MigratableError::Resume(e.into()))?;
         }
         self.common.resume()
     }

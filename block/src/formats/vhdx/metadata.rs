@@ -66,6 +66,10 @@ pub enum VhdxMetadataError {
     InvalidBlockSize,
     #[error("Invalid disk size {0}")]
     InvalidDiskSize(u64),
+    #[error(
+        "Virtual disk size of {size} bytes is not a multiple of the {sector_size} byte logical sector size"
+    )]
+    MisalignedDiskSize { size: u64, sector_size: u32 },
     #[error("Invalid metadata entry count")]
     InvalidEntryCount,
     #[error("Invalid logical sector size")]
@@ -82,7 +86,7 @@ pub enum VhdxMetadataError {
     InvalidValue,
     #[error("Not all required metadata found")]
     MissingMetadata,
-    #[error("Failed to read metadata headers {0}")]
+    #[error("Failed to read metadata headers")]
     ReadMetadata(#[source] io::Error),
     #[error("Reserved region has non-zero value")]
     ReservedIsNonZero,
@@ -133,7 +137,7 @@ impl DiskSpec {
 
             let presence = if metadata_entry.item_id == METADATA_FILE_PARAMETER {
                 let item = metadata_entry.read_item::<8>(f, metadata_region.file_offset)?;
-                disk_spec.block_size = u32::from_le_bytes(item[0..4].try_into().unwrap());
+                disk_spec.block_size = u32::from_le_bytes(*item[0..4].as_array().unwrap());
 
                 // MUST be at least 1 MiB and not greater than 256 MiB
                 if disk_spec.block_size < BLOCK_SIZE_MIN || disk_spec.block_size > BLOCK_SIZE_MAX {
@@ -145,7 +149,7 @@ impl DiskSpec {
                     return Err(VhdxMetadataError::InvalidBlockSize);
                 }
 
-                let bits = u32::from_le_bytes(item[4..8].try_into().unwrap());
+                let bits = u32::from_le_bytes(*item[4..8].as_array().unwrap());
                 disk_spec.has_parent = bits & BLOCK_HAS_PARENT != 0;
 
                 METADATA_FILE_PARAMETER_PRESENT
@@ -207,7 +211,10 @@ impl DiskSpec {
         if ((metadata_presence & METADATA_LOGICAL_SECTOR_SIZE_PRESENT) != 0)
             && (disk_spec.virtual_disk_size % disk_spec.logical_sector_size as u64 != 0)
         {
-            return Err(VhdxMetadataError::InvalidBlockSize);
+            return Err(VhdxMetadataError::MisalignedDiskSize {
+                size: disk_spec.virtual_disk_size,
+                sector_size: disk_spec.logical_sector_size,
+            });
         }
 
         disk_spec.sectors_per_block =

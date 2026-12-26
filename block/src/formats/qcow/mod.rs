@@ -107,8 +107,13 @@ impl QcowDisk {
         let raw_file = AlignedFile::new(file, direct_io);
         let (inner, backing_file, sparse) = parse_qcow(raw_file, max_nesting_depth, sparse)
             .map_err(|e| {
+                // Without backing files, the nesting depth is 0 and any
+                // backing file of the image overflows it.
                 let e = if !backing_files && matches!(e.kind(), BlockErrorKind::Overflow) {
-                    e.with_kind(BlockErrorKind::UnsupportedFeature)
+                    BlockError::new(
+                        BlockErrorKind::UnsupportedFeature,
+                        Error::BackingFilesDisabled,
+                    )
                 } else {
                     e
                 };
@@ -302,6 +307,10 @@ impl disk_file::SparseCapable for QcowDisk {
     fn supports_sparse_operations(&self) -> bool {
         true
     }
+
+    fn punch_hole_zeroes_data(&self) -> bool {
+        true
+    }
 }
 
 impl disk_file::Resizable for QcowDisk {
@@ -377,13 +386,200 @@ impl disk_file::AsyncDiskFile for QcowDisk {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::FileExt;
 
+    use virtio_bindings::virtio_blk::{VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_OUT};
+    use vmm_sys_util::tempdir::TempDir;
+
+    use super::header::DEFAULT_CLUSTER_BITS;
+    use super::test_util::read_u64_at;
+    use super::util::{L1_TABLE_OFFSET_MASK, l2_entry_is_compressed};
     use super::*;
+    use crate::ImageType as DiskImageType;
     use crate::async_io::AsyncIo;
     use crate::disk_file::{AsyncDiskFile, DiskSize, PhysicalSize};
+    use crate::factory::{DiskOpenOptions, open_disk};
+    use crate::test_util::shared::QemuImgCommand;
+    use crate::test_util::{execute_virtio_blk_request, read_disk_data};
 
     const TEST_SIZE: u64 = 0x5566_7788;
+    const CLUSTER_SIZE: usize = 1 << DEFAULT_CLUSTER_BITS;
+    const DISK_SIZE: usize = 3 * CLUSTER_SIZE;
+
+    fn assert_compression_round_trip(compression: &str) {
+        let dir = TempDir::new().unwrap();
+        let raw = dir.as_path().join("source.raw");
+        let image = dir.as_path().join("disk.qcow2");
+        let expected = round_trip_data();
+        fs::write(&raw, &expected).unwrap();
+        QemuImgCommand::new()
+            .convert(
+                "raw",
+                "qcow2",
+                &format!("cluster_size={CLUSTER_SIZE},compression_type={compression}"),
+            )
+            .args(&["-c", raw.to_str().unwrap(), image.to_str().unwrap()])
+            .run("Failed to create compressed QCOW2 fixture");
+        assert_compressed_clusters(&image);
+        assert_qcow2_round_trip(&image, expected, false);
+    }
+
+    fn round_trip_data() -> Vec<u8> {
+        (0..DISK_SIZE).map(|offset| (offset % 251) as u8).collect()
+    }
+
+    fn assert_compressed_clusters(image: &Path) {
+        let fixture = File::open(image).unwrap();
+        let header =
+            QcowHeader::new(&AlignedFile::new(fixture.try_clone().unwrap(), false)).unwrap();
+        let l2_offset = read_u64_at(&fixture, header.l1_table_offset) & L1_TABLE_OFFSET_MASK;
+        for cluster in 0..DISK_SIZE / CLUSTER_SIZE {
+            let entry = read_u64_at(&fixture, l2_offset + (cluster * size_of::<u64>()) as u64);
+            assert!(
+                l2_entry_is_compressed(entry),
+                "Cluster {cluster} is not compressed"
+            );
+        }
+    }
+
+    fn assert_qcow2_round_trip(image: &Path, mut expected: Vec<u8>, backing_files: bool) {
+        const DATA_ADDRESS: GuestAddress = GuestAddress(0x10000);
+        const WRITE_SIZE: usize = 8192;
+        const WRITE_OFFSET: usize = CLUSTER_SIZE - WRITE_SIZE / 2;
+
+        let options = DiskOpenOptions {
+            path: image,
+            readonly: false,
+            direct: false,
+            sparse: true,
+            backing_files,
+            disable_io_uring: false,
+            disable_aio: false,
+        };
+        let mem_size = DATA_ADDRESS.0 as usize + DISK_SIZE;
+        let mem =
+            Arc::new(GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), mem_size)]).unwrap());
+        let disk = open_disk(&options, DiskImageType::Qcow2).unwrap();
+        assert_eq!(disk.logical_size().unwrap(), DISK_SIZE as u64);
+        let mut io = disk.create_async_io(1).unwrap();
+        assert_eq!(
+            read_disk_data(io.as_mut(), &mem, DATA_ADDRESS, DISK_SIZE),
+            expected
+        );
+
+        let payload = &mut expected[WRITE_OFFSET..WRITE_OFFSET + WRITE_SIZE];
+        payload.fill(0xa5);
+        mem.write_slice(payload, DATA_ADDRESS).unwrap();
+        execute_virtio_blk_request(
+            io.as_mut(),
+            &mem,
+            VIRTIO_BLK_T_OUT,
+            WRITE_OFFSET as u64,
+            (DATA_ADDRESS, WRITE_SIZE),
+            DISK_SIZE as u64,
+            2,
+        );
+        execute_virtio_blk_request(
+            io.as_mut(),
+            &mem,
+            VIRTIO_BLK_T_FLUSH,
+            0,
+            (DATA_ADDRESS, 0),
+            DISK_SIZE as u64,
+            3,
+        );
+        drop(io);
+        drop(disk);
+
+        let disk = open_disk(&options, DiskImageType::Qcow2).unwrap();
+        let mut io = disk.create_async_io(1).unwrap();
+        assert_eq!(
+            read_disk_data(io.as_mut(), &mem, DATA_ADDRESS, DISK_SIZE),
+            expected
+        );
+        drop(io);
+        drop(disk);
+
+        assert!(!dirty_bit_is_set(&File::open(image).unwrap()));
+        let image_path = image.to_str().unwrap();
+        QemuImgCommand::new()
+            .check(image_path)
+            .run("QCOW2 fixture failed its consistency check");
+        let readback = image.with_file_name("readback.raw");
+        QemuImgCommand::new()
+            .convert("qcow2", "raw", "")
+            .args(&[image_path, readback.to_str().unwrap()])
+            .run("Failed to read QCOW2 fixture with qemu-img");
+        assert_eq!(fs::read(readback).unwrap(), expected);
+    }
+
+    #[test]
+    fn qcow2_zlib_compression_round_trip() {
+        assert_compression_round_trip("zlib");
+    }
+
+    #[test]
+    fn qcow2_zstd_compression_round_trip() {
+        assert_compression_round_trip("zstd");
+    }
+
+    fn assert_backing_round_trip(format: &str, compressed: bool) {
+        let dir = TempDir::new().unwrap();
+        let raw = dir.as_path().join("source.raw");
+        let expected = round_trip_data();
+        fs::write(&raw, &expected).unwrap();
+        let backing = if format == "raw" {
+            raw
+        } else {
+            let backing = dir.as_path().join("backing.qcow2");
+            let mut options = format!("cluster_size={CLUSTER_SIZE}");
+            if compressed {
+                options.push_str(",compression_type=zstd");
+            }
+            let mut command = QemuImgCommand::new();
+            command.convert("raw", format, &options);
+            if compressed {
+                command.args(&["-c"]);
+            }
+            command
+                .args(&[raw.to_str().unwrap(), backing.to_str().unwrap()])
+                .run("Failed to create QCOW2 backing fixture");
+            if compressed {
+                assert_compressed_clusters(&backing);
+            }
+            backing
+        };
+        let original = fs::read(&backing).unwrap();
+        let image = dir.as_path().join("overlay.qcow2");
+        QemuImgCommand::new()
+            .create("qcow2", &format!("cluster_size={CLUSTER_SIZE}"))
+            .args(&[
+                "-b",
+                backing.to_str().unwrap(),
+                "-F",
+                format,
+                image.to_str().unwrap(),
+            ])
+            .run("Failed to create QCOW2 overlay fixture");
+        assert_qcow2_round_trip(&image, expected, true);
+        assert_eq!(fs::read(backing).unwrap(), original);
+    }
+
+    #[test]
+    fn qcow2_raw_backing_round_trip() {
+        assert_backing_round_trip("raw", false);
+    }
+
+    #[test]
+    fn qcow2_uncompressed_backing_round_trip() {
+        assert_backing_round_trip("qcow2", false);
+    }
+
+    #[test]
+    fn qcow2_zstd_backing_round_trip() {
+        assert_backing_round_trip("qcow2", true);
+    }
 
     fn make_qcow_file() -> File {
         QcowTempDisk::new(TEST_SIZE, None, false, true, false)

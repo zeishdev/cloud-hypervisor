@@ -22,7 +22,7 @@ use virtio_devices::{
 };
 use virtio_queue::{Queue, QueueT};
 use vm_allocator::GuestMemory;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryAtomic};
+use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend};
 use vm_migration::{Migratable, Pausable, Snapshottable};
 use vm_virtio::{AccessPlatform, AccessType};
 use vmm::EpollContext;
@@ -465,8 +465,8 @@ fn build_ctrl_queue_layout(queue_bytes: &mut [u8]) {
     set_avail_idx(queue_bytes, CTRL_QUEUE_INDEX, 5);
 }
 
-fn write_ctrl_plane(
-    mem: &GuestMemory,
+fn write_ctrl_plane<M: GuestMemoryBackend>(
+    mem: &M,
     input: &mut FuzzCursor,
     announce_mode: CtrlAnnounceMode,
 ) -> bool {
@@ -724,13 +724,14 @@ fn run_stateful_activation(
         set_avail_idx(&mut queue_bytes, RX_QUEUE_INDEX, rx_avail_idx);
     }
 
-    let mem = match GuestMemory::from_ranges(&[
+    let guest_memory = match GuestMemory::from_ranges(&[
         (GuestAddress(0), MEM_SIZE),
         (GuestAddress(BASE_VIRT_QUEUE_ADDR), queue_bytes.len()),
     ]) {
-        Ok(mem) => mem,
+        Ok(guest_memory) => guest_memory,
         Err(_) => return,
     };
+    let mem = guest_memory.memory();
     if mem
         .write_slice(&queue_bytes, GuestAddress(BASE_VIRT_QUEUE_ADDR))
         .is_err()
@@ -762,11 +763,10 @@ fn run_stateful_activation(
         return;
     }
 
-    if !write_ctrl_plane(&mem, input, announce_mode) {
+    if !write_ctrl_plane(&*mem, input, announce_mode) {
         return;
     }
 
-    let guest_memory = GuestMemoryAtomic::new(mem);
     let mut queues = setup_virt_queues(BASE_VIRT_QUEUE_ADDR, input.next_bool());
 
     let input_queue = queues.remove(0);
@@ -859,6 +859,7 @@ fn run_stateful_activation(
         }),
         queues: active_queues,
         device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        restoring: false,
     });
 
     if activation.is_ok() {
@@ -924,18 +925,19 @@ fn exercise_bad_activate(guest_mac_addr: net_util::MacAddr) {
     let queue = Queue::new(QUEUE_SIZE).unwrap();
     let queue_evt = EventFd::new(EFD_NONBLOCK).unwrap();
     let _ = net.activate(virtio_devices::ActivationContext {
-        mem: GuestMemoryAtomic::new(mem),
+        mem,
         interrupt_cb: Arc::new(FuzzVirtioInterrupt {
             fault: InterruptFault::None,
         }),
         queues: vec![(0, queue, queue_evt)],
         device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        restoring: false,
     });
     VirtioDevice::reset(&mut net);
 }
 
-fn write_desc_to_mem(
-    mem: &GuestMemory,
+fn write_desc_to_mem<M: GuestMemoryBackend>(
+    mem: &M,
     table_addr: u64,
     desc_index: u16,
     addr: u64,
@@ -979,7 +981,7 @@ fn new_direct_ctrl_handler(
     );
 
     Some(NetCtrlEpollHandler {
-        mem: GuestMemoryAtomic::new(mem),
+        mem,
         kill_evt: EventFd::new(EFD_NONBLOCK).ok()?,
         pause_evt: EventFd::new(EFD_NONBLOCK).ok()?,
         ctrl_q: net_util::CtrlQueue::new(
@@ -1115,8 +1117,9 @@ fn exercise_ctrl_needs_notification_error() {
         Err(_) => return,
     };
 
+    let map = mem.memory();
     if !write_desc_to_mem(
-        &mem,
+        &*map,
         DIRECT_DESC_TABLE_ADDR,
         0,
         CTRL_HDR0_ADDR,
@@ -1124,7 +1127,7 @@ fn exercise_ctrl_needs_notification_error() {
         VRING_DESC_F_NEXT,
         1,
     ) || !write_desc_to_mem(
-        &mem,
+        &*map,
         DIRECT_DESC_TABLE_ADDR,
         1,
         CTRL_STATUS0_ADDR,
@@ -1135,28 +1138,28 @@ fn exercise_ctrl_needs_notification_error() {
         return;
     }
 
-    if mem
+    if map
         .write_slice(
             &[VIRTIO_NET_CTRL_ANNOUNCE, VIRTIO_NET_CTRL_ANNOUNCE_ACK],
             GuestAddress(CTRL_HDR0_ADDR),
         )
         .is_err()
-        || mem
+        || map
             .write_obj(0xff_u8, GuestAddress(CTRL_STATUS0_ADDR))
             .is_err()
-        || mem
+        || map
             .write_obj(0_u16, GuestAddress(DIRECT_AVAIL_RING_ADDR))
             .is_err()
-        || mem
+        || map
             .write_obj(1_u16, GuestAddress(DIRECT_AVAIL_RING_ADDR + 2))
             .is_err()
-        || mem
+        || map
             .write_obj(0_u16, GuestAddress(DIRECT_AVAIL_RING_ADDR + 4))
             .is_err()
-        || mem
+        || map
             .write_obj(0_u16, GuestAddress(DIRECT_USED_RING_ADDR))
             .is_err()
-        || mem
+        || map
             .write_obj(0_u16, GuestAddress(DIRECT_USED_RING_ADDR + 2))
             .is_err()
     {
@@ -1265,6 +1268,7 @@ fn exercise_bad_tap_activation(guest_mac_addr: net_util::MacAddr, rx_avail_idx: 
         Err(_) => return,
     };
     if mem
+        .memory()
         .write_slice(&queue_bytes, GuestAddress(BASE_VIRT_QUEUE_ADDR))
         .is_err()
     {
@@ -1283,12 +1287,13 @@ fn exercise_bad_tap_activation(guest_mac_addr: net_util::MacAddr, rx_avail_idx: 
 
     let _ = input_queue_evt.write(1);
     let activation = net.activate(virtio_devices::ActivationContext {
-        mem: GuestMemoryAtomic::new(mem),
+        mem,
         interrupt_cb: Arc::new(FuzzVirtioInterrupt {
             fault: InterruptFault::None,
         }),
         queues: vec![(0, input_queue, input_evt), (1, output_queue, output_evt)],
         device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        restoring: false,
     });
     if activation.is_ok() {
         net.wait_for_epoll_threads();
@@ -1380,12 +1385,13 @@ fn exercise_bad_queue_activation(guest_mac_addr: net_util::MacAddr, bad_avail_ri
     let input_evt = EventFd::new(EFD_NONBLOCK).unwrap();
     let output_evt = EventFd::new(EFD_NONBLOCK).unwrap();
     let activation = net.activate(virtio_devices::ActivationContext {
-        mem: GuestMemoryAtomic::new(mem),
+        mem,
         interrupt_cb: Arc::new(FuzzVirtioInterrupt {
             fault: InterruptFault::None,
         }),
         queues: vec![(0, input_queue, input_evt), (1, output_queue, output_evt)],
         device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        restoring: false,
     });
     if activation.is_ok() {
         net.wait_for_epoll_threads();
@@ -1761,15 +1767,6 @@ impl VirtioInterrupt for FuzzVirtioInterrupt {
         ) {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
-        Ok(())
-    }
-
-    fn set_notifier(
-        &self,
-        _interrupt: u32,
-        _eventfd: Option<EventFd>,
-        _vm: &dyn hypervisor::Vm,
-    ) -> std::io::Result<()> {
         Ok(())
     }
 }

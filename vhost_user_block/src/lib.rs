@@ -25,18 +25,19 @@ use libc::EFD_NONBLOCK;
 use log::{debug, error, info, warn};
 use option_parser::{OptionParser, OptionParserError, Toggle};
 use thiserror::Error;
-use vhost::vhost_user::Listener;
 use vhost::vhost_user::message::*;
+use vhost::vhost_user::{Error as VhostUserError, Listener};
 use vhost_user_backend::bitmap::BitmapMmapRegion;
 use vhost_user_backend::{VhostUserBackendMut, VhostUserDaemon, VringRwLock, VringState, VringT};
 use virtio_bindings::virtio_blk::*;
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use virtio_queue::QueueT;
-use vm_memory::{ByteValued, Bytes, GuestAddressSpace, GuestMemoryAtomic};
+use vm_memory::{Bytes, GuestAddressSpace, GuestMemoryAtomic};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::event::{EventConsumer, EventNotifier};
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::IntoBytes;
 
 type GuestMemoryMmap = vm_memory::GuestMemoryMmap<BitmapMmapRegion>;
 
@@ -66,17 +67,49 @@ enum Error {
     #[error("Failed to handle unknown event")]
     HandleEventUnknownEvent,
     /// Failed to open the disk image
-    #[error("Failed to open the disk image")]
-    OpenImage(#[source] io::Error),
+    #[error("Failed to open the disk image {path:?}")]
+    OpenImage {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
     /// No path provided
     #[error("No path provided")]
     PathParameterMissing,
     /// Failed to query the disk image size
-    #[error("Failed to query the disk image size")]
-    QueryImageSize(#[source] io::Error),
+    #[error("Failed to query the size of the disk image {path:?}")]
+    QueryImageSize {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
     /// No socket provided
     #[error("No socket provided")]
     SocketParameterMissing,
+}
+
+/// Errors that prevent the backend from starting.
+#[derive(Error, Debug)]
+enum StartError {
+    #[error("Failed parsing parameters")]
+    ParseParameters(#[source] Error),
+    #[error("Failed to create vhost-user-block backend")]
+    CreateBackend(#[source] Error),
+    #[error("Failed to listen on vhost-user-block socket {path:?}")]
+    Listen {
+        path: String,
+        #[source]
+        source: VhostUserError,
+    },
+    // vhost_user_backend::Error does not implement std::error::Error, but
+    // its Display output already includes the inner error.
+    #[error("Failed to create vhost-user-block daemon: {0}")]
+    CreateDaemon(vhost_user_backend::Error),
+    #[error("Failed to start daemon for vhost-user-block on socket {path:?}: {error}")]
+    StartDaemon {
+        path: String,
+        error: vhost_user_backend::Error,
+    },
 }
 
 pub const SYNTAX: &str = "vhost-user-block backend parameters \
@@ -147,9 +180,12 @@ impl VhostUserBlkThread {
                         Err(e) => (e.status(), 1),
                     };
 
-                    if let Err(e) = desc_chain.memory().write_obj(status, status_addr) {
+                    if let Err(e) = desc_chain
+                        .memory()
+                        .write_slice(status.as_bytes(), status_addr)
+                    {
                         warn!(
-                            "vhost-user-blk: failed to write status to 0x{:x}: {e:?}",
+                            "vhost-user-blk: failed to write status to 0x{:x}: {e}",
                             status_addr.0
                         );
                         0
@@ -159,14 +195,14 @@ impl VhostUserBlkThread {
                 }
                 (Ok(_), None) => unreachable!("parse() returns the status address with a request"),
                 (Err(err), status_addr) => {
-                    error!("failed to parse available descriptor chain: {err:?}");
+                    error!("failed to parse available descriptor chain: {err}");
                     if let Some(status_addr) = status_addr
                         && let Err(e) = desc_chain
                             .memory()
-                            .write_obj(VIRTIO_BLK_S_IOERR as u8, status_addr)
+                            .write_slice((VIRTIO_BLK_S_IOERR as u8).as_bytes(), status_addr)
                     {
                         info!(
-                            "vhost-user-blk: failed to write status to 0x{:x}: {e:?}",
+                            "vhost-user-blk: failed to write status to 0x{:x}: {e}",
                             status_addr.0
                         );
                     }
@@ -179,7 +215,7 @@ impl VhostUserBlkThread {
                     .get_queue_mut()
                     .add_used(desc_chain.memory(), desc_chain.head_index(), len)
             {
-                error!("vhost-user-blk: add_used failed: {e:?}");
+                error!("vhost-user-blk: add_used failed: {e}");
                 // Stop processing this batch — the queue is in a bad state.
                 break;
             }
@@ -200,7 +236,7 @@ impl VhostUserBlkThread {
                     false
                 }
                 Err(e) => {
-                    error!("vhost-user-blk: needs_notification failed: {e:?}");
+                    error!("vhost-user-blk: needs_notification failed: {e}");
                     // Just signal — the guest can re-check.
                     true
                 }
@@ -211,7 +247,7 @@ impl VhostUserBlkThread {
         };
 
         if needs_signalling && let Err(e) = vring.signal_used_queue() {
-            error!("vhost-user-blk: signal_used_queue failed: {e:?}");
+            error!("vhost-user-blk: signal_used_queue failed: {e}");
         }
 
         used_descs
@@ -246,14 +282,20 @@ impl VhostUserBlkBackend {
         if direct {
             options.custom_flags(libc::O_DIRECT);
         }
-        let image: File = options.open(image_path).map_err(Error::OpenImage)?;
+        let image: File = options.open(image_path).map_err(|e| Error::OpenImage {
+            path: image_path.to_owned(),
+            source: e,
+        })?;
         let raw_img = AlignedFile::new(image, direct);
 
         let serial = build_serial(None, &PathBuf::from(&image_path));
         let image = Arc::new(Mutex::new(raw_img));
 
         let nsectors = query_device_size(image.lock().unwrap().file())
-            .map_err(Error::QueryImageSize)?
+            .map_err(|e| Error::QueryImageSize {
+                path: image_path.to_owned(),
+                source: e,
+            })?
             .0
             / SECTOR_SIZE;
         let config = VirtioBlockConfig {
@@ -408,7 +450,7 @@ impl VhostUserBackendMut for VhostUserBlkBackend {
                             .get_queue_mut()
                             .enable_notification(self.mem.memory().deref())
                         {
-                            error!("vhost-user-blk: enable_notification failed: {e:?}");
+                            error!("vhost-user-blk: enable_notification failed: {e}");
                             break;
                         }
                         if !thread.process_queue(&mut vring) {
@@ -429,7 +471,7 @@ impl VhostUserBackendMut for VhostUserBlkBackend {
     fn get_config(&self, offset: u32, size: u32) -> Vec<u8> {
         let subset = self
             .config
-            .as_slice()
+            .as_bytes()
             .get(offset as usize..(offset + size) as usize);
 
         if let Some(subset) = subset {
@@ -441,7 +483,7 @@ impl VhostUserBackendMut for VhostUserBlkBackend {
     }
 
     fn set_config(&mut self, offset: u32, data: &[u8]) -> result::Result<(), io::Error> {
-        let config_slice = self.config.as_mut_slice();
+        let config_slice = self.config.as_mut_bytes();
         let data_len = data.len() as u32;
         let config_len = config_slice.len() as u32;
         let end = offset
@@ -556,17 +598,19 @@ impl VhostUserBlkBackendConfig {
 }
 
 pub fn start_block_backend(backend_command: &str) {
-    let backend_config = match VhostUserBlkBackendConfig::parse(backend_command) {
-        Ok(config) => config,
-        Err(e) => {
-            println!("Failed parsing parameters {e:?}");
-            process::exit(1);
-        }
-    };
+    if let Err(e) = run_block_backend(backend_command) {
+        util::cli_print_error_chain(&e, "vhost_user_block", |_, _, _| None);
+        process::exit(1);
+    }
+}
+
+fn run_block_backend(backend_command: &str) -> result::Result<(), StartError> {
+    let backend_config =
+        VhostUserBlkBackendConfig::parse(backend_command).map_err(StartError::ParseParameters)?;
 
     let mem = GuestMemoryAtomic::new(GuestMemoryMmap::new());
 
-    let blk_backend = match VhostUserBlkBackend::new(
+    let blk_backend = VhostUserBlkBackend::new(
         &backend_config.path,
         backend_config.num_queues,
         backend_config.readonly,
@@ -574,48 +618,40 @@ pub fn start_block_backend(backend_command: &str) {
         backend_config.poll_queue,
         backend_config.queue_size,
         mem.clone(),
-    ) {
-        Ok(backend) => Arc::new(RwLock::new(backend)),
-        Err(e) => {
-            error!("Failed to create vhost-user-block backend: {e:?}");
-            process::exit(1);
-        }
-    };
+    )
+    .map_err(StartError::CreateBackend)?;
+    let blk_backend = Arc::new(RwLock::new(blk_backend));
 
     debug!("blk_backend is created!\n");
 
-    let mut listener = match Listener::new(&backend_config.socket, true) {
-        Ok(listener) => listener,
-        Err(e) => {
-            error!("Failed to listen on vhost-user-block socket: {e:?}");
-            process::exit(1);
-        }
-    };
+    let mut listener =
+        Listener::new(&backend_config.socket, true).map_err(|e| StartError::Listen {
+            path: backend_config.socket.clone(),
+            source: e,
+        })?;
 
     let name = "vhost-user-blk-backend";
-    let mut blk_daemon = match VhostUserDaemon::new(name.to_string(), Arc::clone(&blk_backend), mem)
-    {
-        Ok(daemon) => daemon,
-        Err(e) => {
-            error!("Failed to create vhost-user-block daemon: {e:?}");
-            process::exit(1);
-        }
-    };
+    let mut blk_daemon = VhostUserDaemon::new(name.to_string(), Arc::clone(&blk_backend), mem)
+        .map_err(StartError::CreateDaemon)?;
 
     debug!("blk_daemon is created!\n");
 
-    if let Err(e) = blk_daemon.start(&mut listener) {
-        error!("Failed to start daemon for vhost-user-block with error: {e:?}\n");
-        process::exit(1);
-    }
+    blk_daemon
+        .start(&mut listener)
+        .map_err(|e| StartError::StartDaemon {
+            path: backend_config.socket.clone(),
+            error: e,
+        })?;
 
     if let Err(e) = blk_daemon.wait() {
-        error!("Error from the main thread: {e:?}");
+        error!("Error from the main thread: {e}");
     }
 
     for thread in blk_backend.read().unwrap().threads.iter() {
         if let Err(e) = thread.lock().unwrap().kill_evt.write(1) {
-            error!("Error shutting down worker thread: {e:?}");
+            error!("Error shutting down worker thread: {e}");
         }
     }
+
+    Ok(())
 }

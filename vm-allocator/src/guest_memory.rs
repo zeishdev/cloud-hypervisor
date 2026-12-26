@@ -6,18 +6,19 @@
 use std::borrow::Borrow;
 use std::ops::Deref;
 use std::os::fd::AsFd;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::{fmt, io, process};
+use std::sync::{Arc, Mutex, Weak};
+use std::{fmt, io, mem, process};
 
 use log::{error, info, warn};
 use thiserror::Error;
+use util::flatten_error_chain_to_string;
 use vm_memory::bitmap::{AtomicBitmap, BS, NewBitmap};
 use vm_memory::mmap::{FromRangesError, MmapRegionBuilder, MmapRegionError};
 use vm_memory::{
-    Address, FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryError, GuestMemoryRegion,
-    GuestMemoryRegionBytes, GuestRegionCollection, GuestRegionCollectionError, GuestRegionMmap,
-    GuestUsize, MemoryRegionAddress, MmapRegion, VolatileSlice,
+    Address, FileOffset, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryError,
+    GuestMemoryLoadGuard, GuestMemoryRegion, GuestMemoryRegionBytes, GuestRegionCollection,
+    GuestRegionCollectionError, GuestRegionMmap, GuestUsize, MemoryRegionAddress, MmapRegion,
+    VolatileSlice,
 };
 
 use crate::MemorySlotAllocator;
@@ -26,9 +27,12 @@ use crate::aligned_mapping::AlignedMapping;
 /// Errors registering guest memory with the hypervisor.
 #[derive(Error, Debug)]
 pub enum Error {
-    /// The region is already registered or registration is in progress.
+    /// The region is already registered.
     #[error("Guest region is already registered")]
     AlreadyRegistered,
+    /// The region is not registered.
+    #[error("Guest region is not registered")]
+    NotRegistered,
     /// The region was constructed without a VM.
     #[error("Guest region has no VM")]
     MissingVm,
@@ -61,7 +65,7 @@ pub struct GuestRegion {
     vm: Option<Arc<dyn hypervisor::Vm>>,
     slot_allocator: Option<Arc<MemorySlotAllocator>>,
     slot: Option<u32>,
-    registered: AtomicBool,
+    registered: Mutex<bool>,
     mergeable: bool,
     readonly: bool,
     log_dirty_pages: bool,
@@ -100,7 +104,7 @@ impl GuestRegion {
             vm: Some(vm),
             slot_allocator: Some(slot_allocator),
             slot: Some(slot),
-            registered: AtomicBool::new(false),
+            registered: Mutex::new(false),
             mergeable,
             readonly,
             log_dirty_pages,
@@ -159,28 +163,28 @@ impl GuestRegion {
     /// Register the region with the hypervisor.
     pub fn register(&self) -> Result<(), Error> {
         let vm = self.vm.as_ref().ok_or(Error::MissingVm)?;
-        // Prevent concurrent calls from registering the same slot twice.
-        self.registered
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| Error::AlreadyRegistered)?;
-        let slot = self.slot.unwrap();
         let guest_phys_addr = self.region.start_addr().raw_value();
         let memory_size = self.region.size();
         let userspace_addr = self.region.as_ptr();
-        // SAFETY: the region keeps its mapping alive until after slot removal.
-        if let Err(e) = unsafe {
-            vm.create_user_memory_region(
-                slot,
-                guest_phys_addr,
-                memory_size,
-                userspace_addr,
-                self.readonly,
-                self.log_dirty_pages,
-                self.visibility,
-            )
-        } {
-            self.registered.store(false, Ordering::Release);
-            return Err(Error::CreateRegion(e));
+        {
+            let mut registered = self.registered.lock().unwrap();
+            if *registered {
+                return Err(Error::AlreadyRegistered);
+            }
+            // SAFETY: the region keeps its mapping alive until after slot removal.
+            unsafe {
+                vm.create_user_memory_region(
+                    self.slot.unwrap(),
+                    guest_phys_addr,
+                    memory_size,
+                    userspace_addr,
+                    self.readonly,
+                    self.log_dirty_pages,
+                    self.visibility,
+                )
+            }
+            .map_err(Error::CreateRegion)?;
+            *registered = true;
         }
 
         // SAFETY: the address and size are valid since the
@@ -221,10 +225,43 @@ impl GuestRegion {
         }
 
         info!(
-            "Created userspace mapping: {:#} -> {:#} {:#}",
+            "Created userspace mapping: {:#x} -> {:#x} {:#x}",
             guest_phys_addr, userspace_addr as usize, memory_size
         );
 
+        Ok(())
+    }
+
+    /// Start hypervisor tracking and clear the bitmap of VMM writes.
+    pub fn start_dirty_log(&self) -> Result<(), hypervisor::HypervisorVmError> {
+        if self.log_dirty_pages && self.is_registered() {
+            // SAFETY: This region owns the slot and its backing mapping.
+            unsafe {
+                self.vm.as_ref().unwrap().start_dirty_log_region(
+                    self.slot.unwrap(),
+                    self.start_addr().raw_value(),
+                    self.len(),
+                    self.region.as_ptr(),
+                )?;
+            }
+        }
+        self.region.deref().bitmap().reset();
+        Ok(())
+    }
+
+    /// Stop hypervisor dirty logging without discarding the bitmap of VMM writes.
+    pub fn stop_dirty_log(&self) -> Result<(), hypervisor::HypervisorVmError> {
+        if self.log_dirty_pages && self.is_registered() {
+            // SAFETY: This region owns the slot and its backing mapping.
+            unsafe {
+                self.vm.as_ref().unwrap().stop_dirty_log_region(
+                    self.slot.unwrap(),
+                    self.start_addr().raw_value(),
+                    self.len(),
+                    self.region.as_ptr(),
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -233,9 +270,40 @@ impl GuestRegion {
         self.slot
     }
 
-    /// Whether the region is registered or registration is in progress.
+    /// Unregister the region without releasing its slot.
+    pub fn unregister(&self) -> Result<(), Error> {
+        let mut registered = self.registered.lock().unwrap();
+        if !*registered {
+            return Err(Error::NotRegistered);
+        }
+        let vm = self.vm.as_ref().unwrap();
+        let guest_phys_addr = self.region.start_addr().raw_value();
+        let memory_size = self.region.size();
+        let userspace_addr = self.region.as_ptr();
+        // SAFETY: the region keeps its mapping alive until after slot removal.
+        unsafe {
+            vm.remove_user_memory_region(
+                self.slot.unwrap(),
+                guest_phys_addr,
+                memory_size,
+                userspace_addr,
+                self.readonly,
+            )
+        }
+        .map_err(Error::RemoveRegion)?;
+        *registered = false;
+
+        info!(
+            "Removed userspace mapping: {:#x} -> {:#x} {:#x}",
+            guest_phys_addr, userspace_addr as usize, memory_size
+        );
+
+        Ok(())
+    }
+
+    /// Whether registration with the hypervisor has succeeded.
     pub fn is_registered(&self) -> bool {
-        self.registered.load(Ordering::Acquire)
+        *self.registered.lock().unwrap()
     }
 
     /// Move a region to a new guest address without replacing its mapping.
@@ -245,7 +313,7 @@ impl GuestRegion {
     pub fn move_guest_address(&mut self, guest_addr: GuestAddress) -> Result<(), Error> {
         let region = GuestRegionMmap::with_arc(self.region.get_mmap(), guest_addr)
             .ok_or(Error::InvalidGuestAddress(guest_addr.raw_value()))?;
-        if !*self.registered.get_mut() {
+        if !*self.registered.get_mut().unwrap() {
             self.region = region;
             return Ok(());
         }
@@ -255,35 +323,12 @@ impl GuestRegion {
         if self.region.start_addr() == guest_addr {
             return Ok(());
         }
-        let vm = self.vm.as_ref().unwrap();
-        let slot = self.slot.unwrap();
-        // SAFETY: exclusive access keeps the old region and its mapping alive.
-        unsafe {
-            vm.remove_user_memory_region(
-                slot,
-                self.region.start_addr().raw_value(),
-                self.region.size(),
-                self.region.as_ptr(),
-                false,
-            )
+        self.unregister()?;
+        let old = mem::replace(&mut self.region, region);
+        if let Err(e) = self.register() {
+            self.region = old;
+            return Err(e);
         }
-        .map_err(Error::RemoveRegion)?;
-        *self.registered.get_mut() = false;
-        // SAFETY: both guest addresses refer to the same live mapping.
-        unsafe {
-            vm.create_user_memory_region(
-                slot,
-                guest_addr.raw_value(),
-                region.size(),
-                region.as_ptr(),
-                self.readonly,
-                self.log_dirty_pages,
-                self.visibility,
-            )
-        }
-        .map_err(Error::CreateRegion)?;
-        self.region = region;
-        *self.registered.get_mut() = true;
         Ok(())
     }
 }
@@ -343,7 +388,7 @@ impl From<GuestRegionMmap<AtomicBitmap>> for GuestRegion {
             vm: None,
             slot_allocator: None,
             slot: None,
-            registered: AtomicBool::new(false),
+            registered: Mutex::new(false),
             mergeable: false,
             readonly: false,
             log_dirty_pages: false,
@@ -354,30 +399,16 @@ impl From<GuestRegionMmap<AtomicBitmap>> for GuestRegion {
 
 impl Drop for GuestRegion {
     fn drop(&mut self) {
-        let guest_phys_addr = self.region.start_addr().raw_value();
         let memory_size = self.region.size();
         let userspace_addr = self.region.as_ptr();
-        if *self.registered.get_mut() {
-            let vm = self.vm.as_ref().unwrap();
-            let slot = self.slot.unwrap();
-            // SAFETY: the owned region remains mapped until after this destructor returns.
-            if let Err(e) = unsafe {
-                vm.remove_user_memory_region(
-                    slot,
-                    guest_phys_addr,
-                    memory_size,
-                    userspace_addr,
-                    false, // Read-only flags are ignored when removing a region.
-                )
-            } {
-                error!("Error releasing memory region: {e}");
-                process::exit(1);
-            }
-
-            info!(
-                "Removed userspace mapping: {:#} -> {:#} {:#}",
-                guest_phys_addr, userspace_addr as usize, memory_size
+        if *self.registered.get_mut().unwrap()
+            && let Err(e) = self.unregister()
+        {
+            error!(
+                "FATAL: Error releasing memory region: {}",
+                flatten_error_chain_to_string(&e)
             );
+            process::exit(1);
         }
         if self.mergeable {
             // SAFETY: the address and size are valid as the region was
@@ -407,29 +438,93 @@ impl Drop for GuestRegion {
     }
 }
 
-/// A sorted collection of non-overlapping guest memory regions.
-#[derive(Clone, Debug, Default)]
-pub struct GuestMemory(GuestRegionCollection<GuestRegion>);
+/// Receives changes to guest memory regions. Callbacks may read the address
+/// space but must not change it or register another notifier on it.
+pub trait GuestMemoryNotification: Send + Sync {
+    /// Called after a region is added.
+    fn region_added(&self, region: &GuestRegion);
+
+    /// Called after a region is removed.
+    fn region_removed(&self, region: &GuestRegion);
+}
+
+/// A wrapper for mutable set of guest memory ranges
+#[derive(Clone, Debug)]
+pub struct GuestMemory {
+    regions: GuestMemoryAtomic<GuestRegionCollection<GuestRegion>>,
+    // Weak: notifiers may hold a clone of this GuestMemory, so a strong ref
+    // would form a cycle. Dropped notifiers are pruned lazily.
+    notifiers: Arc<Mutex<Vec<Weak<dyn GuestMemoryNotification>>>>,
+}
 
 impl GuestMemory {
-    /// The regions must be sorted by guest address and must not overlap.
-    pub fn from_regions(regions: Vec<GuestRegion>) -> Result<Self, GuestRegionCollectionError> {
-        GuestRegionCollection::from_regions(regions).map(Self)
+    /// Creates an address space with the given initial regions.
+    fn new(regions: GuestRegionCollection<GuestRegion>) -> Self {
+        Self {
+            regions: GuestMemoryAtomic::new(regions),
+            notifiers: Arc::default(),
+        }
     }
 
-    /// The regions must be sorted by guest address and must not overlap.
+    /// Registers a notifier for future region changes.
+    pub fn add_notifier(&self, notifier: Weak<dyn GuestMemoryNotification>) {
+        let mut notifiers = self.notifiers.lock().unwrap();
+        notifiers.retain(|weak| weak.strong_count() != 0);
+        notifiers.push(notifier);
+    }
+
+    /// Adds a region and notifies all observers. Overlapping regions will be
+    /// rejected.
+    pub fn add_region(&self, region: &Arc<GuestRegion>) -> Result<(), GuestRegionCollectionError> {
+        let active: Vec<_>;
+        {
+            let mut notifiers = self.notifiers.lock().unwrap();
+            self.regions
+                .lock()
+                .unwrap()
+                .replace(self.memory().insert_region(Arc::clone(region))?);
+            notifiers.retain(|weak| weak.strong_count() != 0);
+            active = notifiers.iter().filter_map(Weak::upgrade).collect();
+            for notifier in &active {
+                notifier.region_added(region);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a region and notifies all observers. Returns the region matching
+    /// the exact base and size.
+    pub fn remove_region(
+        &self,
+        base: GuestAddress,
+        size: GuestUsize,
+    ) -> Result<Arc<GuestRegion>, GuestRegionCollectionError> {
+        let active: Vec<_>;
+        let region = {
+            let mut notifiers = self.notifiers.lock().unwrap();
+            let guard = self.regions.lock().unwrap();
+            let (regions, region) = self.memory().remove_region(base, size)?;
+            guard.replace(regions);
+            notifiers.retain(|weak| weak.strong_count() != 0);
+            active = notifiers.iter().filter_map(Weak::upgrade).collect();
+            for notifier in &active {
+                notifier.region_removed(&region);
+            }
+            region
+        };
+        Ok(region)
+    }
+
+    /// Creates guest memory from non-overlapping regions sorted by guest address.
+    pub fn from_regions(regions: Vec<GuestRegion>) -> Result<Self, GuestRegionCollectionError> {
+        GuestRegionCollection::from_regions(regions).map(Self::new)
+    }
+
+    /// Creates guest memory from shared, non-overlapping regions sorted by guest address.
     pub fn from_arc_regions(
         regions: Vec<Arc<GuestRegion>>,
     ) -> Result<Self, GuestRegionCollectionError> {
-        GuestRegionCollection::from_arc_regions(regions).map(Self)
-    }
-
-    /// Returns a new collection containing the additional region.
-    pub fn insert_region(
-        &self,
-        region: Arc<GuestRegion>,
-    ) -> Result<Self, GuestRegionCollectionError> {
-        self.0.insert_region(region).map(Self)
+        GuestRegionCollection::from_arc_regions(regions).map(Self::new)
     }
 
     /// Allocates anonymous regions from non-overlapping ranges sorted by guest address.
@@ -437,10 +532,7 @@ impl GuestMemory {
         Self::from_ranges_with_files(ranges.iter().map(|&(addr, size)| (addr, size, None)))
     }
 
-    /// Allocates regions from non-overlapping ranges sorted by guest address.
-    ///
-    /// Each range specifies a guest address, size, and optional backing file offset.
-    /// Ranges without a backing file use anonymous memory.
+    /// Allocates regions from sorted, non-overlapping ranges with optional backing files.
     pub fn from_ranges_with_files<A, T>(ranges: T) -> Result<Self, FromRangesError>
     where
         A: Borrow<(GuestAddress, usize, Option<FileOffset>)>,
@@ -457,18 +549,11 @@ impl GuestMemory {
     }
 }
 
-impl GuestMemoryBackend for GuestMemory {
-    type R = GuestRegion;
+impl GuestAddressSpace for GuestMemory {
+    type M = GuestRegionCollection<GuestRegion>;
+    type T = GuestMemoryLoadGuard<Self::M>;
 
-    fn num_regions(&self) -> usize {
-        self.0.num_regions()
-    }
-
-    fn find_region(&self, addr: GuestAddress) -> Option<&Self::R> {
-        self.0.find_region(addr)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &Self::R> {
-        self.0.iter()
+    fn memory(&self) -> Self::T {
+        self.regions.memory()
     }
 }

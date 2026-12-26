@@ -9,24 +9,22 @@ use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::{io, result};
 
-use anyhow::anyhow;
 use event_monitor::event;
 use log::{error, info, warn};
 use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 use thiserror::Error;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestAddressSpace, GuestMemoryAtomic};
+use vm_memory::{Bytes, GuestAddressSpace};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
-use vm_virtio::AccessPlatform;
-use vm_virtio::checked_descriptor::DescriptorChainExt;
+use vm_virtio::checked_descriptor::QueueExt;
+use vm_virtio::{AccessPlatform, AccessType};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::{
     ActivateError, ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError,
-    EpollHelperHandler, Error as DeviceError, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1,
-    VirtioCommon, VirtioDevice, VirtioDeviceType,
+    EpollHelperHandler, Error as DeviceError, FeatureResult, VIRTIO_F_ACCESS_PLATFORM,
+    VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice, VirtioDeviceType,
 };
 use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
@@ -43,10 +41,14 @@ const QUEUE_AVAIL_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
 enum Error {
     #[error("Failed adding used index")]
     QueueAddUsed(#[source] virtio_queue::Error),
+    #[error("Failed to get queue event")]
+    ReadQueueEvent(#[source] io::Error),
+    #[error("Failed to signal used queue")]
+    SignalUsedQueue(#[source] DeviceError),
 }
 
 struct RngEpollHandler {
-    mem: GuestMemoryAtomic<GuestMemory>,
+    mem: GuestMemory,
     queue: Queue,
     random_file: File,
     interrupt_cb: Arc<dyn VirtioInterrupt>,
@@ -61,25 +63,14 @@ impl RngEpollHandler {
         let queue = &mut self.queue;
 
         let mut used_descs = false;
-        while let Some(mut desc_chain) = queue.pop_descriptor_chain(self.mem.memory()) {
+        while let Some(mut desc_chain) = queue.pop_checked_chain(
+            self.mem.memory(),
+            self.access_platform.as_deref(),
+            AccessType::Write,
+        ) {
             let mut total_len: usize = 0;
 
-            // Validate the entire descriptor chain upfront so we never
-            // partially fill buffers for a chain that turns out to be
-            // invalid.
-            let descs: SmallVec<[_; 4]> = desc_chain
-                .checked_iter(self.access_platform.as_deref())
-                .collect::<Result<_, _>>()
-                .unwrap_or_default();
-
-            for desc in &descs {
-                if !desc.is_write_only() {
-                    warn!("Skipping device-readable descriptor");
-                    continue;
-                }
-                if desc.is_empty() {
-                    continue;
-                }
+            while let Some(Ok(desc)) = desc_chain.next() {
                 match desc_chain.memory().read_volatile_from(
                     desc.addr(),
                     &mut self.random_file,
@@ -110,7 +101,7 @@ impl RngEpollHandler {
         self.interrupt_cb
             .trigger(VirtioInterruptType::Queue(0))
             .map_err(|e| {
-                error!("Failed to signal used queue: {e:?}");
+                error!("Failed to signal used queue: {e}");
                 DeviceError::FailedSignalingUsedQueue(e)
             })
     }
@@ -133,22 +124,21 @@ impl EpollHelperHandler for RngEpollHandler {
         let ev_type = event.data as u16;
         match ev_type {
             QUEUE_AVAIL_EVENT => {
-                self.queue_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to get queue event: {e:?}"))
-                })?;
-                let needs_notification = self.process_queue().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to process queue : {e:?}"))
-                })?;
+                self.queue_evt
+                    .read()
+                    .map_err(Error::ReadQueueEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
+                let needs_notification = self
+                    .process_queue()
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
                 if needs_notification {
-                    self.signal_used_queue().map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!("Failed to signal used queue: {e:?}"))
-                    })?;
+                    self.signal_used_queue()
+                        .map_err(Error::SignalUsedQueue)
+                        .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                 }
             }
             _ => {
-                return Err(EpollHelperError::HandleEvent(anyhow!(
-                    "Unexpected event: {ev_type}"
-                )));
+                return Err(EpollHelperError::UnexpectedEvent(ev_type));
             }
         }
         Ok(())
@@ -245,12 +235,17 @@ impl VirtioDevice for Rng {
         self.common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.common.check_features()
+    }
+
     fn activate(&mut self, context: ActivationContext) -> ActivateResult {
         let ActivationContext {
             mem,
             interrupt_cb,
             mut queues,
             device_status,
+            ..
         } = context;
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
         let (kill_evt, pause_evt) = self.common.dup_eventfds()?;

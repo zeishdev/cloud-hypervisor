@@ -5,13 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::{io, result};
+use std::{io, process, result};
 
-use anyhow::anyhow;
 use event_monitor::event;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use util::flatten_error_chain_to_string;
 use vhost::vdpa::{VhostVdpa, VhostVdpaIovaRange};
 use vhost::vhost_kern::VhostKernFeatures;
 use vhost::vhost_kern::vdpa::VhostKernVdpa;
@@ -19,10 +19,11 @@ use vhost::vhost_kern::vhost_binding::{VHOST, VHOST_BACKEND_F_SUSPEND};
 use vhost::{VhostBackend, VringConfigData};
 use virtio_queue::desc::RawDescriptor;
 use virtio_queue::{Queue, QueueT};
+use vm_allocator::{GuestMemoryNotification, GuestRegion};
 use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
-use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryBackend};
+use vm_memory::{Address, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
-use vm_virtio::{AccessPlatform, Translatable};
+use vm_virtio::AccessPlatform;
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::ioctl::ioctl;
 use vmm_sys_util::ioctl_io_nr;
@@ -30,22 +31,26 @@ use vmm_sys_util::ioctl_io_nr;
 use crate::device::ActivationContext;
 use crate::{
     ActivateError, ActivateResult, DEVICE_ACKNOWLEDGE, DEVICE_DRIVER, DEVICE_DRIVER_OK,
-    DEVICE_FEATURES_OK, GuestMemory, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon, VirtioDevice,
-    VirtioInterrupt, VirtioInterruptType, get_host_address_range,
+    DEVICE_FEATURES_OK, FeatureResult, GuestMemory, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon,
+    VirtioDevice, VirtioInterrupt, VirtioInterruptType, get_host_address_range,
 };
 
 #[derive(Error, Debug)]
 pub enum Error {
+    #[error("Failed to get interrupt notifier")]
+    GetInterruptNotifier(#[source] io::Error),
     #[error("Failed to create EventFd")]
     CreateEventFd(#[source] io::Error),
-    #[error("Failed to create vhost-vdpa")]
-    CreateVhostVdpa(#[source] vhost::Error),
+    #[error("Failed to open vDPA device {path:?}")]
+    CreateVhostVdpa {
+        path: String,
+        #[source]
+        source: vhost::Error,
+    },
     #[error("Failed to map DMA range")]
     DmaMap(#[source] vhost::Error),
     #[error("Failed to unmap DMA range")]
     DmaUnmap(#[source] vhost::Error),
-    #[error("Failed to get the available index from the virtio queue")]
-    GetAvailableIndex(#[source] virtio_queue::Error),
     #[error("Get virtio configuration size")]
     GetConfigSize(#[source] vhost::Error),
     #[error("Get virtio device identifier")]
@@ -90,6 +95,18 @@ pub enum Error {
     SetVringNum(#[source] vhost::Error),
     #[error("Failed to translate address")]
     TranslateAddress(#[source] io::Error),
+    #[error("Can't pause a vDPA device outside live migration")]
+    PauseOutsideMigration,
+    #[error("Can't resume a vDPA device outside live migration")]
+    ResumeOutsideMigration,
+    #[error("Can't snapshot a vDPA device outside live migration")]
+    SnapshotOutsideMigration,
+    #[error("Error suspending vDPA device")]
+    Suspend(#[source] vhost::Error),
+    #[error("vDPA device can't be suspended")]
+    SuspendNotSupported,
+    #[error("Error resuming vDPA device")]
+    Resume(#[source] io::Error),
 }
 
 pub type Result<T> = result::Result<T, Error>;
@@ -113,7 +130,7 @@ pub struct VdpaState {
 pub struct Vdpa {
     common: VirtioCommon,
     id: String,
-    vhost: Option<VhostKernVdpa<GuestMemoryAtomic<GuestMemory>>>,
+    vhost: Option<VhostKernVdpa<GuestMemory>>,
     iova_range: VhostVdpaIovaRange,
     enabled_queues: BTreeMap<u16, bool>,
     backend_features: u64,
@@ -124,11 +141,15 @@ impl Vdpa {
     pub fn new(
         id: String,
         device_path: &str,
-        mem: GuestMemoryAtomic<GuestMemory>,
+        mem: GuestMemory,
         num_queues: u16,
         state: Option<VdpaState>,
     ) -> Result<Self> {
-        let mut vhost = VhostKernVdpa::new(device_path, mem).map_err(Error::CreateVhostVdpa)?;
+        let mut vhost =
+            VhostKernVdpa::new(device_path, mem).map_err(|e| Error::CreateVhostVdpa {
+                path: device_path.to_owned(),
+                source: e,
+            })?;
         vhost.set_owner().map_err(Error::SetOwner)?;
 
         let (
@@ -220,7 +241,6 @@ impl Vdpa {
 
     fn activate_vdpa(
         &mut self,
-        _mem: &GuestMemory,
         virtio_interrupt: &dyn VirtioInterrupt,
         queues: &[(u16, Queue, EventFd)],
     ) -> Result<()> {
@@ -235,6 +255,14 @@ impl Vdpa {
             .set_backend_features(self.backend_features)
             .map_err(Error::SetBackendFeatures)?;
 
+        let access_platform = self.common.access_platform();
+        let translate_gpa = |address, size| match access_platform.as_deref() {
+            Some(access_platform) => access_platform
+                .translate_gpa(address, size)
+                .map_err(Error::TranslateAddress),
+            None => Ok(address),
+        };
+
         for (queue_index, queue, queue_evt) in queues.iter() {
             let queue_max_size = queue.max_size();
             let queue_size = queue.size();
@@ -248,27 +276,12 @@ impl Vdpa {
                 queue_max_size,
                 queue_size,
                 flags: 0u32,
-                desc_table_addr: queue
-                    .desc_table()
-                    .translate_gpa(
-                        self.common.access_platform().as_deref(),
-                        queue_size as usize * size_of::<RawDescriptor>(),
-                    )
-                    .map_err(Error::TranslateAddress)?,
-                used_ring_addr: queue
-                    .used_ring()
-                    .translate_gpa(
-                        self.common.access_platform().as_deref(),
-                        4 + queue_size as usize * 8,
-                    )
-                    .map_err(Error::TranslateAddress)?,
-                avail_ring_addr: queue
-                    .avail_ring()
-                    .translate_gpa(
-                        self.common.access_platform().as_deref(),
-                        4 + queue_size as usize * 2,
-                    )
-                    .map_err(Error::TranslateAddress)?,
+                desc_table_addr: translate_gpa(
+                    queue.desc_table(),
+                    u64::from(queue_size) * size_of::<RawDescriptor>() as u64,
+                )?,
+                used_ring_addr: translate_gpa(queue.used_ring(), 4 + u64::from(queue_size) * 8)?,
+                avail_ring_addr: translate_gpa(queue.avail_ring(), 4 + u64::from(queue_size) * 2)?,
                 log_addr: None,
             };
 
@@ -283,8 +296,9 @@ impl Vdpa {
                 .set_vring_base(*queue_index as usize, 0)
                 .map_err(Error::SetVringBase)?;
 
-            if let Some(eventfd) =
-                virtio_interrupt.notifier(VirtioInterruptType::Queue(*queue_index))
+            if let Some(eventfd) = virtio_interrupt
+                .notifier(VirtioInterruptType::Queue(*queue_index))
+                .map_err(Error::GetInterruptNotifier)?
             {
                 self.vhost
                     .as_ref()
@@ -303,7 +317,10 @@ impl Vdpa {
         }
 
         // Setup the config eventfd if there is one
-        if let Some(eventfd) = virtio_interrupt.notifier(VirtioInterruptType::Config) {
+        if let Some(eventfd) = virtio_interrupt
+            .notifier(VirtioInterruptType::Config)
+            .map_err(Error::GetInterruptNotifier)?
+        {
             self.vhost
                 .as_ref()
                 .ok_or(Error::MissingDevice)?
@@ -420,6 +437,10 @@ impl VirtioDevice for Vdpa {
         self.common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.common.check_features()
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         let Some(vhost) = &self.vhost else {
             error!("Failed reading virtio config: {}", Error::MissingDevice);
@@ -442,13 +463,12 @@ impl VirtioDevice for Vdpa {
 
     fn activate(&mut self, context: ActivationContext) -> ActivateResult {
         let ActivationContext {
-            mem,
             interrupt_cb: virtio_interrupt,
             queues,
             ..
         } = context;
         self.common.check_access_platform()?;
-        self.activate_vdpa(&mem.memory(), virtio_interrupt.as_ref(), &queues)
+        self.activate_vdpa(virtio_interrupt.as_ref(), &queues)
             .map_err(ActivateError::ActivateVdpa)?;
 
         self.common.interrupt_cb = Some(virtio_interrupt);
@@ -461,7 +481,7 @@ impl VirtioDevice for Vdpa {
         // Backend reset failures are logged but don't skip local cleanup:
         // reset must converge to fresh state regardless of backend state.
         if let Err(e) = self.reset_vdpa() {
-            error!("Failed to reset vhost-vdpa: {e:?}");
+            error!("Failed to reset vhost-vdpa: {e}");
         }
 
         event!("vdpa", "reset", "id", &self.id);
@@ -477,6 +497,10 @@ impl VirtioDevice for Vdpa {
     fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
         self.common.access_platform()
     }
+
+    fn is_removable(&self) -> bool {
+        true
+    }
 }
 
 impl Pausable for Vdpa {
@@ -484,9 +508,7 @@ impl Pausable for Vdpa {
         if self.migrating {
             Ok(())
         } else {
-            Err(MigratableError::Pause(anyhow!(
-                "Can't pause a vDPA device outside live migration"
-            )))
+            Err(MigratableError::Pause(Error::PauseOutsideMigration.into()))
         }
     }
 
@@ -498,9 +520,9 @@ impl Pausable for Vdpa {
         if self.migrating {
             Ok(())
         } else {
-            Err(MigratableError::Resume(anyhow!(
-                "Can't resume a vDPA device outside live migration"
-            )))
+            Err(MigratableError::Resume(
+                Error::ResumeOutsideMigration.into(),
+            ))
         }
     }
 }
@@ -512,14 +534,15 @@ impl Snapshottable for Vdpa {
 
     fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
         if !self.migrating {
-            return Err(MigratableError::Snapshot(anyhow!(
-                "Can't snapshot a vDPA device outside live migration"
-            )));
+            return Err(MigratableError::Snapshot(
+                Error::SnapshotOutsideMigration.into(),
+            ));
         }
 
-        let snapshot = Snapshot::new_from_state(&self.state().map_err(|e| {
-            MigratableError::Snapshot(anyhow!("Error snapshotting vDPA device: {e:?}"))
-        })?)?;
+        let state = self
+            .state()
+            .map_err(|e| MigratableError::Snapshot(e.into()))?;
+        let snapshot = Snapshot::new_from_state(&state)?;
 
         // Force the vhost handler to be dropped in order to close the vDPA
         // file. This will ensure the device can be accessed if the VM is
@@ -544,18 +567,20 @@ impl Migratable for Vdpa {
         // Given there's no way to track dirty pages, we must suspend the
         // device as soon as the migration process starts.
         if self.backend_features & (1 << VHOST_BACKEND_F_SUSPEND) != 0 {
-            let vhost = self.vhost.as_ref().ok_or_else(|| {
-                MigratableError::StartMigration(anyhow!("Missing vDPA device to suspend"))
-            })?;
-            vhost.suspend().map_err(|e| {
-                MigratableError::StartMigration(anyhow!("Error suspending vDPA device: {e:?}"))
-            })?;
+            let vhost = self
+                .vhost
+                .as_ref()
+                .ok_or_else(|| MigratableError::StartMigration(Error::MissingDevice.into()))?;
+            vhost
+                .suspend()
+                .map_err(Error::Suspend)
+                .map_err(|e| MigratableError::StartMigration(e.into()))?;
             self.migrating = true;
             Ok(())
         } else {
-            Err(MigratableError::StartMigration(anyhow!(
-                "vDPA device can't be suspended"
-            )))
+            Err(MigratableError::StartMigration(
+                Error::SuspendNotSupported.into(),
+            ))
         }
     }
 
@@ -565,14 +590,14 @@ impl Migratable for Vdpa {
         }
 
         // Snapshot might have taken the device already.
-        let vhost = self.vhost.as_ref().ok_or_else(|| {
-            MigratableError::AbortMigration(anyhow!("Missing vDPA device to resume"))
-        })?;
+        let vhost = self
+            .vhost
+            .as_ref()
+            .ok_or_else(|| MigratableError::AbortMigration(Error::MissingDevice.into()))?;
         // SAFETY: vhost owns a valid vDPA fd and this ioctl takes no arguments.
         if unsafe { ioctl(vhost, VHOST_VDPA_RESUME()) } < 0 {
             return Err(MigratableError::AbortMigration(
-                anyhow::Error::new(io::Error::last_os_error())
-                    .context("Error resuming vDPA device"),
+                Error::Resume(io::Error::last_os_error()).into(),
             ));
         }
         self.migrating = false;
@@ -646,8 +671,29 @@ where
     }
 }
 
+impl<M: GuestAddressSpace + Send + Sync> GuestMemoryNotification for VdpaDmaMapping<M>
+where
+    M::M: GuestMemoryBackend,
+{
+    fn region_added(&self, region: &GuestRegion) {
+        let gpa = region.start_addr().raw_value();
+        if let Err(e) = self.map(gpa, gpa, region.len()) {
+            error!("FATAL: vDPA: {}", flatten_error_chain_to_string(&e));
+            process::exit(1);
+        }
+    }
+
+    fn region_removed(&self, region: &GuestRegion) {
+        if let Err(e) = self.unmap(region.start_addr().raw_value(), region.len()) {
+            error!("FATAL: vDPA: {}", flatten_error_chain_to_string(&e));
+            process::exit(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::atomic::AtomicU8;
 
     use vm_memory::GuestAddress;
@@ -659,15 +705,6 @@ mod tests {
 
     impl VirtioInterrupt for NoopInterrupt {
         fn trigger(&self, _: VirtioInterruptType) -> io::Result<()> {
-            Ok(())
-        }
-
-        fn set_notifier(
-            &self,
-            _: u32,
-            _: Option<EventFd>,
-            _: &dyn hypervisor::Vm,
-        ) -> io::Result<()> {
             Ok(())
         }
     }
@@ -687,18 +724,17 @@ mod tests {
             migrating: false,
         };
         let context = ActivationContext {
-            mem: GuestMemoryAtomic::new(
-                GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap(),
-            ),
+            mem: GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap(),
             interrupt_cb: Arc::new(NoopInterrupt),
             queues: vec![],
             device_status: Arc::new(AtomicU8::new(0)),
+            restoring: false,
         };
 
-        assert!(matches!(
+        assert_matches!(
             vdpa.activate(context),
             Err(ActivateError::AccessPlatformNotAcknowledged)
-        ));
+        );
     }
 
     // A migration snapshot releases the vDPA device. If the migration fails
@@ -719,21 +755,20 @@ mod tests {
             migrating: false,
         };
         let context = ActivationContext {
-            mem: GuestMemoryAtomic::new(
-                GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap(),
-            ),
+            mem: GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap(),
             interrupt_cb: Arc::new(NoopInterrupt),
             queues: vec![],
             device_status: Arc::new(AtomicU8::new(0)),
+            restoring: false,
         };
 
         let mut config = [0u8; 4];
         vdpa.read_config(0, &mut config);
         vdpa.write_config(0, &config);
         vdpa.reset();
-        assert!(matches!(
+        assert_matches!(
             vdpa.activate(context),
             Err(ActivateError::ActivateVdpa(Error::MissingDevice))
-        ));
+        );
     }
 }

@@ -44,7 +44,7 @@ use std::collections::hash_map::Entry;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::str;
 
@@ -429,7 +429,11 @@ impl VsockMuxer {
 
         // Open/bind/listen on the host Unix socket, so we can accept host-initiated
         // connections.
-        let host_sock = HostSocket::bind(&host_sock_path, socket_type).map_err(Error::UnixBind)?;
+        let host_sock =
+            HostSocket::bind(&host_sock_path, socket_type).map_err(|e| Error::UnixBind {
+                path: host_sock_path.clone(),
+                source: e,
+            })?;
 
         let mut muxer = Self {
             cid: cid.into(),
@@ -437,12 +441,12 @@ impl VsockMuxer {
             host_sock_path,
             epoll_file,
             rxq: MuxerRxQ::new(),
-            conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
-            listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),
+            conn_map: HashMap::new(),
+            listener_map: HashMap::new(),
             partial_command_map: Default::default(),
             killq: MuxerKillQ::new(),
             local_port_last: (1u32 << 30) - 1,
-            local_port_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
+            local_port_map: HashMap::new(),
         };
 
         muxer.add_listener(muxer.host_sock.as_raw_fd(), EpollListener::HostSock)?;
@@ -489,7 +493,7 @@ impl VsockMuxer {
                         self.add_listener(stream.as_raw_fd(), EpollListener::LocalStream(stream))
                     })
                     .unwrap_or_else(|err| {
-                        warn!("vsock: unable to accept local connection: {err:?}");
+                        warn!("vsock: unable to accept local connection: {err}");
                     });
             }
 
@@ -546,7 +550,7 @@ impl VsockMuxer {
                         )
                     })
                     .unwrap_or_else(|err| {
-                        info!("vsock: error adding local-init connection: {err:?}");
+                        info!("vsock: error adding local-init connection: {err}");
                     });
                 }
             }
@@ -739,7 +743,7 @@ impl VsockMuxer {
                 epoll::Event::new(epoll::Events::empty(), 0),
             )
             .unwrap_or_else(|err| {
-                warn!("vosck muxer: error removing epoll listener for fd {fd:?}: {err:?}");
+                warn!("vsock muxer: error removing epoll listener for fd {fd}: {err}");
             });
         }
 
@@ -775,9 +779,9 @@ impl VsockMuxer {
     ) -> io::Result<Box<dyn Transport + Send + Sync>> {
         match socket_type {
             SocketType::Stream => {
-                let socket = UnixStream::connect(path)?;
-                socket.set_nonblocking(true)?;
-                Ok(Box::new(StreamTransport::from(socket)))
+                let transport = StreamTransport::new()?;
+                transport.connect(Path::new(path))?;
+                Ok(Box::new(transport))
             }
             SocketType::SeqPacket => {
                 let socket = SeqPacketSocket::new()?;
@@ -854,7 +858,7 @@ impl VsockMuxer {
                     }
                     Err(err) => {
                         conn.kill();
-                        warn!("vsock: unable to ack host connection: {err:?}");
+                        warn!("vsock: unable to ack host connection: {err}");
                     }
                 }
             }
@@ -901,8 +905,8 @@ impl VsockMuxer {
                         // words" and all that, so let's just kill it with fire, and walk away.
                         self.kill_connection(key);
                         error!(
-                            "vsock: error updating epoll listener for (lp={}, pp={}): {:?}",
-                            key.local_port, key.peer_port, err
+                            "vsock: error updating epoll listener for (lp={}, pp={}): {err}",
+                            key.local_port, key.peer_port
                         );
                     });
                 }
@@ -919,8 +923,8 @@ impl VsockMuxer {
                 .unwrap_or_else(|err| {
                     self.kill_connection(key);
                     error!(
-                        "vsock: error updating epoll listener for (lp={}, pp={}): {:?}",
-                        key.local_port, key.peer_port, err
+                        "vsock: error updating epoll listener for (lp={}, pp={}): {err}",
+                        key.local_port, key.peer_port
                     );
                 });
             }
@@ -973,9 +977,10 @@ mod tests {
     use std::cmp::min;
     use std::io::{Read, Write};
     use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
-    use std::{fs, thread};
+    use std::{assert_matches, fs, thread};
 
     use virtio_queue::QueueOwnedT;
 
@@ -1016,10 +1021,11 @@ mod tests {
             let mut handler_ctx = vsock_test_ctx.create_epoll_handler_context();
             let pkt = VsockPacket::from_rx_virtq_head(
                 &mut handler_ctx.handler.queues[0]
-                    .iter(&vsock_test_ctx.mem)
+                    .iter(&*vsock_test_ctx.map)
                     .unwrap()
                     .next()
                     .unwrap(),
+                &handler_ctx.handler.mem,
                 None,
             )
             .unwrap();
@@ -1350,6 +1356,28 @@ mod tests {
         assert_eq!(ctx.pkt.dst_port(), PEER_PORT);
 
         assert!(!ctx.muxer.has_pending_rx());
+    }
+
+    #[test]
+    fn test_peer_connection_full_backlog() {
+        const LOCAL_PORT: u32 = 1026;
+        const PEER_PORT: u32 = 1025;
+
+        let mut ctx = MuxerTestContext::new("peer_connection_full_backlog");
+        let listener = ctx.create_local_listener(LOCAL_PORT);
+        // SAFETY: the descriptor belongs to a bound socket owned by `listener`.
+        assert_eq!(unsafe { libc::listen(listener.sock.as_raw_fd(), 0) }, 0);
+        let _queued = UnixStream::connect(&listener.path).unwrap();
+
+        // The listener's backlog is full, so the request must be refused at once instead of
+        // blocking until the host accepts.
+        ctx.init_pkt(LOCAL_PORT, PEER_PORT, uapi::VSOCK_OP_REQUEST);
+        ctx.send();
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
+        assert_eq!(ctx.pkt.src_port(), LOCAL_PORT);
+        assert_eq!(ctx.pkt.dst_port(), PEER_PORT);
+        assert!(ctx.muxer.conn_map.is_empty());
     }
 
     #[test]
@@ -1874,120 +1902,120 @@ mod tests {
 
     #[test]
     fn test_parse_command() {
-        assert!(matches!(
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str("")),
             Err(Error::UnixRead(_))
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str("\n")),
             Err(Error::InvalidPortRequest)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str("CONN\n")),
             Err(Error::InvalidPortRequest)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str("FOO ")),
             Err(Error::UnixRead(_))
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str("FOOFOOX ")),
             Err(Error::InvalidPortRequest)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str("CONNECT ")),
             Err(Error::UnixRead(_))
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str("connect ")),
             Err(Error::UnixRead(_))
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str("connect \n")),
             Err(Error::InvalidPortRequest)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 "connect 1337"
             )),
             Err(Error::UnixRead(_))
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 "connect -1337\n"
             )),
             Err(Error::InvalidPortRequest)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 "connect 8589934592\n"
             )),
             Err(Error::InvalidPortRequest)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 "CONNECT 👾\n"
             )),
             Err(Error::InvalidPortRequest)
-        ));
+        );
         let max_buf_length_no_newline = "CONNECT                        1";
         assert_eq!(
             max_buf_length_no_newline.len(),
             PARTIALLY_READ_COMMAND_BUF_SIZE
         );
-        assert!(matches!(
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 max_buf_length_no_newline
             )),
             Err(Error::InvalidPortRequest)
-        ));
+        );
         let max_buf_length_correct = "CONNECT                       1\n";
         assert_eq!(
             max_buf_length_correct.len(),
             PARTIALLY_READ_COMMAND_BUF_SIZE
         );
-        assert!(matches!(
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 max_buf_length_correct
             )),
             Ok(1)
-        ));
+        );
 
-        assert!(matches!(
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 "connect 0\n"
             )),
             Ok(0)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 "connect 1337\n"
             )),
             Ok(1337)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 "CONNECT 1337\n"
             )),
             Ok(1337)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 "CONNECT  1337\n"
             )),
             Ok(1337)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 "CONNECT 1337 \n"
             )),
             Ok(1337)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VsockMuxer::parse_port_from_read_command(&PartiallyReadCommand::from_str(
                 "CONNECT  1337 \n"
             )),
             Ok(1337)
-        ));
+        );
     }
 }

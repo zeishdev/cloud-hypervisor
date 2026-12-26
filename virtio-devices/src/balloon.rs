@@ -15,14 +15,13 @@
 // limitations under the License.
 
 use std::io::{self, Write};
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 use std::os::unix::io::AsRawFd;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{cmp, mem, result};
 
-use anyhow::anyhow;
 use event_monitor::event;
 use log::{error, info, warn};
 use seccompiler::SeccompAction;
@@ -30,14 +29,14 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use thiserror::Error;
 use virtio_queue::{Queue, QueueT};
-use vm_allocator::page_size::{align_page_size_down, get_page_size};
+use vm_allocator::page_size::get_page_size;
 use vm_memory::{
-    Address, ByteValued, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic,
-    GuestMemoryBackend, GuestMemoryError, GuestMemoryRegion,
+    Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryError,
+    GuestMemoryRegion,
 };
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
-use vm_virtio::AccessPlatform;
-use vm_virtio::checked_descriptor::DescriptorChainExt;
+use vm_virtio::checked_descriptor::{CheckedDescriptorChain, CheckedDescriptorError, QueueExt};
+use vm_virtio::{AccessPlatform, AccessType};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 use zerocopy::little_endian::{U16 as Le16, U64 as Le64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -47,8 +46,8 @@ use crate::seccomp_filters::Thread;
 use crate::thread_helper::PauseCommon;
 use crate::{
     ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError, EpollHelperHandler,
-    GuestMemory, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice,
-    VirtioDeviceType, VirtioInterrupt, VirtioInterruptType,
+    FeatureResult, GuestMemory, GuestRegion, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1,
+    VirtioCommon, VirtioDevice, VirtioDeviceType, VirtioInterrupt, VirtioInterruptType,
 };
 
 const QUEUE_SIZE: u16 = 128;
@@ -57,6 +56,7 @@ const STATS_QUEUE_SIZE: u16 = 32;
 const MIN_NUM_QUEUES: u16 = 2;
 const INFLATE_QUEUE: u16 = 0;
 const DEFLATE_QUEUE: u16 = 1;
+const STATS_QUEUE: u16 = 2;
 
 // Inflate virtio queue event.
 const INFLATE_QUEUE_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
@@ -73,7 +73,7 @@ const STATS_REQUEST_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 5;
 const VIRTIO_BALLOON_PFN_SHIFT: u64 = 12;
 const VIRTIO_BALLOON_PAGE_SIZE: usize = 1 << VIRTIO_BALLOON_PFN_SHIFT;
 
-// Batch the number of PFNs handled in one pass
+// Bound the sorting buffer, not the size of a coalesced release.
 const VIRTIO_BALLOON_PFNS_PER_BATCH: usize = 256;
 
 // Enable statistics virtqueue.
@@ -142,8 +142,8 @@ pub struct BalloonStatsSnapshot {
 
 #[derive(Error, Debug)]
 pub enum BalloonStatsError {
-    #[error("Invalid balloon statistics descriptor at {0:#x}")]
-    InvalidDescriptor(u64),
+    #[error("Invalid balloon statistics descriptor")]
+    InvalidDescriptor(#[source] CheckedDescriptorError),
     #[error("Balloon statistics buffer is too large: {0} bytes")]
     BufferTooLarge(usize),
     #[error("Invalid balloon statistics buffer length: {0} bytes")]
@@ -190,10 +190,20 @@ fn parse_balloon_stats(data: &[u8]) -> BalloonStatsResult {
 pub enum Error {
     #[error("Guest gave us bad memory addresses.")]
     GuestMemory(#[source] GuestMemoryError),
-    #[error("Fallocate fail.")]
-    FallocateFail(#[source] io::Error),
-    #[error("Madvise fail.")]
-    MadviseFail(#[source] io::Error),
+    #[error("Fallocate failed at guest address {gpa:#x} with size {size:#x}")]
+    FallocateFail {
+        gpa: u64,
+        size: u64,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Madvise failed at guest address {gpa:#x} with size {size:#x}")]
+    MadviseFail {
+        gpa: u64,
+        size: u64,
+        #[source]
+        source: io::Error,
+    },
     #[error("Invalid queue index: {0}")]
     InvalidQueueIndex(u16),
     #[error("Failed to signal")]
@@ -206,11 +216,27 @@ pub enum Error {
     StatsWorkerUnavailable,
     #[error("Failed to signal balloon statistics request")]
     StatsRequestSignal(#[source] io::Error),
+    #[error("Failed to get inflate queue event")]
+    ReadInflateQueueEvent(#[source] io::Error),
+    #[error("Failed to get deflate queue event")]
+    ReadDeflateQueueEvent(#[source] io::Error),
+    #[error("Failed to get stats queue event")]
+    ReadStatsQueueEvent(#[source] io::Error),
+    #[error("Failed to get stats request event")]
+    ReadStatsRequestEvent(#[source] io::Error),
+    #[error("Failed to get reporting queue event")]
+    ReadReportingQueueEvent(#[source] io::Error),
+    #[error("Invalid stats queue event as no eventfd registered")]
+    UnregisteredStatsQueueEvent,
+    #[error("Invalid stats request event as no eventfd registered")]
+    UnregisteredStatsRequestEvent,
+    #[error("Invalid reporting queue event as no eventfd registered")]
+    UnregisteredReportingQueueEvent,
 }
 
 // Got from include/uapi/linux/virtio_balloon.h
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, FromBytes, Immutable, IntoBytes)]
 pub struct VirtioBalloonConfig {
     // Number of pages host wants Guest to give up.
     num_pages: u32,
@@ -218,56 +244,10 @@ pub struct VirtioBalloonConfig {
     actual: u32,
 }
 
-#[derive(Clone, Debug)]
-struct PartiallyBalloonedPage {
-    addr: u64,
-    bitmap: Vec<u64>,
-    page_size: u64,
-}
-
-impl PartiallyBalloonedPage {
-    fn new() -> Self {
-        let page_size = get_page_size();
-        let len = (page_size >> VIRTIO_BALLOON_PFN_SHIFT).div_ceil(64);
-        // Initial each padding bit as 1 in bitmap.
-        let mut bitmap = vec![0_u64; len as usize];
-        let pad_num = len * 64 - (page_size >> VIRTIO_BALLOON_PFN_SHIFT);
-        bitmap[(len - 1) as usize] = !((1 << (64 - pad_num)) - 1);
-        Self {
-            addr: 0,
-            bitmap,
-            page_size,
-        }
-    }
-
-    fn pfn_match(&self, addr: u64) -> bool {
-        self.addr == addr & !(self.page_size - 1)
-    }
-
-    fn bitmap_full(&self) -> bool {
-        self.bitmap.iter().all(|b| *b == u64::MAX)
-    }
-
-    fn set_bit(&mut self, addr: u64) {
-        let addr_offset = (addr % self.page_size) >> VIRTIO_BALLOON_PFN_SHIFT;
-        self.bitmap[(addr_offset / 64) as usize] |= 1 << (addr_offset % 64);
-    }
-
-    fn reset(&mut self) {
-        let len = (self.page_size >> VIRTIO_BALLOON_PFN_SHIFT).div_ceil(64);
-        self.addr = 0;
-        self.bitmap = vec![0; len as usize];
-        let pad_num = len * 64 - (self.page_size >> VIRTIO_BALLOON_PFN_SHIFT);
-        self.bitmap[(len - 1) as usize] = !((1 << (64 - pad_num)) - 1);
-    }
-}
-
 const CONFIG_ACTUAL_OFFSET: u64 = 4;
 const CONFIG_ACTUAL_SIZE: usize = 4;
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioBalloonConfig {}
-
+#[derive(Debug)]
 enum BalloonStatsState {
     WaitingForInitialDescriptor,
     Idle { descriptor_index: u16 },
@@ -284,30 +264,30 @@ struct BalloonStatsHandler {
 }
 
 struct BalloonEpollHandler {
-    mem: GuestMemoryAtomic<GuestMemory>,
+    mem: GuestMemory,
     queues: Vec<Queue>,
     interrupt_cb: Arc<dyn VirtioInterrupt>,
     inflate_queue_evt: EventFd,
     deflate_queue_evt: EventFd,
     stats_handler: Option<BalloonStatsHandler>,
     reporting_queue_evt: Option<EventFd>,
-    reporting_queue_index: Option<usize>,
+    // Position in queues and the queue index used for interrupts
+    reporting_queue_index: Option<(usize, u16)>,
     kill_evt: EventFd,
     pause_evt: EventFd,
-    pbp: Option<PartiallyBalloonedPage>,
     access_platform: Option<Arc<dyn AccessPlatform>>,
 }
 
 impl BalloonEpollHandler {
     fn signal(&self, int_type: VirtioInterruptType) -> result::Result<(), Error> {
         self.interrupt_cb.trigger(int_type).map_err(|e| {
-            error!("Failed to signal used queue: {e:?}");
+            error!("Failed to signal used queue: {e}");
             Error::FailedSignal(e)
         })
     }
 
-    fn advise_memory_range(
-        memory: &GuestMemory,
+    fn advise_memory_range<M: GuestMemoryBackend>(
+        memory: &M,
         range_base: GuestAddress,
         range_len: usize,
         advice: libc::c_int,
@@ -322,13 +302,17 @@ impl BalloonEpollHandler {
                 libc::madvise(slice.ptr_guard_mut().as_ptr().cast(),
                 range_len as libc::size_t, advice) };
         if res != 0 {
-            return Err(Error::MadviseFail(io::Error::last_os_error()));
+            return Err(Error::MadviseFail {
+                gpa: range_base.raw_value(),
+                size: range_len as u64,
+                source: io::Error::last_os_error(),
+            });
         }
         Ok(())
     }
 
-    fn release_memory_range(
-        memory: &GuestMemory,
+    fn release_memory_range<M: GuestMemoryBackend<R = GuestRegion>>(
+        memory: &M,
         range_base: GuestAddress,
         range_len: usize,
     ) -> result::Result<(), Error> {
@@ -368,7 +352,11 @@ impl BalloonEpollHandler {
             };
 
             if res != 0 {
-                Err(Error::FallocateFail(io::Error::last_os_error()))
+                Err(Error::FallocateFail {
+                    gpa: range_base.raw_value(),
+                    size: len,
+                    source: io::Error::last_os_error(),
+                })
             } else {
                 Ok(())
             }
@@ -377,105 +365,96 @@ impl BalloonEpollHandler {
         }
     }
 
-    fn release_memory_range_partial_page(
-        pbp: &mut Option<PartiallyBalloonedPage>,
-        memory: &GuestMemory,
-        range_base: GuestAddress,
-    ) -> result::Result<(), Error> {
-        let page_size: u64 = get_page_size();
-        if pbp.is_none() {
-            *pbp = Some(PartiallyBalloonedPage::new());
-        }
-
-        if !pbp.as_ref().unwrap().pfn_match(range_base.0) {
-            // We are trying to free memory region in a different pfn with current pbp. Flush pbp.
-            pbp.as_mut().unwrap().reset();
-            pbp.as_mut().unwrap().addr = align_page_size_down(range_base.0);
-        }
-
-        pbp.as_mut().unwrap().set_bit(range_base.0);
-        if pbp.as_ref().unwrap().bitmap_full() {
-            Self::release_memory_range(
-                memory,
-                vm_memory::GuestAddress(pbp.as_ref().unwrap().addr),
-                page_size as usize,
-            )?;
-
-            pbp.as_mut().unwrap().reset();
-        }
-
-        Ok(())
-    }
-
-    fn process_inflate_addresses(
-        &mut self,
-        memory: &GuestMemory,
+    fn process_inflate_addresses<M: GuestMemoryBackend>(
+        memory: &M,
         addresses: &mut SmallVec<[GuestAddress; VIRTIO_BALLOON_PFNS_PER_BATCH]>,
+        page_size: u64,
+        pending: &mut Option<Range<u64>>,
+        mut release: impl FnMut(Range<u64>),
     ) {
-        // The balloon always deals with 4 KiB pages. Use partial page handling
-        // if the host page size differs from that.
-        if get_page_size() as usize != VIRTIO_BALLOON_PAGE_SIZE {
-            for &address in addresses.iter() {
-                if let Err(e) =
-                    Self::release_memory_range_partial_page(&mut self.pbp, memory, address)
-                {
-                    warn!("Failed to release memory at address {:#x}: {e}", address.0);
-                }
-            }
-            return;
-        }
-
+        let page_mask = !(page_size - 1);
+        // The last host page in input order may be completed by the next batch.
+        let mut partial_page = addresses.last().map(|addr| addr.0 & page_mask);
+        // Linux lists pages in reverse allocation order, but emits the PFNs
+        // within each guest page in ascending order.
         addresses.sort_unstable();
         addresses.dedup();
-        let same_region = |prev: &GuestAddress, next: &GuestAddress| {
-            let prev_region = memory.find_region(*prev).map(GuestMemoryRegion::start_addr);
-            let next_region = memory.find_region(*next).map(GuestMemoryRegion::start_addr);
-            prev_region == next_region
-        };
 
-        for region_addresses in addresses.chunk_by(same_region) {
-            let mut range_base = region_addresses[0];
-            let mut range_len = VIRTIO_BALLOON_PAGE_SIZE;
-            let mut previous_address = region_addresses[0];
-
-            for &address in &region_addresses[1..] {
-                if previous_address.checked_add(VIRTIO_BALLOON_PAGE_SIZE as u64) == Some(address) {
-                    range_len += VIRTIO_BALLOON_PAGE_SIZE;
-                } else {
-                    if let Err(e) = Self::release_memory_range(memory, range_base, range_len) {
-                        warn!("Failed to release ballooned memory range: {e}");
-                    }
-                    range_base = address;
-                    range_len = VIRTIO_BALLOON_PAGE_SIZE;
+        // A later run in this batch may adjoin the previous batch's pending
+        // range, even if the first run does not.
+        let mut next_pending = None;
+        let mut remaining = addresses.as_slice();
+        while let Some(&first) = remaining.first() {
+            let Some(region) = memory.find_region(first) else {
+                warn!("Invalid balloon page address {:#x}", first.0);
+                let count = remaining
+                    .iter()
+                    .take_while(|addr| !memory.address_in_range(**addr))
+                    .count();
+                remaining = &remaining[count..];
+                continue;
+            };
+            let last_addr = region.last_addr();
+            let count = remaining.partition_point(|addr| *addr <= last_addr);
+            let (pages, rest) = remaining.split_at(count);
+            remaining = rest;
+            for run in pages.chunk_by(|a, b| a.0 + VIRTIO_BALLOON_PAGE_SIZE as u64 == b.0) {
+                // Only discard host pages entirely covered by this run and region.
+                let start = run[0].0.next_multiple_of(page_size);
+                let end = (run.last().unwrap().0 + VIRTIO_BALLOON_PAGE_SIZE as u64)
+                    .min(last_addr.0.saturating_add(1))
+                    & page_mask;
+                if start >= end {
+                    continue;
                 }
-                previous_address = address;
+                if partial_page.is_some_and(|page| (start..end).contains(&page)) {
+                    partial_page = None;
+                }
+                if let Some(prev) = pending
+                    && start <= prev.end
+                    && prev.start <= end
+                    && region.to_region_addr(GuestAddress(prev.start)).is_some()
+                {
+                    prev.start = prev.start.min(start);
+                    prev.end = prev.end.max(end);
+                } else if let Some(prev) = next_pending.replace(start..end) {
+                    release(prev);
+                }
             }
+        }
 
-            if let Err(e) = Self::release_memory_range(memory, range_base, range_len) {
-                warn!("Failed to release ballooned memory range: {e}");
-            }
+        if let Some(next) = next_pending
+            && let Some(prev) = pending.replace(next)
+        {
+            release(prev);
+        }
+
+        if let Some(page) = partial_page {
+            addresses.retain(|addr| addr.0 & page_mask == page);
+        } else {
+            addresses.clear();
         }
     }
 
     fn process_queue(&mut self, queue_index: u16) -> result::Result<(), Error> {
         let mut used_descs = false;
-        while let Some(mut desc_chain) =
-            self.queues[queue_index as usize].pop_descriptor_chain(self.mem.memory())
-        {
+        let page_size = get_page_size();
+        let memory = &*self.mem.memory();
+        while let Some(mut desc_chain) = self.queues[queue_index as usize].pop_checked_chain(
+            memory,
+            self.access_platform.as_deref(),
+            AccessType::Read,
+        ) {
             let data_chunk_size = size_of::<u32>();
-
-            let results: SmallVec<[_; 4]> = desc_chain
-                .checked_iter(self.access_platform.as_deref())
-                .collect();
-            for result in results {
-                let desc = match result {
-                    Ok(d) => d,
-                    Err(_) => break,
-                };
-                if desc.is_write_only() {
-                    warn!("Skipping device-writable descriptor on inflate/deflate queue");
-                    continue;
+            let mut inflate_addresses = SmallVec::new();
+            let mut pending = None;
+            let release = |range: Range<u64>| {
+                let len = (range.end - range.start) as usize;
+                if let Err(e) = Self::release_memory_range(memory, GuestAddress(range.start), len) {
+                    warn!("Failed to release ballooned memory range: {e}");
                 }
+            };
+            while let Some(Ok(desc)) = desc_chain.next() {
                 if !(desc.len() as usize).is_multiple_of(data_chunk_size) {
                     warn!(
                         "Skipping descriptor with length {} not a multiple of {data_chunk_size}",
@@ -484,15 +463,13 @@ impl BalloonEpollHandler {
                     continue;
                 }
 
-                let mut inflate_addresses: SmallVec<[GuestAddress; VIRTIO_BALLOON_PFNS_PER_BATCH]> =
-                    SmallVec::new();
                 let mut offset = 0u64;
                 while offset < desc.len() as u64 {
                     let Some(addr) = desc.addr().checked_add(offset) else {
                         warn!("Address overflow in balloon descriptor");
                         break;
                     };
-                    let pfn: u32 = match desc_chain.memory().read_obj(addr) {
+                    let pfn: u32 = match memory.read_obj(addr) {
                         Ok(v) => v,
                         Err(e) => {
                             warn!("Failed to read PFN from descriptor: {e}");
@@ -503,28 +480,38 @@ impl BalloonEpollHandler {
 
                     match queue_index {
                         INFLATE_QUEUE => {
+                            if inflate_addresses.len() >= VIRTIO_BALLOON_PFNS_PER_BATCH {
+                                Self::process_inflate_addresses(
+                                    memory,
+                                    &mut inflate_addresses,
+                                    page_size,
+                                    &mut pending,
+                                    release,
+                                );
+                            }
                             inflate_addresses
                                 .push(GuestAddress(u64::from(pfn) << VIRTIO_BALLOON_PFN_SHIFT));
-                            if inflate_addresses.len() == VIRTIO_BALLOON_PFNS_PER_BATCH {
-                                self.process_inflate_addresses(
-                                    desc_chain.memory(),
-                                    &mut inflate_addresses,
-                                );
-                                inflate_addresses.clear();
-                            }
                         }
                         DEFLATE_QUEUE => {} // Nothing to do on deflate
                         _ => return Err(Error::InvalidQueueIndex(queue_index)),
                     }
                 }
-
-                if queue_index == INFLATE_QUEUE {
-                    self.process_inflate_addresses(desc_chain.memory(), &mut inflate_addresses);
-                }
             }
 
+            if queue_index == INFLATE_QUEUE {
+                Self::process_inflate_addresses(
+                    memory,
+                    &mut inflate_addresses,
+                    page_size,
+                    &mut pending,
+                    release,
+                );
+                if let Some(range) = pending {
+                    release(range);
+                }
+            }
             self.queues[queue_index as usize]
-                .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                .add_used(memory, desc_chain.head_index(), 0)
                 .map_err(Error::QueueAddUsed)?;
             used_descs = true;
         }
@@ -537,23 +524,16 @@ impl BalloonEpollHandler {
     }
 
     fn parse_stats_descriptor<M>(
-        desc_chain: &mut virtio_queue::DescriptorChain<M>,
-        access_platform: Option<&dyn AccessPlatform>,
+        desc_chain: &mut CheckedDescriptorChain<'_, M>,
     ) -> BalloonStatsResult
     where
-        M: Deref<Target = GuestMemory>,
+        M: Deref,
+        M::Target: GuestMemoryBackend,
     {
-        let results: SmallVec<[_; 4]> = desc_chain.checked_iter(access_platform).collect();
         let mut data = Vec::new();
 
-        for result in results {
-            let desc =
-                result.map_err(|addr| BalloonStatsError::InvalidDescriptor(addr.raw_value()))?;
-            if desc.is_write_only() {
-                return Err(BalloonStatsError::InvalidDescriptor(
-                    desc.addr().raw_value(),
-                ));
-            }
+        while let Some(result) = desc_chain.next() {
+            let desc = result.map_err(BalloonStatsError::InvalidDescriptor)?;
 
             let old_len = data.len();
             let new_len = data
@@ -581,12 +561,15 @@ impl BalloonEpollHandler {
             }
             stats_handler.queue_index
         };
-        let Some(mut desc_chain) = self.queues[queue_index].pop_descriptor_chain(self.mem.memory())
-        else {
+        let Some(mut desc_chain) = self.queues[queue_index].pop_checked_chain(
+            self.mem.memory(),
+            self.access_platform.as_deref(),
+            AccessType::Read,
+        ) else {
             return Ok(());
         };
         let descriptor_index = desc_chain.head_index();
-        let stats = Self::parse_stats_descriptor(&mut desc_chain, self.access_platform.as_deref());
+        let stats = Self::parse_stats_descriptor(&mut desc_chain);
 
         let stats_handler = self.stats_handler.as_mut().unwrap();
         match stats {
@@ -633,21 +616,28 @@ impl BalloonEpollHandler {
         Ok(())
     }
 
-    fn process_reporting_queue(&mut self, queue_index: usize) -> result::Result<(), Error> {
+    fn process_reporting_queue(
+        &mut self,
+        queue_index: usize,
+        interrupt_index: u16,
+    ) -> result::Result<(), Error> {
+        let page_size = get_page_size();
         let mut used_descs = false;
-        while let Some(mut desc_chain) =
-            self.queues[queue_index].pop_descriptor_chain(self.mem.memory())
-        {
-            let mut descs_len = 0;
-            let results: SmallVec<[_; 4]> = desc_chain
-                .checked_iter(self.access_platform.as_deref())
-                .collect();
-            for result in results {
-                let desc = match result {
-                    Ok(d) => d,
-                    Err(_) => break,
-                };
-                descs_len += desc.len();
+        while let Some(mut desc_chain) = self.queues[queue_index].pop_checked_chain(
+            self.mem.memory(),
+            self.access_platform.as_deref(),
+            AccessType::Write,
+        ) {
+            while let Some(Ok(desc)) = desc_chain.next() {
+                if !desc.addr().raw_value().is_multiple_of(page_size)
+                    || !u64::from(desc.len()).is_multiple_of(page_size)
+                {
+                    warn!(
+                        "Skipping unaligned reported range at {:#x}",
+                        desc.addr().raw_value()
+                    );
+                    continue;
+                }
                 if let Err(e) = Self::release_memory_range(
                     desc_chain.memory(),
                     desc.addr(),
@@ -658,13 +648,13 @@ impl BalloonEpollHandler {
             }
 
             self.queues[queue_index]
-                .add_used(desc_chain.memory(), desc_chain.head_index(), descs_len)
+                .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
                 .map_err(Error::QueueAddUsed)?;
             used_descs = true;
         }
 
         if used_descs {
-            self.signal(VirtioInterruptType::Queue(queue_index as u16))
+            self.signal(VirtioInterruptType::Queue(interrupt_index))
         } else {
             Ok(())
         }
@@ -686,7 +676,7 @@ impl BalloonEpollHandler {
         // but its original queue kick is not. Recover it before waiting on epoll.
         if self.stats_handler.is_some() {
             self.process_stats_queue()
-                .map_err(|e| EpollHelperError::HandleEvent(anyhow!(e)))?;
+                .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
         }
         helper.run(pause_common, self)?;
 
@@ -703,53 +693,42 @@ impl EpollHelperHandler for BalloonEpollHandler {
         let ev_type = event.data as u16;
         match ev_type {
             INFLATE_QUEUE_EVENT => {
-                self.inflate_queue_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!(
-                        "Failed to get inflate queue event: {e:?}"
-                    ))
-                })?;
-                self.process_queue(INFLATE_QUEUE).map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!(
-                        "Failed to signal used inflate queue: {e:?}"
-                    ))
-                })?;
+                self.inflate_queue_evt
+                    .read()
+                    .map_err(Error::ReadInflateQueueEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
+                self.process_queue(INFLATE_QUEUE)
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
             }
             DEFLATE_QUEUE_EVENT => {
-                self.deflate_queue_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!(
-                        "Failed to get deflate queue event: {e:?}"
-                    ))
-                })?;
-                self.process_queue(DEFLATE_QUEUE).map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!(
-                        "Failed to signal used deflate queue: {e:?}"
-                    ))
-                })?;
+                self.deflate_queue_evt
+                    .read()
+                    .map_err(Error::ReadDeflateQueueEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
+                self.process_queue(DEFLATE_QUEUE)
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
             }
             STATS_QUEUE_EVENT => {
                 let stats_handler = self.stats_handler.as_ref().ok_or_else(|| {
-                    EpollHelperError::HandleEvent(anyhow!(
-                        "Invalid stats queue event as no eventfd registered"
-                    ))
+                    EpollHelperError::HandleEvent(Error::UnregisteredStatsQueueEvent.into())
                 })?;
-                stats_handler.queue_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to get stats queue event: {e:?}"))
-                })?;
-                self.process_stats_queue().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to process stats queue: {e:?}"))
-                })?;
+                stats_handler
+                    .queue_evt
+                    .read()
+                    .map_err(Error::ReadStatsQueueEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
+                self.process_stats_queue()
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
             }
             STATS_REQUEST_EVENT => {
                 let stats_handler = self.stats_handler.as_ref().ok_or_else(|| {
-                    EpollHelperError::HandleEvent(anyhow!(
-                        "Invalid stats request event as no eventfd registered"
-                    ))
+                    EpollHelperError::HandleEvent(Error::UnregisteredStatsRequestEvent.into())
                 })?;
-                stats_handler.request_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!(
-                        "Failed to get stats request event: {e:?}"
-                    ))
-                })?;
+                stats_handler
+                    .request_evt
+                    .read()
+                    .map_err(Error::ReadStatsRequestEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
 
                 while self
                     .stats_handler
@@ -759,35 +738,26 @@ impl EpollHelperHandler for BalloonEpollHandler {
                     .try_recv()
                     .is_ok()
                 {}
-                self.process_stats_request().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!(
-                        "Failed to request balloon statistics: {e:?}"
-                    ))
-                })?;
+                self.process_stats_request()
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
             }
             REPORTING_QUEUE_EVENT => {
                 if let Some(reporting_queue_evt) = self.reporting_queue_evt.as_ref() {
-                    reporting_queue_evt.read().map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!(
-                            "Failed to get reporting queue event: {e:?}"
-                        ))
-                    })?;
-                    let qi = self.reporting_queue_index.unwrap();
-                    self.process_reporting_queue(qi).map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!(
-                            "Failed to signal used reporting queue: {e:?}"
-                        ))
-                    })?;
+                    reporting_queue_evt
+                        .read()
+                        .map_err(Error::ReadReportingQueueEvent)
+                        .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
+                    let (qi, interrupt_index) = self.reporting_queue_index.unwrap();
+                    self.process_reporting_queue(qi, interrupt_index)
+                        .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
                 } else {
-                    return Err(EpollHelperError::HandleEvent(anyhow!(
-                        "Invalid reporting queue event as no eventfd registered"
-                    )));
+                    return Err(EpollHelperError::HandleEvent(
+                        Error::UnregisteredReportingQueueEvent.into(),
+                    ));
                 }
             }
             _ => {
-                return Err(EpollHelperError::HandleEvent(anyhow!(
-                    "Unknown event for virtio-balloon"
-                )));
+                return Err(EpollHelperError::UnexpectedEvent(ev_type));
             }
         }
 
@@ -945,6 +915,12 @@ impl Balloon {
     }
 }
 
+fn take_queue(queues: &mut Vec<(u16, Queue, EventFd)>, index: u16) -> Option<(Queue, EventFd)> {
+    let position = queues.iter().position(|(i, _, _)| *i == index)?;
+    let (_, queue, queue_evt) = queues.remove(position);
+    Some((queue, queue_evt))
+}
+
 impl VirtioDevice for Balloon {
     fn device_type(&self) -> u32 {
         self.common.device_type
@@ -962,8 +938,12 @@ impl VirtioDevice for Balloon {
         self.common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.common.check_features()
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        self.read_config_from_slice(self.config.as_slice(), offset, data);
+        self.read_config_from_slice(self.config.as_bytes(), offset, data);
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
@@ -977,7 +957,7 @@ impl VirtioDevice for Balloon {
             return;
         }
 
-        let config = self.config.as_mut_slice();
+        let config = self.config.as_mut_bytes();
         let config_len = config.len() as u64;
         let data_len = data.len() as u64;
         if offset + data_len > config_len {
@@ -1004,52 +984,68 @@ impl VirtioDevice for Balloon {
             interrupt_cb,
             mut queues,
             device_status,
+            ..
         } = context;
+        if [INFLATE_QUEUE, DEFLATE_QUEUE]
+            .iter()
+            .any(|index| !queues.iter().any(|(i, _, _)| i == index))
+        {
+            error!("Inflate and deflate queues must be enabled");
+            return Err(crate::ActivateError::BadActivate);
+        }
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
         *self.stats_cache.lock().unwrap() = None;
         let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
 
         let mut virtqueues = Vec::new();
-        let (_, queue, queue_evt) = queues.remove(0);
+        let (queue, inflate_queue_evt) = take_queue(&mut queues, INFLATE_QUEUE).unwrap();
         virtqueues.push(queue);
-        let inflate_queue_evt = queue_evt;
-        let (_, queue, queue_evt) = queues.remove(0);
+        let (queue, deflate_queue_evt) = take_queue(&mut queues, DEFLATE_QUEUE).unwrap();
         virtqueues.push(queue);
-        let deflate_queue_evt = queue_evt;
 
-        let stats_handler =
-            if self.common.feature_acked(VIRTIO_BALLOON_F_STATS_VQ) && !queues.is_empty() {
-                let qi = virtqueues.len();
-                let (_, queue, queue_evt) = queues.remove(0);
-                virtqueues.push(queue);
+        let stats_acked = self.common.feature_acked(VIRTIO_BALLOON_F_STATS_VQ);
+        let stats_queue = if stats_acked {
+            take_queue(&mut queues, STATS_QUEUE)
+        } else {
+            None
+        };
+        let stats_handler = if let Some((queue, queue_evt)) = stats_queue {
+            let qi = virtqueues.len();
+            virtqueues.push(queue);
 
-                let _ = self.stats_request_evt.read();
-                let (request_sender, request_receiver) = mpsc::channel();
-                self.stats_request_sender = Some(request_sender);
-                let request_evt = self
-                    .stats_request_evt
-                    .try_clone()
-                    .map_err(crate::ActivateError::CloneEventFd)?;
+            let _ = self.stats_request_evt.read();
+            let (request_sender, request_receiver) = mpsc::channel();
+            self.stats_request_sender = Some(request_sender);
+            let request_evt = self
+                .stats_request_evt
+                .try_clone()
+                .map_err(crate::ActivateError::CloneEventFd)?;
 
-                Some(BalloonStatsHandler {
-                    queue_evt,
-                    queue_index: qi,
-                    request_evt,
-                    request_receiver,
-                    stats_cache: Arc::clone(&self.stats_cache),
-                    state: BalloonStatsState::WaitingForInitialDescriptor,
-                })
-            } else {
-                self.stats_request_sender = None;
-                None
-            };
+            Some(BalloonStatsHandler {
+                queue_evt,
+                queue_index: qi,
+                request_evt,
+                request_receiver,
+                stats_cache: Arc::clone(&self.stats_cache),
+                state: BalloonStatsState::WaitingForInitialDescriptor,
+            })
+        } else {
+            self.stats_request_sender = None;
+            None
+        };
 
+        // The stats queue is omitted from the queue numbering if not negotiated.
+        let reporting_queue = if self.common.feature_acked(VIRTIO_BALLOON_F_REPORTING) {
+            let index = STATS_QUEUE + u16::from(stats_acked);
+            take_queue(&mut queues, index).map(|queue| (index, queue))
+        } else {
+            None
+        };
         let (reporting_queue_evt, reporting_queue_index) =
-            if self.common.feature_acked(VIRTIO_BALLOON_F_REPORTING) && !queues.is_empty() {
+            if let Some((index, (queue, queue_evt))) = reporting_queue {
                 let qi = virtqueues.len();
-                let (_, queue, queue_evt) = queues.remove(0);
                 virtqueues.push(queue);
-                (Some(queue_evt), Some(qi))
+                (Some(queue_evt), Some((qi, index)))
             } else {
                 (None, None)
             };
@@ -1065,7 +1061,6 @@ impl VirtioDevice for Balloon {
             reporting_queue_index,
             kill_evt,
             pause_evt,
-            pbp: None,
             access_platform: self.common.access_platform(),
         };
 
@@ -1126,11 +1121,14 @@ impl Migratable for Balloon {}
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+    use std::sync::atomic::AtomicU8;
+    use std::time::Duration;
+
+    use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
     use vm_virtio::queue::testing::VirtQueue;
 
     use super::*;
-
-    type TestMemory = GuestMemory;
 
     struct NoopInterrupt;
 
@@ -1138,26 +1136,17 @@ mod tests {
         fn trigger(&self, _int_type: VirtioInterruptType) -> io::Result<()> {
             Ok(())
         }
-
-        fn set_notifier(
-            &self,
-            _int_type: u32,
-            _notifier: Option<EventFd>,
-            _vm: &dyn hypervisor::Vm,
-        ) -> io::Result<()> {
-            Ok(())
-        }
     }
 
     fn create_stats_handler(
-        memory: &TestMemory,
+        memory: &GuestMemory,
         queue: Queue,
         state: BalloonStatsState,
     ) -> BalloonEpollHandler {
         let (_, request_receiver) = mpsc::channel();
 
         BalloonEpollHandler {
-            mem: GuestMemoryAtomic::new(memory.clone()),
+            mem: memory.clone(),
             queues: vec![queue],
             interrupt_cb: Arc::new(NoopInterrupt),
             inflate_queue_evt: EventFd::new(EFD_NONBLOCK).unwrap(),
@@ -1174,7 +1163,6 @@ mod tests {
             reporting_queue_index: None,
             kill_evt: EventFd::new(EFD_NONBLOCK).unwrap(),
             pause_evt: EventFd::new(EFD_NONBLOCK).unwrap(),
-            pbp: None,
             access_platform: None,
         }
     }
@@ -1214,11 +1202,12 @@ mod tests {
         let region = vm_memory::GuestRegionMmap::new(mmap, GuestAddress(0))
             .unwrap()
             .into();
-        let memory = GuestMemory::from_regions(vec![region]).unwrap();
+        let guest_memory = GuestMemory::from_regions(vec![region]).unwrap();
+        let memory = guest_memory.memory();
         memory.write_slice(&[0xa5], GuestAddress(0)).unwrap();
         assert_eq!(memory.read_obj::<u8>(GuestAddress(0)).unwrap(), 0xa5);
 
-        let res = BalloonEpollHandler::release_memory_range(&memory, GuestAddress(0), 4096);
+        let res = BalloonEpollHandler::release_memory_range(&*memory, GuestAddress(0), 4096);
         assert!(res.is_ok(), "release_memory_range failed: {res:?}");
         assert_eq!(memory.read_obj::<u8>(GuestAddress(0)).unwrap(), 0x5a);
         assert_eq!(fs::read(backing_file.as_path()).unwrap(), original);
@@ -1237,46 +1226,64 @@ mod tests {
     }
 
     #[test]
-    fn process_inflate_addresses_releases_coalesced_ranges() {
-        let page_size = get_page_size() as usize;
-        if page_size != VIRTIO_BALLOON_PAGE_SIZE {
-            return;
+    fn process_inflate_addresses_coalesces_linux_pfn_order() {
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
+        let memory = guest_memory.memory();
+        for host_page_size in [4096, 65536] {
+            for pfns_per_guest_page in [1, 16] {
+                // fill_balloon() lists guest pages in reverse allocation order,
+                // but emits ascending PFNs within each page.
+                let mut addresses = (0..256)
+                    .step_by(pfns_per_guest_page)
+                    .rev()
+                    .flat_map(|start| start..start + pfns_per_guest_page)
+                    .map(|pfn| GuestAddress((pfn as u64) << VIRTIO_BALLOON_PFN_SHIFT))
+                    .collect();
+                let mut pending = None;
+                let mut released = Vec::new();
+                BalloonEpollHandler::process_inflate_addresses(
+                    &*memory,
+                    &mut addresses,
+                    host_page_size,
+                    &mut pending,
+                    |r| released.push(r),
+                );
+                released.extend(pending);
+                assert_eq!(released.len(), 1);
+                assert_eq!(released[0], 0..(1 << 20));
+            }
         }
+    }
 
-        let memory_size = page_size * 4;
-        let memory = TestMemory::from_ranges(&[(GuestAddress(0), memory_size)]).unwrap();
-        memory
-            .write_slice(&vec![0xa5; memory_size], GuestAddress(0))
-            .unwrap();
-        let mut handler = create_stats_handler(
-            &memory,
-            Queue::new(16).unwrap(),
-            BalloonStatsState::WaitingForInitialDescriptor,
-        );
-        let mut addresses: SmallVec<[GuestAddress; VIRTIO_BALLOON_PFNS_PER_BATCH]> = [3, 1, 0, 1]
-            .into_iter()
+    #[test]
+    fn process_inflate_addresses_releases_only_complete_host_pages() {
+        let page_size = 65536;
+        let guest_memory = GuestMemory::from_ranges(&[
+            (GuestAddress(0), 2 * page_size),
+            (GuestAddress(2 * page_size as u64), 3 * page_size),
+        ])
+        .unwrap();
+        let memory = guest_memory.memory();
+        // A 4 KiB guest returns all but PFN 63 in one inflate request.
+        // Its fourth 64 KiB host page must not be discarded.
+        let mut addresses = (0..63u64)
+            .chain(64..80)
+            .rev()
             .map(|pfn| GuestAddress(pfn << VIRTIO_BALLOON_PFN_SHIFT))
             .collect();
-
-        handler.process_inflate_addresses(&memory, &mut addresses);
-
-        assert_eq!(
-            &addresses[..],
-            &[
-                GuestAddress(0),
-                GuestAddress(page_size as u64),
-                GuestAddress((page_size * 3) as u64),
-            ]
+        let mut pending = None;
+        let mut released = Vec::new();
+        BalloonEpollHandler::process_inflate_addresses(
+            &*memory,
+            &mut addresses,
+            page_size as u64,
+            &mut pending,
+            |r| released.push(r),
         );
-        let mut data = vec![0xff; memory_size];
-        memory.read_slice(&mut data, GuestAddress(0)).unwrap();
-        assert!(data[..page_size * 2].iter().all(|byte| *byte == 0));
-        assert!(
-            data[page_size * 2..page_size * 3]
-                .iter()
-                .all(|byte| *byte == 0xa5)
-        );
-        assert!(data[page_size * 3..].iter().all(|byte| *byte == 0));
+        released.extend(pending);
+        released.sort_unstable_by_key(|r| r.start);
+        let p = page_size as u64;
+        assert_eq!(released, [0..2 * p, 2 * p..3 * p, 4 * p..5 * p]);
     }
 
     #[test]
@@ -1291,29 +1298,30 @@ mod tests {
         // whole host pages on hosts with pages larger than 4 KiB.
         for num_pfns in [512, 512 + pfns_per_page, 1024] {
             let balloon_size = num_pfns * VIRTIO_BALLOON_PAGE_SIZE;
-            let memory = TestMemory::from_ranges(&[
+            let guest_memory = GuestMemory::from_ranges(&[
                 (GuestAddress(0), PAGES_ADDRESS.0 as usize),
                 (PAGES_ADDRESS, balloon_size + page_size),
             ])
             .unwrap();
+            let memory = guest_memory.memory();
             memory
                 .write_slice(&vec![0xa5; balloon_size + page_size], PAGES_ADDRESS)
                 .unwrap();
             for index in 0..num_pfns {
                 let pfn = (PAGES_ADDRESS.0 >> VIRTIO_BALLOON_PFN_SHIFT) as u32 + index as u32;
                 memory
-                    .write_obj(
-                        pfn,
+                    .write_slice(
+                        pfn.as_bytes(),
                         PFNS_ADDRESS.unchecked_add((index * size_of::<u32>()) as u64),
                     )
                     .unwrap();
             }
-            let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &memory, 16);
+            let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &*memory, 16);
             guest_queue.dtable[0].set(PFNS_ADDRESS.0, (num_pfns * size_of::<u32>()) as u32, 0, 0);
             guest_queue.avail.ring[0].set(0);
             guest_queue.avail.idx.set(1);
             let mut handler = create_stats_handler(
-                &memory,
+                &guest_memory,
                 guest_queue.create_queue(),
                 BalloonStatsState::WaitingForInitialDescriptor,
             );
@@ -1326,6 +1334,143 @@ mod tests {
             assert!(data[..balloon_size].iter().all(|byte| *byte == 0));
             assert!(data[balloon_size..].iter().all(|byte| *byte == 0xa5));
         }
+    }
+
+    #[test]
+    fn process_inflate_queue_does_not_merge_partial_pages_across_buffers() {
+        const QUEUE_ADDRESS: GuestAddress = GuestAddress(0x1_0000);
+        const PFNS_ADDRESS: GuestAddress = GuestAddress(0x2_0000);
+        const PAGES_ADDRESS: GuestAddress = GuestAddress(0x10_0000);
+
+        let page_size = get_page_size() as usize;
+        if page_size == VIRTIO_BALLOON_PAGE_SIZE {
+            return;
+        }
+
+        let pfns_per_page = page_size / VIRTIO_BALLOON_PAGE_SIZE;
+        let guest_memory = GuestMemory::from_ranges(&[
+            (GuestAddress(0), PAGES_ADDRESS.0 as usize),
+            (PAGES_ADDRESS, page_size),
+        ])
+        .unwrap();
+        let memory = guest_memory.memory();
+        memory
+            .write_slice(&vec![0xa5; page_size], PAGES_ADDRESS)
+            .unwrap();
+        for index in 0..pfns_per_page {
+            let pfn = (PAGES_ADDRESS.0 >> VIRTIO_BALLOON_PFN_SHIFT) as u32 + index as u32;
+            memory
+                .write_slice(
+                    pfn.as_bytes(),
+                    PFNS_ADDRESS.unchecked_add((index * size_of::<u32>()) as u64),
+                )
+                .unwrap();
+        }
+
+        // Cover each half of the host page from a separate buffer.
+        let half_len = (pfns_per_page / 2 * size_of::<u32>()) as u32;
+        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &*memory, 16);
+        guest_queue.dtable[0].set(PFNS_ADDRESS.0, half_len, 0, 0);
+        guest_queue.dtable[1].set(PFNS_ADDRESS.0 + u64::from(half_len), half_len, 0, 0);
+        guest_queue.avail.ring[0].set(0);
+        guest_queue.avail.ring[1].set(1);
+        guest_queue.avail.idx.set(2);
+        let mut handler = create_stats_handler(
+            &guest_memory,
+            guest_queue.create_queue(),
+            BalloonStatsState::WaitingForInitialDescriptor,
+        );
+
+        handler.process_queue(INFLATE_QUEUE).unwrap();
+
+        assert_eq!(guest_queue.used.idx.get(), 2);
+        let mut data = vec![0; page_size];
+        memory.read_slice(&mut data, PAGES_ADDRESS).unwrap();
+        assert!(data.iter().all(|byte| *byte == 0xa5));
+    }
+
+    struct QueueInterruptSender(Mutex<mpsc::Sender<u16>>);
+
+    impl VirtioInterrupt for QueueInterruptSender {
+        fn trigger(&self, int_type: VirtioInterruptType) -> io::Result<()> {
+            if let VirtioInterruptType::Queue(queue_index) = int_type {
+                self.0.lock().unwrap().send(queue_index).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reporting_queue_uses_its_own_index() {
+        const PAGES_ADDRESS: GuestAddress = GuestAddress(0x10_0000);
+
+        // Negotiate statistics but only enable the inflate, deflate and
+        // reporting queues.
+        let page_size = get_page_size() as usize;
+        let mut balloon = Balloon::new(
+            "balloon0".to_string(),
+            0,
+            false,
+            true,
+            false,
+            SeccompAction::Allow,
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+            None,
+        )
+        .unwrap();
+        balloon.common.acked_features =
+            1u64 << VIRTIO_BALLOON_F_STATS_VQ | 1u64 << VIRTIO_BALLOON_F_REPORTING;
+        let guest_memory = GuestMemory::from_ranges(&[
+            (GuestAddress(0), PAGES_ADDRESS.0 as usize),
+            (PAGES_ADDRESS, page_size),
+        ])
+        .unwrap();
+        let memory = guest_memory.memory();
+        let inflate_queue = VirtQueue::new(GuestAddress(0x1_0000), &*memory, 16);
+        let deflate_queue = VirtQueue::new(GuestAddress(0x2_0000), &*memory, 16);
+        let reporting_queue = VirtQueue::new(GuestAddress(0x3_0000), &*memory, 16);
+        reporting_queue.dtable[0].set(
+            PAGES_ADDRESS.0,
+            page_size as u32,
+            VRING_DESC_F_WRITE as u16,
+            0,
+        );
+        reporting_queue.avail.ring[0].set(0);
+        reporting_queue.avail.idx.set(1);
+        let reporting_queue_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        let (tx, rx) = mpsc::channel();
+
+        balloon
+            .activate(ActivationContext {
+                mem: guest_memory,
+                interrupt_cb: Arc::new(QueueInterruptSender(Mutex::new(tx))),
+                queues: vec![
+                    (
+                        INFLATE_QUEUE,
+                        inflate_queue.create_queue(),
+                        EventFd::new(EFD_NONBLOCK).unwrap(),
+                    ),
+                    (
+                        DEFLATE_QUEUE,
+                        deflate_queue.create_queue(),
+                        EventFd::new(EFD_NONBLOCK).unwrap(),
+                    ),
+                    (
+                        3,
+                        reporting_queue.create_queue(),
+                        reporting_queue_evt.try_clone().unwrap(),
+                    ),
+                ],
+                device_status: Arc::new(AtomicU8::new(0)),
+                restoring: false,
+            })
+            .unwrap();
+        reporting_queue_evt.write(1).unwrap();
+
+        let queue_index = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        balloon.reset();
+        assert_eq!(queue_index, 3);
+        assert_eq!(reporting_queue.used.idx.get(), 1);
     }
 
     #[test]
@@ -1374,10 +1519,10 @@ mod tests {
         let mut data = stat(VIRTIO_BALLOON_S_MEMFREE, 1024);
         data.push(0);
 
-        assert!(matches!(
+        assert_matches!(
             parse_balloon_stats(&data),
             Err(BalloonStatsError::InvalidBufferLength(11))
-        ));
+        );
     }
 
     #[test]
@@ -1394,7 +1539,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(balloon.stats(), Err(Error::StatsNotNegotiated)));
+        assert_matches!(balloon.stats(), Err(Error::StatsNotNegotiated));
     }
 
     #[test]
@@ -1484,8 +1629,9 @@ mod tests {
         const QUEUE_ADDRESS: GuestAddress = GuestAddress(0x1_0000);
         const STATS_ADDRESS: GuestAddress = GuestAddress(0x1_000);
 
-        let memory = TestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
-        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &memory, 16);
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
+        let memory = guest_memory.memory();
+        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &*memory, 16);
         let initial = stat(VIRTIO_BALLOON_S_MEMFREE, 100);
         memory.write_slice(&initial, STATS_ADDRESS).unwrap();
         guest_queue.dtable[0].set(STATS_ADDRESS.raw_value(), initial.len() as u32, 0, 0);
@@ -1493,7 +1639,7 @@ mod tests {
         guest_queue.avail.idx.set(1);
 
         let mut handler = create_stats_handler(
-            &memory,
+            &guest_memory,
             guest_queue.create_queue(),
             BalloonStatsState::WaitingForInitialDescriptor,
         );
@@ -1517,18 +1663,18 @@ mod tests {
             .unwrap();
         assert_eq!(initial_snapshot.stats.free_memory, Some(100));
         assert!((before..=after).contains(&u128::from(initial_snapshot.last_update)));
-        assert!(matches!(
+        assert_matches!(
             &handler.stats_handler.as_ref().unwrap().state,
             BalloonStatsState::Idle {
                 descriptor_index: 0
             }
-        ));
+        );
 
         handler.process_stats_request().unwrap();
-        assert!(matches!(
+        assert_matches!(
             &handler.stats_handler.as_ref().unwrap().state,
             BalloonStatsState::Pending
-        ));
+        );
 
         let refreshed = stat(VIRTIO_BALLOON_S_MEMFREE, 200);
         memory.write_slice(&refreshed, STATS_ADDRESS).unwrap();
@@ -1547,12 +1693,12 @@ mod tests {
             .unwrap();
         assert_eq!(refreshed_snapshot.stats.free_memory, Some(200));
         assert!(refreshed_snapshot.last_update >= initial_snapshot.last_update);
-        assert!(matches!(
+        assert_matches!(
             &handler.stats_handler.as_ref().unwrap().state,
             BalloonStatsState::Idle {
                 descriptor_index: 0
             }
-        ));
+        );
     }
 
     #[test]
@@ -1560,13 +1706,14 @@ mod tests {
         const QUEUE_ADDRESS: GuestAddress = GuestAddress(0x1_0000);
         const STATS_ADDRESS: GuestAddress = GuestAddress(0x1_000);
 
-        let memory = TestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
-        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &memory, 16);
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
+        let memory = guest_memory.memory();
+        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &*memory, 16);
         guest_queue.dtable[0].set(STATS_ADDRESS.raw_value(), 10, 0, 0);
         guest_queue.avail.ring[0].set(0);
         guest_queue.avail.idx.set(1);
         let mut handler = create_stats_handler(
-            &memory,
+            &guest_memory,
             guest_queue.create_queue(),
             BalloonStatsState::Idle {
                 descriptor_index: 1,
@@ -1576,32 +1723,33 @@ mod tests {
         handler.process_stats_queue().unwrap();
 
         assert_eq!(handler.queues[0].next_avail(), 0);
-        assert!(matches!(
+        assert_matches!(
             &handler.stats_handler.as_ref().unwrap().state,
             BalloonStatsState::Idle {
                 descriptor_index: 1
             }
-        ));
+        );
     }
 
     #[test]
     fn stats_request_is_ignored_while_refresh_is_pending() {
         const QUEUE_ADDRESS: GuestAddress = GuestAddress(0x1_0000);
 
-        let memory = TestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
-        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &memory, 16);
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
+        let memory = guest_memory.memory();
+        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &*memory, 16);
         let mut handler = create_stats_handler(
-            &memory,
+            &guest_memory,
             guest_queue.create_queue(),
             BalloonStatsState::Pending,
         );
 
         handler.process_stats_request().unwrap();
 
-        assert!(matches!(
+        assert_matches!(
             &handler.stats_handler.as_ref().unwrap().state,
             BalloonStatsState::Pending
-        ));
+        );
     }
 
     #[test]
@@ -1609,19 +1757,20 @@ mod tests {
         const QUEUE_ADDRESS: GuestAddress = GuestAddress(0x1_0000);
         const STATS_ADDRESS: GuestAddress = GuestAddress(0x1_000);
 
-        let memory = TestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
-        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &memory, 16);
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
+        let memory = guest_memory.memory();
+        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &*memory, 16);
         let mut handler = create_stats_handler(
-            &memory,
+            &guest_memory,
             guest_queue.create_queue(),
             BalloonStatsState::WaitingForInitialDescriptor,
         );
 
         handler.process_stats_request().unwrap();
-        assert!(matches!(
+        assert_matches!(
             &handler.stats_handler.as_ref().unwrap().state,
             BalloonStatsState::WaitingForInitialDescriptor
-        ));
+        );
 
         let initial = stat(VIRTIO_BALLOON_S_MEMFREE, 100);
         memory.write_slice(&initial, STATS_ADDRESS).unwrap();
@@ -1629,12 +1778,12 @@ mod tests {
         guest_queue.avail.ring[0].set(0);
         guest_queue.avail.idx.set(1);
         handler.process_stats_queue().unwrap();
-        assert!(matches!(
+        assert_matches!(
             &handler.stats_handler.as_ref().unwrap().state,
             BalloonStatsState::Idle {
                 descriptor_index: 0
             }
-        ));
+        );
         assert_eq!(
             handler
                 .stats_handler
@@ -1655,19 +1804,17 @@ mod tests {
     fn stats_request_propagates_queue_error() {
         const QUEUE_ADDRESS: GuestAddress = GuestAddress(0x1_0000);
 
-        let memory = TestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
-        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &memory, 16);
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
+        let memory = guest_memory.memory();
+        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &*memory, 16);
         let mut handler = create_stats_handler(
-            &memory,
+            &guest_memory,
             guest_queue.create_queue(),
             BalloonStatsState::Idle {
                 descriptor_index: 16,
             },
         );
-        assert!(matches!(
-            handler.process_stats_request(),
-            Err(Error::QueueAddUsed(_))
-        ));
+        assert_matches!(handler.process_stats_request(), Err(Error::QueueAddUsed(_)));
     }
 
     #[test]
@@ -1675,13 +1822,14 @@ mod tests {
         const QUEUE_ADDRESS: GuestAddress = GuestAddress(0x1_0000);
         const INVALID_STATS_ADDRESS: GuestAddress = GuestAddress(0x3_0000);
 
-        let memory = TestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
-        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &memory, 16);
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x2_0000)]).unwrap();
+        let memory = guest_memory.memory();
+        let guest_queue = VirtQueue::new(QUEUE_ADDRESS, &*memory, 16);
         guest_queue.dtable[0].set(INVALID_STATS_ADDRESS.raw_value(), 10, 0, 0);
         guest_queue.avail.ring[0].set(0);
         guest_queue.avail.idx.set(1);
         let mut handler = create_stats_handler(
-            &memory,
+            &guest_memory,
             guest_queue.create_queue(),
             BalloonStatsState::Pending,
         );

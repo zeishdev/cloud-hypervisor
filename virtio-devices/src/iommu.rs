@@ -2,38 +2,44 @@
 //
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::{io, result};
+use std::{io, iter, process, result};
 
-use anyhow::anyhow;
 use event_monitor::event;
 use log::{debug, error, info, warn};
 use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use util::flatten_error_chain_to_string;
 use virtio_queue::{DescriptorChain, Queue, QueueT};
 use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
 use vm_device::interrupt::{InterruptRemapping, MsiIrqSourceConfig};
 use vm_memory::{
-    Address, ByteValued, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic,
-    GuestMemoryBackend, GuestMemoryError, GuestMemoryLoadGuard,
+    Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryError,
+    GuestMemoryRegion,
 };
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vm_virtio::{AccessPlatform, AccessType};
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
 use super::{
     ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError, EpollHelperHandler,
-    Error as DeviceError, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice,
-    VirtioDeviceType,
+    Error as DeviceError, FeatureResult, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1,
+    VirtioCommon, VirtioDevice, VirtioDeviceType,
 };
 use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
 use crate::thread_helper::PauseCommon;
 use crate::{DmaRemapping, GuestMemory, VirtioInterrupt, VirtioInterruptType};
+
+type EndpointId = u32;
+type DomainId = u32;
 
 /// Queues sizes
 const QUEUE_SIZE: u16 = 256;
@@ -58,6 +64,10 @@ const _EVENT_Q_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 2;
 const PROBE_PROP_SIZE: u32 =
     (size_of::<VirtioIommuProbeProperty>() + size_of::<VirtioIommuProbeResvMem>()) as u32;
 
+fn probe_size(reserved_regions: &[(u64, u64)]) -> u32 {
+    PROBE_PROP_SIZE * (1 + reserved_regions.len() as u32)
+}
+
 // Virtio IOMMU features
 
 const VIRTIO_IOMMU_F_INPUT_RANGE: u32 = 0;
@@ -67,7 +77,6 @@ const VIRTIO_IOMMU_F_MAP_UNMAP: u32 = 2;
 #[expect(dead_code)]
 const VIRTIO_IOMMU_F_BYPASS: u32 = 3;
 const VIRTIO_IOMMU_F_PROBE: u32 = 4;
-#[expect(dead_code)]
 const VIRTIO_IOMMU_F_MMIO: u32 = 5;
 const VIRTIO_IOMMU_F_BYPASS_CONFIG: u32 = 6;
 
@@ -82,21 +91,21 @@ const MAX_MAPPINGS_PER_DOMAIN: usize = 1 << 20;
 // domain map indefinitely with ATTACH-only requests.
 const MAX_DOMAINS: usize = 1 << 16;
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuRange32 {
     start: u32,
     end: u32,
 }
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuRange64 {
     start: u64,
     end: u64,
 }
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuConfig {
     page_size_mask: u64,
@@ -114,7 +123,7 @@ const VIRTIO_IOMMU_T_MAP: u8 = 3;
 const VIRTIO_IOMMU_T_UNMAP: u8 = 4;
 const VIRTIO_IOMMU_T_PROBE: u8 = 5;
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuReqHead {
     type_: u8,
@@ -135,7 +144,7 @@ const VIRTIO_IOMMU_S_NOENT: u8 = 6;
 const VIRTIO_IOMMU_S_FAULT: u8 = 7;
 const VIRTIO_IOMMU_S_NOMEM: u8 = 8;
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuReqTail {
     status: u8,
@@ -143,11 +152,11 @@ struct VirtioIommuReqTail {
 }
 
 /// ATTACH request
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuReqAttach {
-    domain: u32,
-    endpoint: u32,
+    domain: DomainId,
+    endpoint: EndpointId,
     flags: u32,
     reserved: [u8; 4],
 }
@@ -155,11 +164,11 @@ struct VirtioIommuReqAttach {
 const VIRTIO_IOMMU_ATTACH_F_BYPASS: u32 = 1;
 
 /// DETACH request
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuReqDetach {
-    domain: u32,
-    endpoint: u32,
+    domain: DomainId,
+    endpoint: EndpointId,
     _reserved: [u8; 8],
 }
 
@@ -171,10 +180,10 @@ const VIRTIO_IOMMU_MAP_F_MASK: u32 =
     VIRTIO_IOMMU_MAP_F_READ | VIRTIO_IOMMU_MAP_F_WRITE | VIRTIO_IOMMU_MAP_F_MMIO;
 
 /// MAP request
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuReqMap {
-    domain: u32,
+    domain: DomainId,
     virt_start: u64,
     virt_end: u64,
     phys_start: u64,
@@ -182,10 +191,10 @@ struct VirtioIommuReqMap {
 }
 
 /// UNMAP request
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuReqUnmap {
-    domain: u32,
+    domain: DomainId,
     virt_start: u64,
     virt_end: u64,
     _reserved: [u8; 4],
@@ -199,14 +208,14 @@ const VIRTIO_IOMMU_PROBE_T_RESV_MEM: u16 = 1;
 const VIRTIO_IOMMU_PROBE_T_MASK: u16 = 0xfff;
 
 /// PROBE request
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuReqProbe {
-    endpoint: u32,
+    endpoint: EndpointId,
     _reserved: [u64; 8],
 }
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuProbeProperty {
     type_: u16,
@@ -217,7 +226,7 @@ struct VirtioIommuProbeProperty {
 const VIRTIO_IOMMU_RESV_MEM_T_RESERVED: u8 = 0;
 const VIRTIO_IOMMU_RESV_MEM_T_MSI: u8 = 1;
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuProbeResvMem {
     subtype: u8,
@@ -246,46 +255,19 @@ const VIRTIO_IOMMU_FAULT_R_MAPPING: u32 = 2;
 
 /// Fault reporting through eventq
 #[expect(dead_code)]
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 struct VirtioIommuFault {
     reason: u8,
     reserved: [u8; 3],
     flags: u32,
-    endpoint: u32,
+    endpoint: EndpointId,
     reserved2: [u8; 4],
     address: u64,
 }
 
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuRange32 {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuRange64 {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuConfig {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuReqHead {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuReqTail {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuReqAttach {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuReqDetach {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuReqMap {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuReqUnmap {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuReqProbe {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuProbeProperty {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuProbeResvMem {}
-// SAFETY: data structure only contain integers and have no implicit padding
-unsafe impl ByteValued for VirtioIommuFault {}
-
 #[derive(Error, Debug)]
-enum Error {
+pub enum Error {
     #[error("Guest gave us bad memory addresses")]
     GuestMemory(#[source] GuestMemoryError),
     #[error("Guest gave us a write only descriptor that protocol says to read from")]
@@ -328,12 +310,18 @@ enum Error {
     DomainCountExceeded(usize),
     #[error("Guest sent us invalid PROBE request")]
     InvalidProbeRequest,
+    #[error("No such endpoint: {0}")]
+    MissingEndpoint(EndpointId),
     #[error("Failed to perform external mapping")]
     ExternalMapping(#[source] ExternalDmaMappingError),
-    #[error("Failed to perform external unmapping")]
-    ExternalUnmapping(#[source] ExternalDmaMappingError),
+    #[error("DMA backend already registered for IOMMU endpoint {0}")]
+    ExternalDmaMappingAlreadyRegistered(EndpointId),
     #[error("Failed adding used index")]
     QueueAddUsed(#[source] virtio_queue::Error),
+    #[error("Failed to get queue event")]
+    ReadQueueEvent(#[source] io::Error),
+    #[error("Failed to signal used queue")]
+    SignalUsedQueue(#[source] DeviceError),
 }
 
 impl Error {
@@ -352,11 +340,11 @@ impl Error {
             Self::InvalidMapRequestRange
             | Self::InvalidUnmapRequestRange
             | Self::InvalidUnmapRequestPartialOverlap => Some(VIRTIO_IOMMU_S_RANGE),
-            Self::InvalidMapRequestMissingDomain | Self::InvalidUnmapRequestMissingDomain => {
-                Some(VIRTIO_IOMMU_S_NOENT)
-            }
+            Self::InvalidMapRequestMissingDomain
+            | Self::InvalidUnmapRequestMissingDomain
+            | Self::MissingEndpoint(_) => Some(VIRTIO_IOMMU_S_NOENT),
             Self::MappingCountExceeded | Self::DomainCountExceeded(_) => Some(VIRTIO_IOMMU_S_NOMEM),
-            Self::ExternalMapping(_) | Self::ExternalUnmapping(_) => Some(VIRTIO_IOMMU_S_DEVERR),
+            Self::ExternalMapping(_) => Some(VIRTIO_IOMMU_S_DEVERR),
             // Some errors do not produce a virtio-iommu error status
             Self::GuestMemory(_)
             | Self::UnexpectedWriteOnlyDescriptor
@@ -364,10 +352,55 @@ impl Error {
             | Self::DescriptorChainTooShort
             | Self::BufferLengthTooSmall
             | Self::InvalidRequest
-            | Self::QueueAddUsed(_) => None,
+            | Self::ExternalDmaMappingAlreadyRegistered(_)
+            | Self::QueueAddUsed(_)
+            | Self::ReadQueueEvent(_)
+            | Self::SignalUsedQueue(_) => None,
         }
     }
 }
+
+struct ExternalMapping {
+    backend: Arc<dyn ExternalDmaMapping>,
+}
+
+impl ExternalMapping {
+    fn new(backend: Arc<dyn ExternalDmaMapping>) -> Self {
+        Self { backend }
+    }
+
+    fn map(&self, iova: u64, gpa: u64, size: u64) -> result::Result<(), ExternalDmaMappingError> {
+        self.backend.map(iova, gpa, size)
+    }
+
+    fn unmap(&self, iova: u64, size: u64) {
+        if let Err(e) = self.backend.unmap(iova, size) {
+            error!(
+                "Failed to unmap external DMA: {}",
+                flatten_error_chain_to_string(&e)
+            );
+            process::exit(1);
+        }
+    }
+
+    fn map_ranges(&self, mappings: &BTreeMap<u64, Mapping>) -> result::Result<(), Error> {
+        for (&iova, mapping) in mappings {
+            if let Err(e) = self.map(iova, mapping.gpa, mapping.size) {
+                self.unmap_ranges(mappings.range(..iova));
+                return Err(Error::ExternalMapping(e));
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap_ranges<'a>(&self, mappings: impl IntoIterator<Item = (&'a u64, &'a Mapping)>) {
+        for (&iova, mapping) in mappings {
+            self.unmap(iova, mapping.size);
+        }
+    }
+}
+
+type ExternalMappings = BTreeMap<EndpointId, ExternalMapping>;
 
 struct Request {}
 
@@ -376,24 +409,24 @@ impl Request {
     // mappings required from various devices such as VFIO or vhost-user ones,
     // this function might update the hashmap table of external mappings per
     // domain.
-    // Basically, the VMM knows about the device_id <=> mapping relationship
+    // Basically, the VMM knows about the endpoint_id <=> mapping relationship
     // before running the VM, but at runtime, a new domain <=> mapping hashmap
     // is created based on the information provided from the guest driver for
-    // virtio-iommu (giving the link device_id <=> domain).
-    fn parse(
-        desc_chain: &mut DescriptorChain<GuestMemoryLoadGuard<GuestMemory>>,
+    // virtio-iommu (giving the link endpoint_id <=> domain).
+    fn parse<M>(
+        desc_chain: &mut DescriptorChain<M>,
+        guest_memory: &GuestMemory,
         mapping: &Arc<IommuMapping>,
-        ext_mapping: &BTreeMap<u32, Arc<dyn ExternalDmaMapping>>,
+        ext_mapping: &ExternalMappings,
         msi_iova_space: (u64, u64),
         reserved_regions: &[(u64, u64)],
         input_range: Option<(u64, u64)>,
-    ) -> result::Result<usize, Error> {
-        let desc = desc_chain
-            .next()
-            .ok_or(Error::DescriptorChainTooShort)
-            .inspect_err(|_| {
-                error!("Missing head descriptor");
-            })?;
+    ) -> result::Result<usize, Error>
+    where
+        M: Deref,
+        M::Target: GuestMemoryBackend,
+    {
+        let desc = desc_chain.next().ok_or(Error::DescriptorChainTooShort)?;
 
         // The descriptor contains the request type which MUST be readable.
         if desc.is_write_only() {
@@ -413,9 +446,10 @@ impl Request {
             )));
         }
 
-        let req_head: VirtioIommuReqHead = desc_chain
+        let mut req_head = VirtioIommuReqHead::new_zeroed();
+        desc_chain
             .memory()
-            .read_obj(desc.addr())
+            .read_slice(req_head.as_mut_bytes(), desc.addr())
             .map_err(Error::GuestMemory)?;
         let req_offset = size_of::<VirtioIommuReqHead>();
         let desc_size_left = (desc.len() as usize) - req_offset;
@@ -425,11 +459,8 @@ impl Request {
             return Err(Error::InvalidRequest);
         };
 
-        let (msi_iova_start, msi_iova_end) = msi_iova_space;
-
         // Create the reply
         let mut reply: Vec<u8> = Vec::new();
-        let mut hdr_len = 0;
 
         // Unknown request types must leave the reply buffer untouched and
         // report a used length of zero.
@@ -451,9 +482,10 @@ impl Request {
                         return Err(Error::InvalidAttachRequest);
                     }
 
-                    let req: VirtioIommuReqAttach = desc_chain
+                    let mut req = VirtioIommuReqAttach::new_zeroed();
+                    desc_chain
                         .memory()
-                        .read_obj(req_addr as GuestAddress)
+                        .read_slice(req.as_mut_bytes(), req_addr as GuestAddress)
                         .map_err(Error::GuestMemory)?;
                     debug!("Attach request 0x{req:x?}");
 
@@ -465,104 +497,55 @@ impl Request {
 
                     // Copy the value to use it as a proper reference.
                     let domain_id = req.domain;
-                    let endpoint = req.endpoint;
+                    let endpoint_id = req.endpoint;
                     let bypass =
                         (req.flags & VIRTIO_IOMMU_ATTACH_F_BYPASS) == VIRTIO_IOMMU_ATTACH_F_BYPASS;
 
-                    {
-                        let domains = mapping.domains.read().unwrap();
-                        if let Some(d) = domains.get(&domain_id)
-                            && d.bypass != bypass
-                        {
-                            return Err(Error::InvalidAttachRequest);
-                        }
+                    mapping.check_valid_endpoint(endpoint_id)?;
 
-                        // Refuse before mutating any state so a failed ATTACH
-                        // does not leave a phantom endpoint pointing at a
-                        // domain that was never created.
-                        if !domains.contains_key(&domain_id) && domains.len() >= MAX_DOMAINS {
-                            return Err(Error::DomainCountExceeded(domains.len()));
-                        }
-                    }
-
-                    let mut old_domain_id = domain_id;
-                    if let Some(&id) = mapping.endpoints.read().unwrap().get(&endpoint) {
-                        old_domain_id = id;
-                    }
-
-                    if old_domain_id != domain_id {
-                        detach_endpoint_from_domain(endpoint, old_domain_id, mapping, ext_mapping)?;
-                    }
-
-                    // Add endpoint associated with specific domain
-                    mapping
-                        .endpoints
-                        .write()
-                        .unwrap()
-                        .insert(endpoint, domain_id);
-
-                    // If any other mappings exist in the domain for other containers,
-                    // make sure to issue these mappings for the new endpoint/container
-                    if let Some(domain_mappings) = &mapping.domains.read().unwrap().get(&domain_id)
-                        && let Some(ext_map) = ext_mapping.get(&endpoint)
-                    {
-                        for (virt_start, addr_map) in &domain_mappings.mappings {
-                            ext_map
-                                .map(*virt_start, addr_map.gpa, addr_map.size)
-                                .map_err(Error::ExternalMapping)?;
-                        }
-                    }
-
-                    // Add new domain with no mapping if the entry didn't exist yet
-                    let mut domains = mapping.domains.write().unwrap();
-                    if !domains.contains_key(&domain_id) && domains.len() >= MAX_DOMAINS {
-                        // Defensive re-check under write lock. Single-threaded
-                        // today, but keeps the invariant if processing ever
-                        // becomes concurrent. Drop the domains write lock
-                        // before taking the endpoints write lock so we never
-                        // hold both simultaneously.
-                        let count = domains.len();
-                        drop(domains);
-                        mapping.endpoints.write().unwrap().remove(&endpoint);
-                        return Err(Error::DomainCountExceeded(count));
-                    }
-                    let domain = Domain {
-                        mappings: BTreeMap::new(),
+                    mapping.attach_endpoint(
+                        endpoint_id,
+                        domain_id,
                         bypass,
-                    };
-                    domains.entry(domain_id).or_insert_with(|| domain);
+                        guest_memory,
+                        ext_mapping,
+                    )?;
                 }
                 VIRTIO_IOMMU_T_DETACH => {
                     if desc_size_left != size_of::<VirtioIommuReqDetach>() {
                         return Err(Error::InvalidDetachRequest);
                     }
 
-                    let req: VirtioIommuReqDetach = desc_chain
+                    let mut req = VirtioIommuReqDetach::new_zeroed();
+                    desc_chain
                         .memory()
-                        .read_obj(req_addr as GuestAddress)
+                        .read_slice(req.as_mut_bytes(), req_addr as GuestAddress)
                         .map_err(Error::GuestMemory)?;
                     debug!("Detach request 0x{req:x?}");
 
                     // Copy the value to use it as a proper reference.
                     let domain_id = req.domain;
-                    let endpoint = req.endpoint;
+                    let endpoint_id = req.endpoint;
+
+                    mapping.check_valid_endpoint(endpoint_id)?;
 
                     // The endpoint must be attached to this very domain.
-                    if mapping.endpoints.read().unwrap().get(&endpoint) != Some(&domain_id) {
+                    if mapping.endpoint_domain_id(endpoint_id) != Some(domain_id) {
                         return Err(Error::InvalidDetachRequestWrongDomain);
                     }
 
                     // Remove endpoint associated with specific domain
-                    detach_endpoint_from_domain(endpoint, domain_id, mapping, ext_mapping)?;
+                    mapping.detach_endpoint(endpoint_id, domain_id, ext_mapping);
                 }
                 VIRTIO_IOMMU_T_MAP => {
                     if desc_size_left != size_of::<VirtioIommuReqMap>() {
                         return Err(Error::InvalidMapRequest);
                     }
 
-                    let req: VirtioIommuReqMap = desc_chain
+                    let mut req = VirtioIommuReqMap::new_zeroed();
+                    desc_chain
                         .memory()
-                        .read_obj(req_addr as GuestAddress)
+                        .read_slice(req.as_mut_bytes(), req_addr as GuestAddress)
                         .map_err(Error::GuestMemory)?;
                     debug!("Map request 0x{req:x?}");
 
@@ -576,115 +559,17 @@ impl Request {
                         return Err(Error::InvalidMapRequestRange);
                     }
 
-                    // Copy the value to use it as a proper reference.
-                    let domain_id = req.domain;
-
-                    if let Some(domain) = mapping.domains.read().unwrap().get(&domain_id) {
-                        if domain.bypass {
-                            return Err(Error::InvalidMapRequestBypassDomain);
-                        }
-                    } else {
-                        return Err(Error::InvalidMapRequestMissingDomain);
-                    }
-
-                    // Find the list of endpoints attached to the given domain.
-                    let endpoints: Vec<u32> = mapping
-                        .endpoints
-                        .write()
-                        .unwrap()
-                        .iter()
-                        .filter(|&(_, &d)| d == domain_id)
-                        .map(|(&e, _)| e)
-                        .collect();
-
-                    let Some(size) = req
-                        .virt_end
-                        .checked_sub(req.virt_start)
-                        .and_then(|delta| delta.checked_add(1))
-                    else {
-                        return Err(Error::InvalidMapRequestRange);
-                    };
-
-                    if req.phys_start > u64::MAX - size || req.virt_start > u64::MAX - size {
-                        return Err(Error::InvalidMapRequestRange);
-                    }
-
-                    let mask = VIRTIO_IOMMU_PAGE_GRANULE - 1;
-                    if (req.virt_start & mask) != 0
-                        || (req.phys_start & mask) != 0
-                        || (size & mask) != 0
-                    {
-                        return Err(Error::InvalidMapRequestRange);
-                    }
-
-                    {
-                        let domains = mapping.domains.read().unwrap();
-
-                        // Going forward MAP rejects overlap, so within a domain
-                        // mappings are disjoint and the rightmost mapping with
-                        // start <= virt_end is the only candidate to overlap.
-                        if let Some(d) = domains.get(&domain_id)
-                            && let Some((&start, m)) = d.mappings.range(..=req.virt_end).next_back()
-                            && let Some(end) = inclusive_end(start, m.size)
-                            && end >= req.virt_start
-                        {
-                            return Err(Error::InvalidMapRequest);
-                        }
-
-                        if let Some(d) = domains.get(&domain_id)
-                            && d.mappings.len() >= MAX_MAPPINGS_PER_DOMAIN
-                        {
-                            return Err(Error::MappingCountExceeded);
-                        }
-                    }
-
-                    let mut mapped: Vec<u32> = Vec::new();
-                    let rollback = |mapped: &[u32]| {
-                        for ep in mapped {
-                            if let Some(pmap) = ext_mapping.get(ep) {
-                                let _ = pmap.unmap(req.virt_start, size);
-                            }
-                        }
-                    };
-                    // For viommu all endpoints receive their own VFIO container, as a result
-                    // Each endpoint within the domain needs to be separately mapped, as the
-                    // mapping is done on a per-container level, not a per-domain level
-                    for endpoint in endpoints {
-                        if let Some(ext_map) = ext_mapping.get(&endpoint) {
-                            if let Err(e) = ext_map.map(req.virt_start, req.phys_start, size) {
-                                rollback(&mapped);
-                                return Err(Error::ExternalMapping(e));
-                            }
-                            mapped.push(endpoint);
-                        }
-                    }
-
-                    let mut domains = mapping.domains.write().unwrap();
-                    let Some(domain) = domains.get_mut(&domain_id) else {
-                        rollback(&mapped);
-                        return Err(Error::InvalidMapRequestMissingDomain);
-                    };
-                    if domain.mappings.len() >= MAX_MAPPINGS_PER_DOMAIN {
-                        rollback(&mapped);
-                        return Err(Error::MappingCountExceeded);
-                    }
-                    domain.mappings.insert(
-                        req.virt_start,
-                        Mapping {
-                            gpa: req.phys_start,
-                            size,
-                            flags: req.flags,
-                        },
-                    );
+                    mapping.map_domain(&req, ext_mapping)?;
                 }
                 VIRTIO_IOMMU_T_UNMAP => {
                     if desc_size_left != size_of::<VirtioIommuReqUnmap>() {
                         return Err(Error::InvalidUnmapRequest);
                     }
 
-                    let req: VirtioIommuReqUnmap = desc_chain
+                    let mut req = VirtioIommuReqUnmap::new_zeroed();
+                    desc_chain
                         .memory()
-                        .read_obj(req_addr as GuestAddress)
+                        .read_slice(req.as_mut_bytes(), req_addr as GuestAddress)
                         .map_err(Error::GuestMemory)?;
                     debug!("Unmap request 0x{req:x?}");
 
@@ -694,121 +579,46 @@ impl Request {
                         return Err(Error::InvalidUnmapRequestRange);
                     }
 
-                    // Copy the value to use it as a proper reference.
-                    let domain_id = req.domain;
-                    let virt_start = req.virt_start;
-                    let virt_end = req.virt_end;
-
-                    if let Some(domain) = mapping.domains.read().unwrap().get(&domain_id) {
-                        if domain.bypass {
-                            return Err(Error::InvalidUnmapRequestBypassDomain);
-                        }
-                    } else {
-                        return Err(Error::InvalidUnmapRequestMissingDomain);
-                    }
-
-                    let Some(size) = virt_end
-                        .checked_sub(virt_start)
-                        .and_then(|d| d.checked_add(1))
-                    else {
-                        return Err(Error::InvalidUnmapRequestRange);
-                    };
-
-                    // An UNMAP that would split an existing mapping must be
-                    // rejected with VIRTIO_IOMMU_S_RANGE without removing
-                    // anything. Inspect bookkeeping before touching VFIO so
-                    // a rejection cannot leave VFIO out of sync.
-                    {
-                        let domains = mapping.domains.read().unwrap();
-                        let Some(domain) = domains.get(&domain_id) else {
-                            return Err(Error::InvalidUnmapRequestMissingDomain);
-                        };
-                        let split_before = domain
-                            .mappings
-                            .range(..virt_start)
-                            .next_back()
-                            .and_then(|(&start, m)| inclusive_end(start, m.size))
-                            .is_some_and(|end| end >= virt_start);
-                        if split_before {
-                            return Err(Error::InvalidUnmapRequestPartialOverlap);
-                        }
-                        let split_after = domain
-                            .mappings
-                            .range(virt_start..=virt_end)
-                            .next_back()
-                            .and_then(|(&start, m)| inclusive_end(start, m.size))
-                            .is_some_and(|end| end > virt_end);
-                        if split_after {
-                            return Err(Error::InvalidUnmapRequestPartialOverlap);
-                        }
-                    }
-
-                    // Find the list of endpoints attached to the given domain.
-                    let endpoints: Vec<u32> = mapping
-                        .endpoints
-                        .write()
-                        .unwrap()
-                        .iter()
-                        .filter(|&(_, &d)| d == domain_id)
-                        .map(|(&e, _)| e)
-                        .collect();
-
-                    // Trigger external unmapping if necessary.
-                    for endpoint in endpoints {
-                        if let Some(ext_map) = ext_mapping.get(&endpoint) {
-                            ext_map
-                                .unmap(virt_start, size)
-                                .map_err(Error::ExternalUnmapping)?;
-                        }
-                    }
-
-                    let mut domains = mapping.domains.write().unwrap();
-                    let Some(domain) = domains.get_mut(&domain_id) else {
-                        return Err(Error::InvalidUnmapRequestMissingDomain);
-                    };
-                    while let Some((&start, _)) =
-                        domain.mappings.range(virt_start..=virt_end).next()
-                    {
-                        domain.mappings.remove(&start);
-                    }
+                    mapping.unmap_domain(&req, ext_mapping)?;
                 }
                 VIRTIO_IOMMU_T_PROBE => {
+                    // Even an error status follows the advertised properties area.
+                    reply.resize(probe_size(reserved_regions) as usize, 0);
                     if desc_size_left != size_of::<VirtioIommuReqProbe>() {
                         return Err(Error::InvalidProbeRequest);
                     }
 
-                    let req: VirtioIommuReqProbe = desc_chain
+                    let mut req = VirtioIommuReqProbe::new_zeroed();
+                    desc_chain
                         .memory()
-                        .read_obj(req_addr as GuestAddress)
+                        .read_slice(req.as_mut_bytes(), req_addr as GuestAddress)
                         .map_err(Error::GuestMemory)?;
                     debug!("Probe request 0x{req:x?}");
+
+                    mapping.check_valid_endpoint(req.endpoint)?;
 
                     let probe_prop = VirtioIommuProbeProperty {
                         type_: VIRTIO_IOMMU_PROBE_T_RESV_MEM,
                         length: size_of::<VirtioIommuProbeResvMem>() as u16,
                     };
-                    reply.extend_from_slice(probe_prop.as_slice());
-
-                    let resv_mem = VirtioIommuProbeResvMem {
-                        subtype: VIRTIO_IOMMU_RESV_MEM_T_MSI,
-                        start: msi_iova_start,
-                        end: msi_iova_end,
-                        ..Default::default()
-                    };
-                    reply.extend_from_slice(resv_mem.as_slice());
-
-                    for &(start, end) in reserved_regions {
-                        reply.extend_from_slice(probe_prop.as_slice());
+                    let msi = (VIRTIO_IOMMU_RESV_MEM_T_MSI, msi_iova_space);
+                    let reserved = reserved_regions
+                        .iter()
+                        .map(|&range| (VIRTIO_IOMMU_RESV_MEM_T_RESERVED, range));
+                    let (properties, _) = reply.as_chunks_mut::<{ PROBE_PROP_SIZE as usize }>();
+                    for (property, (subtype, (start, end))) in
+                        properties.iter_mut().zip(iter::once(msi).chain(reserved))
+                    {
+                        let (header, payload) = property.split_at_mut(probe_prop.as_bytes().len());
+                        header.copy_from_slice(probe_prop.as_bytes());
                         let resv_mem = VirtioIommuProbeResvMem {
-                            subtype: VIRTIO_IOMMU_RESV_MEM_T_RESERVED,
+                            subtype,
                             start,
                             end,
                             ..Default::default()
                         };
-                        reply.extend_from_slice(resv_mem.as_slice());
+                        payload.copy_from_slice(resv_mem.as_bytes());
                     }
-
-                    hdr_len = reply.len() as u32;
                 }
                 _ => unreachable!(),
             }
@@ -821,7 +631,7 @@ impl Request {
                 let Some(status) = e.status() else {
                     return Err(e);
                 };
-                warn!("Failed to process virtio-iommu request: {e:?}");
+                warn!("Failed to process virtio-iommu request: {e}");
                 status
             }
         };
@@ -833,9 +643,14 @@ impl Request {
             return Err(Error::UnexpectedReadOnlyDescriptor);
         }
 
-        let reply_len = (hdr_len as usize)
-            .checked_add(size_of::<VirtioIommuReqTail>())
-            .ok_or(Error::BufferLengthTooSmall)?;
+        reply.extend_from_slice(
+            VirtioIommuReqTail {
+                status,
+                ..Default::default()
+            }
+            .as_bytes(),
+        );
+        let reply_len = reply.len();
         if (status_desc.len() as usize) < reply_len {
             return Err(Error::BufferLengthTooSmall);
         }
@@ -849,12 +664,6 @@ impl Request {
             )));
         }
 
-        let tail = VirtioIommuReqTail {
-            status,
-            ..Default::default()
-        };
-        reply.extend_from_slice(tail.as_slice());
-
         // Report the full reply length even when the request was rejected so
         // the driver copies back the status.
         desc_chain
@@ -866,43 +675,8 @@ impl Request {
     }
 }
 
-fn detach_endpoint_from_domain(
-    endpoint: u32,
-    domain_id: u32,
-    mapping: &Arc<IommuMapping>,
-    ext_mapping: &BTreeMap<u32, Arc<dyn ExternalDmaMapping>>,
-) -> result::Result<(), Error> {
-    // Remove endpoint associated with specific domain
-    mapping.endpoints.write().unwrap().remove(&endpoint);
-
-    // Trigger external unmapping for the endpoint if necessary.
-    if let Some(domain_mappings) = &mapping.domains.read().unwrap().get(&domain_id)
-        && let Some(ext_map) = ext_mapping.get(&endpoint)
-    {
-        for (virt_start, addr_map) in &domain_mappings.mappings {
-            ext_map
-                .unmap(*virt_start, addr_map.size)
-                .map_err(Error::ExternalUnmapping)?;
-        }
-    }
-
-    if mapping
-        .endpoints
-        .write()
-        .unwrap()
-        .iter()
-        .filter(|&(_, &d)| d == domain_id)
-        .count()
-        == 0
-    {
-        mapping.domains.write().unwrap().remove(&domain_id);
-    }
-
-    Ok(())
-}
-
 struct IommuEpollHandler {
-    mem: GuestMemoryAtomic<GuestMemory>,
+    mem: GuestMemory,
     request_queue: Queue,
     _event_queue: Queue,
     interrupt_cb: Arc<dyn VirtioInterrupt>,
@@ -911,7 +685,7 @@ struct IommuEpollHandler {
     kill_evt: EventFd,
     pause_evt: EventFd,
     mapping: Arc<IommuMapping>,
-    ext_mapping: Arc<Mutex<BTreeMap<u32, Arc<dyn ExternalDmaMapping>>>>,
+    ext_mapping: Arc<Mutex<ExternalMappings>>,
     msi_iova_space: (u64, u64),
     reserved_regions: Vec<(u64, u64)>,
     input_range: Option<(u64, u64)>,
@@ -927,6 +701,7 @@ impl IommuEpollHandler {
             let head_index = desc_chain.head_index();
             let len = match Request::parse(
                 &mut desc_chain,
+                &self.mem,
                 &self.mapping,
                 &self.ext_mapping.lock().unwrap(),
                 self.msi_iova_space,
@@ -935,7 +710,7 @@ impl IommuEpollHandler {
             ) {
                 Ok(len) => len as u32,
                 Err(e) => {
-                    warn!("Failed to parse virtio-iommu request: {e:?}");
+                    warn!("Failed to parse virtio-iommu request: {e}");
                     0
                 }
             };
@@ -954,7 +729,7 @@ impl IommuEpollHandler {
         self.interrupt_cb
             .trigger(VirtioInterruptType::Queue(queue_index))
             .map_err(|e| {
-                error!("Failed to signal used queue: {e:?}");
+                error!("Failed to signal used queue: {e}");
                 DeviceError::FailedSignalingUsedQueue(e)
             })
     }
@@ -977,25 +752,22 @@ impl EpollHelperHandler for IommuEpollHandler {
         let ev_type = event.data as u16;
         match ev_type {
             REQUEST_Q_EVENT => {
-                self.request_queue_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to get queue event: {e:?}"))
-                })?;
+                self.request_queue_evt
+                    .read()
+                    .map_err(Error::ReadQueueEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
 
-                let needs_notification = self.request_queue().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!(
-                        "Failed to process request queue : {e:?}"
-                    ))
-                })?;
+                let needs_notification = self
+                    .request_queue()
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
                 if needs_notification {
-                    self.signal_used_queue(0).map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!("Failed to signal used queue: {e:?}"))
-                    })?;
+                    self.signal_used_queue(0)
+                        .map_err(Error::SignalUsedQueue)
+                        .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                 }
             }
             _ => {
-                return Err(EpollHelperError::HandleEvent(anyhow!(
-                    "Unexpected event: {ev_type}"
-                )));
+                return Err(EpollHelperError::UnexpectedEvent(ev_type));
             }
         }
         Ok(())
@@ -1023,22 +795,324 @@ impl Mapping {
     }
 }
 
+fn identity_mappings_from_guest_memory(guest_memory: &GuestMemory) -> BTreeMap<u64, Mapping> {
+    guest_memory
+        .memory()
+        .iter()
+        .map(|region| {
+            let gpa = region.start_addr().raw_value();
+            let mapping = Mapping {
+                gpa,
+                size: region.len(),
+                flags: Mapping::unrestricted_flags(),
+            };
+            (gpa, mapping)
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 struct Domain {
     mappings: BTreeMap<u64, Mapping>,
+    endpoint_ids: BTreeSet<EndpointId>,
     bypass: bool,
+}
+
+impl Domain {
+    fn new(mappings: BTreeMap<u64, Mapping>, bypass: bool) -> Self {
+        Self {
+            mappings,
+            endpoint_ids: BTreeSet::new(),
+            bypass,
+        }
+    }
+
+    fn map_backend(&self, backend: &ExternalMapping) -> result::Result<(), Error> {
+        backend.map_ranges(&self.mappings)
+    }
+
+    fn overlapping_mappings(
+        &self,
+        virt_start: u64,
+        virt_end: u64,
+    ) -> impl DoubleEndedIterator<Item = (&u64, &Mapping)> {
+        let preceding =
+            self.mappings
+                .range(..virt_start)
+                .next_back()
+                .filter(|&(&start, mapping)| {
+                    inclusive_end(start, mapping.size).is_some_and(|end| end >= virt_start)
+                });
+        preceding
+            .into_iter()
+            .chain(self.mappings.range(virt_start..=virt_end))
+    }
+
+    fn validate_map(&self, virt_start: u64, virt_end: u64) -> result::Result<(), Error> {
+        if self
+            .overlapping_mappings(virt_start, virt_end)
+            .next()
+            .is_some()
+        {
+            return Err(Error::InvalidMapRequest);
+        }
+        if self.mappings.len() >= MAX_MAPPINGS_PER_DOMAIN {
+            return Err(Error::MappingCountExceeded);
+        }
+        Ok(())
+    }
+
+    fn validate_unmap(&self, virt_start: u64, virt_end: u64) -> result::Result<(), Error> {
+        let mut overlaps = self.overlapping_mappings(virt_start, virt_end);
+        if let Some((&first, mapping)) = overlaps.next() {
+            let (&last, mapping) = overlaps.next_back().unwrap_or((&first, mapping));
+            if first < virt_start
+                || inclusive_end(last, mapping.size).is_some_and(|end| end > virt_end)
+            {
+                return Err(Error::InvalidUnmapRequestPartialOverlap);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_mappings(&mut self, virt_start: u64, virt_end: u64) {
+        while let Some((&start, _)) = self.mappings.range(virt_start..=virt_end).next() {
+            self.mappings.remove(&start);
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct IommuMapping {
     // Domain related to an endpoint.
-    endpoints: Arc<RwLock<BTreeMap<u32, u32>>>,
+    endpoints: Arc<RwLock<BTreeMap<EndpointId, DomainId>>>,
     // Information related to each domain.
-    domains: Arc<RwLock<BTreeMap<u32, Domain>>>,
+    domains: Arc<RwLock<BTreeMap<DomainId, Domain>>>,
+    // List of PCI devices currently attached to the virtio-iommu device.
+    valid_endpoints: RwLock<BTreeSet<EndpointId>>,
     // Global flag indicating if endpoints that are not attached to any domain
     // are in bypass mode.
     bypass: AtomicBool,
     msi_iova_space: (u64, u64),
+}
+
+impl IommuMapping {
+    fn endpoint_domain_id(&self, endpoint_id: EndpointId) -> Option<DomainId> {
+        self.endpoints.read().unwrap().get(&endpoint_id).copied()
+    }
+
+    pub fn register_valid_endpoint(&self, endpoint: EndpointId) {
+        self.valid_endpoints.write().unwrap().insert(endpoint);
+    }
+
+    fn check_valid_endpoint(&self, endpoint: EndpointId) -> Result<(), Error> {
+        self.valid_endpoints
+            .read()
+            .unwrap()
+            .contains(&endpoint)
+            .then_some(())
+            .ok_or(Error::MissingEndpoint(endpoint))
+    }
+
+    fn attach_endpoint(
+        &self,
+        endpoint_id: EndpointId,
+        domain_id: DomainId,
+        bypass: bool,
+        guest_memory: &GuestMemory,
+        ext_mapping: &ExternalMappings,
+    ) -> result::Result<(), Error> {
+        {
+            let domains = self.domains.read().unwrap();
+            if let Some(d) = domains.get(&domain_id)
+                && d.bypass != bypass
+            {
+                return Err(Error::InvalidAttachRequest);
+            }
+
+            // Refuse before mutating any state so a failed ATTACH
+            // does not leave a phantom endpoint pointing at a
+            // domain that was never created.
+            if !domains.contains_key(&domain_id) && domains.len() >= MAX_DOMAINS {
+                return Err(Error::DomainCountExceeded(domains.len()));
+            }
+        }
+
+        if let Some(old_domain_id) = self.endpoint_domain_id(endpoint_id) {
+            if old_domain_id == domain_id {
+                return Ok(());
+            }
+            self.detach_endpoint(endpoint_id, old_domain_id, ext_mapping);
+        }
+
+        let backend = ext_mapping.get(&endpoint_id);
+        let mut endpoints = self.endpoints.write().unwrap();
+        let mut domains = self.domains.write().unwrap();
+        let domain = match domains.entry(domain_id) {
+            Entry::Occupied(entry) => {
+                let domain = entry.into_mut();
+                if let Some(backend) = backend {
+                    domain.map_backend(backend)?;
+                }
+                domain
+            }
+            Entry::Vacant(entry) => {
+                let mappings = if bypass {
+                    identity_mappings_from_guest_memory(guest_memory)
+                } else {
+                    BTreeMap::new()
+                };
+                let domain = Domain::new(mappings, bypass);
+                if let Some(backend) = backend {
+                    domain.map_backend(backend)?;
+                }
+                entry.insert(domain)
+            }
+        };
+        domain.endpoint_ids.insert(endpoint_id);
+        endpoints.insert(endpoint_id, domain_id);
+        Ok(())
+    }
+
+    fn detach_endpoint(
+        &self,
+        endpoint_id: EndpointId,
+        domain_id: DomainId,
+        ext_mapping: &ExternalMappings,
+    ) {
+        if let Some(backend) = ext_mapping.get(&endpoint_id)
+            && let Some(domain) = self.domains.read().unwrap().get(&domain_id)
+        {
+            backend.unmap_ranges(&domain.mappings);
+        }
+        let mut endpoints = self.endpoints.write().unwrap();
+        let mut domains = self.domains.write().unwrap();
+        endpoints.remove(&endpoint_id);
+        if let Some(domain) = domains.get_mut(&domain_id) {
+            domain.endpoint_ids.remove(&endpoint_id);
+            if domain.endpoint_ids.is_empty() {
+                domains.remove(&domain_id);
+            }
+        }
+    }
+
+    fn map_domain(
+        &self,
+        req: &VirtioIommuReqMap,
+        ext_mapping: &ExternalMappings,
+    ) -> result::Result<(), Error> {
+        let domain_id = req.domain;
+        let (size, endpoint_ids) = {
+            let domains = self.domains.read().unwrap();
+            let domain = domains
+                .get(&domain_id)
+                .ok_or(Error::InvalidMapRequestMissingDomain)?;
+            if domain.bypass {
+                return Err(Error::InvalidMapRequestBypassDomain);
+            }
+
+            let size = req
+                .virt_end
+                .checked_sub(req.virt_start)
+                .and_then(|delta| delta.checked_add(1))
+                .ok_or(Error::InvalidMapRequestRange)?;
+
+            if req.phys_start > u64::MAX - size || req.virt_start > u64::MAX - size {
+                return Err(Error::InvalidMapRequestRange);
+            }
+
+            let mask = VIRTIO_IOMMU_PAGE_GRANULE - 1;
+            if (req.virt_start & mask) != 0 || (req.phys_start & mask) != 0 || (size & mask) != 0 {
+                return Err(Error::InvalidMapRequestRange);
+            }
+
+            domain.validate_map(req.virt_start, req.virt_end)?;
+            (
+                size,
+                domain.endpoint_ids.iter().copied().collect::<Vec<_>>(),
+            )
+        };
+
+        let mut mapped: Vec<EndpointId> = Vec::new();
+        let rollback = |mapped: &[EndpointId]| {
+            for endpoint_id in mapped {
+                ext_mapping[endpoint_id].unmap(req.virt_start, size);
+            }
+        };
+        // For viommu all endpoints receive their own VFIO container, as a result
+        // Each endpoint within the domain needs to be separately mapped, as the
+        // mapping is done on a per-container level, not a per-domain level
+        for endpoint_id in endpoint_ids {
+            if let Some(ext_map) = ext_mapping.get(&endpoint_id) {
+                if let Err(e) = ext_map.map(req.virt_start, req.phys_start, size) {
+                    rollback(&mapped);
+                    return Err(Error::ExternalMapping(e));
+                }
+                mapped.push(endpoint_id);
+            }
+        }
+
+        let mut domains = self.domains.write().unwrap();
+        let Some(domain) = domains.get_mut(&domain_id) else {
+            rollback(&mapped);
+            return Err(Error::InvalidMapRequestMissingDomain);
+        };
+        if domain.mappings.len() >= MAX_MAPPINGS_PER_DOMAIN {
+            rollback(&mapped);
+            return Err(Error::MappingCountExceeded);
+        }
+        domain.mappings.insert(
+            req.virt_start,
+            Mapping {
+                gpa: req.phys_start,
+                size,
+                flags: req.flags,
+            },
+        );
+        Ok(())
+    }
+
+    fn unmap_domain(
+        &self,
+        req: &VirtioIommuReqUnmap,
+        ext_mapping: &ExternalMappings,
+    ) -> result::Result<(), Error> {
+        let domain_id = req.domain;
+        let virt_start = req.virt_start;
+        let virt_end = req.virt_end;
+        {
+            let domains = self.domains.read().unwrap();
+            let domain = domains
+                .get(&domain_id)
+                .ok_or(Error::InvalidUnmapRequestMissingDomain)?;
+            if domain.bypass {
+                return Err(Error::InvalidUnmapRequestBypassDomain);
+            }
+
+            virt_end
+                .checked_sub(virt_start)
+                .and_then(|delta| delta.checked_add(1))
+                .ok_or(Error::InvalidUnmapRequestRange)?;
+
+            // An UNMAP that would split an existing mapping must be
+            // rejected with VIRTIO_IOMMU_S_RANGE without removing
+            // anything. Inspect bookkeeping before touching VFIO so
+            // a rejection cannot leave VFIO out of sync.
+            domain.validate_unmap(virt_start, virt_end)?;
+            for endpoint_id in &domain.endpoint_ids {
+                if let Some(backend) = ext_mapping.get(endpoint_id) {
+                    backend.unmap_ranges(domain.mappings.range(virt_start..=virt_end));
+                }
+            }
+        }
+
+        let mut domains = self.domains.write().unwrap();
+        let domain = domains
+            .get_mut(&domain_id)
+            .ok_or(Error::InvalidUnmapRequestMissingDomain)?;
+        domain.remove_mappings(virt_start, virt_end);
+        Ok(())
+    }
 }
 
 // Inclusive end of `[addr, addr+size)`. Returns None for zero size or
@@ -1099,14 +1173,14 @@ fn translate_contiguous_range(
 impl DmaRemapping for IommuMapping {
     fn translate_gva(
         &self,
-        id: u32,
+        endpoint_id: EndpointId,
         addr: u64,
         size: u64,
         access_type: AccessType,
     ) -> io::Result<u64> {
         debug!("Translate GVA addr 0x{addr:x} size 0x{size:x} access {access_type:?}");
         let end = span_end(addr, size)?;
-        if let Some(domain_id) = self.endpoints.read().unwrap().get(&id) {
+        if let Some(domain_id) = self.endpoints.read().unwrap().get(&endpoint_id) {
             if let Some(domain) = self.domains.read().unwrap().get(domain_id) {
                 // Directly return identity mapping in case the domain is in
                 // bypass mode.
@@ -1130,10 +1204,10 @@ impl DmaRemapping for IommuMapping {
         )))
     }
 
-    fn translate_gpa(&self, id: u32, addr: u64, size: u64) -> io::Result<u64> {
+    fn translate_gpa(&self, endpoint_id: EndpointId, addr: u64, size: u64) -> io::Result<u64> {
         debug!("Translate GPA addr 0x{addr:x} size 0x{size:x}");
         let end = span_end(addr, size)?;
-        if let Some(domain_id) = self.endpoints.read().unwrap().get(&id) {
+        if let Some(domain_id) = self.endpoints.read().unwrap().get(&endpoint_id) {
             if let Some(domain) = self.domains.read().unwrap().get(domain_id) {
                 // Directly return identity mapping in case the domain is in
                 // bypass mode.
@@ -1163,15 +1237,24 @@ impl DmaRemapping for IommuMapping {
 }
 
 impl InterruptRemapping for IommuMapping {
-    fn translate_msi(&self, dev_id: u32, cfg: MsiIrqSourceConfig) -> Option<MsiIrqSourceConfig> {
+    fn translate_msi(
+        &self,
+        endpoint_id: EndpointId,
+        cfg: MsiIrqSourceConfig,
+    ) -> Option<MsiIrqSourceConfig> {
         let addr = (u64::from(cfg.high_addr) << 32) | u64::from(cfg.low_addr);
         let (start, end) = self.msi_iova_space;
         let gpa = if (start..=end).contains(&addr) {
             addr
         } else {
             // An MSI is a device write to the doorbell.
-            self.translate_gva(dev_id, addr, size_of::<u32>() as u64, AccessType::Write)
-                .ok()?
+            self.translate_gva(
+                endpoint_id,
+                addr,
+                size_of::<u32>() as u64,
+                AccessType::Write,
+            )
+            .ok()?
         };
 
         Some(MsiIrqSourceConfig {
@@ -1184,22 +1267,26 @@ impl InterruptRemapping for IommuMapping {
 
 #[derive(Debug)]
 pub struct AccessPlatformMapping {
-    id: u32,
+    endpoint_id: EndpointId,
     mapping: Arc<IommuMapping>,
 }
 
 impl AccessPlatformMapping {
-    pub fn new(id: u32, mapping: Arc<IommuMapping>) -> Self {
-        AccessPlatformMapping { id, mapping }
+    pub fn new(endpoint_id: EndpointId, mapping: Arc<IommuMapping>) -> Self {
+        AccessPlatformMapping {
+            endpoint_id,
+            mapping,
+        }
     }
 }
 
 impl AccessPlatform for AccessPlatformMapping {
     fn translate_gva(&self, base: u64, size: u64, access_type: AccessType) -> io::Result<u64> {
-        self.mapping.translate_gva(self.id, base, size, access_type)
+        self.mapping
+            .translate_gva(self.endpoint_id, base, size, access_type)
     }
     fn translate_gpa(&self, base: u64, size: u64) -> io::Result<u64> {
-        self.mapping.translate_gpa(self.id, base, size)
+        self.mapping.translate_gpa(self.endpoint_id, base, size)
     }
 }
 
@@ -1208,7 +1295,7 @@ pub struct Iommu {
     id: String,
     config: VirtioIommuConfig,
     mapping: Arc<IommuMapping>,
-    ext_mapping: Arc<Mutex<BTreeMap<u32, Arc<dyn ExternalDmaMapping>>>>,
+    ext_mapping: Arc<Mutex<ExternalMappings>>,
     seccomp_action: SeccompAction,
     exit_evt: EventFd,
     msi_iova_space: (u64, u64),
@@ -1216,8 +1303,8 @@ pub struct Iommu {
     input_range: Option<(u64, u64)>,
 }
 
-type EndpointsState = Vec<(u32, u32)>;
-type DomainsState = Vec<(u32, (Vec<(u64, Mapping)>, bool))>;
+type EndpointsState = Vec<(EndpointId, DomainId)>;
+type DomainsState = Vec<(DomainId, (Vec<(u64, Mapping)>, bool))>;
 
 #[derive(Serialize, Deserialize)]
 pub struct IommuState {
@@ -1278,18 +1365,12 @@ impl Iommu {
                 (
                     state.avail_features,
                     state.acked_features,
-                    state.endpoints.into_iter().collect(),
+                    state.endpoints.into_iter().collect::<BTreeMap<_, _>>(),
                     state
                         .domains
                         .into_iter()
                         .map(|(k, (entries, bypass))| {
-                            Ok((
-                                k,
-                                Domain {
-                                    mappings: restore_domain_mappings(entries)?,
-                                    bypass,
-                                },
-                            ))
+                            Ok((k, Domain::new(restore_domain_mappings(entries)?, bypass)))
                         })
                         .collect::<io::Result<BTreeMap<_, _>>>()?,
                     true,
@@ -1298,6 +1379,7 @@ impl Iommu {
             } else {
                 let avail_features = (1u64 << VIRTIO_F_VERSION_1)
                     | (1u64 << VIRTIO_IOMMU_F_MAP_UNMAP)
+                    | (1u64 << VIRTIO_IOMMU_F_MMIO)
                     | (1u64 << VIRTIO_IOMMU_F_PROBE)
                     | (1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG);
 
@@ -1311,6 +1393,13 @@ impl Iommu {
                 )
             };
 
+        let mut domains = domains;
+        for (&endpoint_id, domain_id) in &endpoints {
+            if let Some(domain) = domains.get_mut(domain_id) {
+                domain.endpoint_ids.insert(endpoint_id);
+            }
+        }
+
         // A restored guest sized its PROBE buffers from the probe_size it read
         // before, so report no more reserved regions than that holds.
         let mut reserved_regions = reserved_regions;
@@ -1320,7 +1409,7 @@ impl Iommu {
 
         let mut config = VirtioIommuConfig {
             page_size_mask: VIRTIO_IOMMU_PAGE_SIZE_MASK,
-            probe_size: PROBE_PROP_SIZE * (1 + reserved_regions.len() as u32),
+            probe_size: probe_size(&reserved_regions),
             ..Default::default()
         };
 
@@ -1340,6 +1429,7 @@ impl Iommu {
         let mapping = Arc::new(IommuMapping {
             endpoints: Arc::new(RwLock::new(endpoints)),
             domains: Arc::new(RwLock::new(domains)),
+            valid_endpoints: RwLock::new(BTreeSet::new()),
             bypass: AtomicBool::new(true),
             msi_iova_space,
         });
@@ -1369,25 +1459,30 @@ impl Iommu {
     }
 
     fn state(&self) -> IommuState {
+        let endpoints = self.mapping.endpoints.read().unwrap();
+        let domains = self.mapping.domains.read().unwrap();
         IommuState {
             avail_features: self.common.avail_features,
             acked_features: self.common.acked_features,
-            endpoints: self
-                .mapping
-                .endpoints
-                .read()
-                .unwrap()
-                .clone()
-                .into_iter()
+            endpoints: endpoints
+                .iter()
+                .map(|(&endpoint_id, &domain_id)| (endpoint_id, domain_id))
                 .collect(),
-            domains: self
-                .mapping
-                .domains
-                .read()
-                .unwrap()
-                .clone()
-                .into_iter()
-                .map(|(k, v)| (k, (v.mappings.into_iter().collect(), v.bypass)))
+            domains: domains
+                .iter()
+                .map(|(&id, domain)| {
+                    (
+                        id,
+                        (
+                            domain
+                                .mappings
+                                .iter()
+                                .map(|(&iova, &mapping)| (iova, mapping))
+                                .collect(),
+                            domain.bypass,
+                        ),
+                    )
+                })
                 .collect(),
             probe_size: self.config.probe_size,
         }
@@ -1407,16 +1502,38 @@ impl Iommu {
         self.mapping.bypass.store(bypass, Ordering::Release);
     }
 
-    pub fn add_external_mapping(&mut self, device_id: u32, mapping: Arc<dyn ExternalDmaMapping>) {
-        self.ext_mapping.lock().unwrap().insert(device_id, mapping);
+    pub fn add_external_mapping(
+        &mut self,
+        endpoint_id: EndpointId,
+        mapping: Arc<dyn ExternalDmaMapping>,
+    ) -> result::Result<(), Error> {
+        let mut mappings = self.ext_mapping.lock().unwrap();
+        if mappings.contains_key(&endpoint_id) {
+            return Err(Error::ExternalDmaMappingAlreadyRegistered(endpoint_id));
+        }
+
+        let backend = ExternalMapping::new(mapping);
+        let domain_id = self.mapping.endpoint_domain_id(endpoint_id);
+        let domains = self.mapping.domains.read().unwrap();
+        if let Some(domain) = domain_id.and_then(|id| domains.get(&id)) {
+            domain.map_backend(&backend)?;
+        }
+        mappings.insert(endpoint_id, backend);
+        Ok(())
     }
 
-    /// Removes a mapping added with `add_external_mapping`.
-    pub fn remove_external_mapping(
-        &mut self,
-        device_id: u32,
-    ) -> Option<Arc<dyn ExternalDmaMapping>> {
-        self.ext_mapping.lock().unwrap().remove(&device_id)
+    pub fn eject_endpoint(&mut self, endpoint_id: EndpointId) {
+        let mut mappings = self.ext_mapping.lock().unwrap();
+        if let Some(domain_id) = self.mapping.endpoint_domain_id(endpoint_id) {
+            self.mapping
+                .detach_endpoint(endpoint_id, domain_id, &mappings);
+        }
+        mappings.remove(&endpoint_id);
+        self.mapping
+            .valid_endpoints
+            .write()
+            .unwrap()
+            .remove(&endpoint_id);
     }
 
     #[cfg(fuzzing)]
@@ -1442,8 +1559,12 @@ impl VirtioDevice for Iommu {
         self.common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.common.check_features()
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        self.read_config_from_slice(self.config.as_slice(), offset, data);
+        self.read_config_from_slice(self.config.as_bytes(), offset, data);
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
@@ -1472,6 +1593,7 @@ impl VirtioDevice for Iommu {
             interrupt_cb,
             mut queues,
             device_status,
+            ..
         } = context;
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
         let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
@@ -1539,28 +1661,32 @@ impl Migratable for Iommu {}
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::io;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::process::Command;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex, RwLock, Weak};
+    use std::{env, io};
 
     use seccompiler::SeccompAction;
     use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
-    use virtio_queue::QueueT;
+    use virtio_queue::{Queue, QueueT};
     use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
-    use vm_memory::{ByteValued, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic};
+    use vm_memory::{Bytes, GuestAddress, GuestAddressSpace};
     use vm_virtio::AccessType;
     use vm_virtio::queue::testing::VirtQueue;
     use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
+    use zerocopy::{FromBytes, Immutable, IntoBytes};
 
     use super::{
-        Domain, Error, Iommu, IommuMapping, Mapping, Request, VIRTIO_IOMMU_S_DEVERR,
+        Domain, DomainId, EndpointId, Error, ExternalMapping, ExternalMappings, Iommu,
+        IommuEpollHandler, IommuMapping, Mapping, Request, VIRTIO_IOMMU_S_DEVERR,
         VIRTIO_IOMMU_S_INVAL, VIRTIO_IOMMU_S_NOENT, VIRTIO_IOMMU_S_OK, VIRTIO_IOMMU_S_RANGE,
-        VIRTIO_IOMMU_T_ATTACH, VIRTIO_IOMMU_T_DETACH, VIRTIO_IOMMU_T_MAP, VIRTIO_IOMMU_T_UNMAP,
-        VirtioIommuReqAttach, VirtioIommuReqDetach, VirtioIommuReqHead, VirtioIommuReqMap,
-        VirtioIommuReqTail, VirtioIommuReqUnmap,
+        VIRTIO_IOMMU_T_ATTACH, VIRTIO_IOMMU_T_DETACH, VIRTIO_IOMMU_T_MAP, VIRTIO_IOMMU_T_PROBE,
+        VIRTIO_IOMMU_T_UNMAP, VirtioIommuReqAttach, VirtioIommuReqDetach, VirtioIommuReqHead,
+        VirtioIommuReqMap, VirtioIommuReqProbe, VirtioIommuReqTail, VirtioIommuReqUnmap,
     };
-    use crate::{DmaRemapping, GuestMemory};
+    use crate::seccomp_filters::{Thread, get_seccomp_filter};
+    use crate::{DmaRemapping, GuestMemory, VirtioInterrupt, VirtioInterruptType};
 
     /// Test stub for VfioDmaMapping.
     struct MockMapping;
@@ -1590,35 +1716,42 @@ mod tests {
         iommu
     }
 
+    fn new_iommu_with_ranges(ranges: &[(GuestAddress, usize)]) -> (Iommu, GuestMemory) {
+        (new_iommu(), GuestMemory::from_ranges(ranges).unwrap())
+    }
+
     /// Tests removing a mapping works and releases the ref.
     #[test]
-    fn remove_external_mapping() {
+    fn eject_endpoint() {
         let mut iommu = new_iommu();
 
         let mapping: Arc<dyn ExternalDmaMapping> = Arc::new(MockMapping);
         let weak: Weak<dyn ExternalDmaMapping> = Arc::downgrade(&mapping);
 
-        iommu.add_external_mapping(0x100, mapping);
+        iommu.add_external_mapping(0x100, mapping).unwrap();
 
         // Removing the mapping succeeds.
-        let removed = iommu.remove_external_mapping(0x100);
-        assert!(removed.is_some());
+        iommu.eject_endpoint(0x100);
 
-        // Dropping the returned Arc drops the last reference.
-        drop(removed);
         assert!(
             weak.upgrade().is_none(),
             "iommu must not retain a reference after removal"
         );
 
         // Removing the same id again is a nop.
-        assert!(
-            iommu.remove_external_mapping(0x100).is_none(),
-            "removal is idempotent"
-        );
+        iommu.eject_endpoint(0x100);
 
         // Removing a bogus ID doesn't crash.
-        assert!(iommu.remove_external_mapping(0x999).is_none());
+        iommu.eject_endpoint(0x999);
+
+        iommu.mapping = Arc::new(iommu_mapping(&[]));
+        iommu.eject_endpoint(0);
+        assert!(matches!(
+            iommu.mapping.check_valid_endpoint(0),
+            Err(Error::MissingEndpoint(0))
+        ));
+        assert_eq!(iommu.mapping.endpoint_domain_id(0), None);
+        assert!(iommu.mapping.domains.read().unwrap().is_empty());
     }
 
     /// Build an IommuMapping with endpoint 0 attached to a single domain whose
@@ -1629,22 +1762,34 @@ mod tests {
             let flags = Mapping::unrestricted_flags();
             mappings.insert(iova, Mapping { gpa, size, flags });
         }
-        let mut domains = BTreeMap::new();
-        domains.insert(
-            0,
-            Domain {
-                mappings,
-                bypass: false,
-            },
-        );
+        let mut domain = Domain::new(mappings, false);
+        domain.endpoint_ids.insert(0);
+        let domains = BTreeMap::from([(0, domain)]);
         let mut endpoints = BTreeMap::new();
         endpoints.insert(0, 0);
         IommuMapping {
             endpoints: Arc::new(RwLock::new(endpoints)),
             domains: Arc::new(RwLock::new(domains)),
+            valid_endpoints: RwLock::new(BTreeSet::from([0])),
             bypass: AtomicBool::new(false),
             msi_iova_space: (0, 0),
         }
+    }
+
+    fn attach_test_endpoint(mapping: &IommuMapping, endpoint_id: EndpointId, domain_id: DomainId) {
+        mapping
+            .endpoints
+            .write()
+            .unwrap()
+            .insert(endpoint_id, domain_id);
+        mapping
+            .domains
+            .write()
+            .unwrap()
+            .get_mut(&domain_id)
+            .unwrap()
+            .endpoint_ids
+            .insert(endpoint_id);
     }
 
     #[test]
@@ -1736,38 +1881,76 @@ mod tests {
     const TAIL_LEN: usize = size_of::<VirtioIommuReqTail>();
     const INITIAL_STATUS: u8 = 0xa5;
 
-    fn process_request<T: ByteValued>(
+    fn process_request<T: FromBytes + IntoBytes + Immutable + Copy + Send + Sync>(
         type_: u8,
         body: T,
         mapping: &Arc<IommuMapping>,
-        ext_mapping: &BTreeMap<u32, Arc<dyn ExternalDmaMapping>>,
+        ext_mapping: &ExternalMappings,
     ) -> (Result<usize, Error>, u8) {
-        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
-        let vq = VirtQueue::new(GuestAddress(0x1000), &mem, 2);
+        let mut reply = [INITIAL_STATUS; TAIL_LEN];
+        let result =
+            process_request_with_memory(type_, body, mapping, ext_mapping, None, &[], &mut reply);
+        (result, reply[0])
+    }
+
+    fn process_request_with_memory<T: FromBytes + IntoBytes + Immutable + Copy + Send + Sync>(
+        type_: u8,
+        body: T,
+        mapping: &Arc<IommuMapping>,
+        ext_mapping: &ExternalMappings,
+        dma_memory: Option<&GuestMemory>,
+        reserved_regions: &[(u64, u64)],
+        reply: &mut [u8],
+    ) -> Result<usize, Error> {
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let (mut queue, reply_addr) = queue_request(&guest_memory, type_, &body, reply);
+        let mut desc_chain = queue.pop_descriptor_chain(guest_memory.memory()).unwrap();
+        let result = Request::parse(
+            &mut desc_chain,
+            dma_memory.unwrap_or(&guest_memory),
+            mapping,
+            ext_mapping,
+            (0, 0),
+            reserved_regions,
+            None,
+        );
+        guest_memory.memory().read_slice(reply, reply_addr).unwrap();
+        result
+    }
+
+    fn queue_request<T: IntoBytes + Immutable>(
+        guest_memory: &GuestMemory,
+        type_: u8,
+        body: &T,
+        reply: &[u8],
+    ) -> (Queue, GuestAddress) {
+        let mem = guest_memory.memory();
+        let vq = VirtQueue::new(GuestAddress(0x1000), &*mem, 2);
         let req_addr = GuestAddress(0x2000);
-        let tail_addr = GuestAddress(0x3000);
+        let reply_addr = GuestAddress(0x3000);
         let head = VirtioIommuReqHead {
             type_,
             ..Default::default()
         };
-        mem.write_obj(head, req_addr).unwrap();
-        mem.write_obj(
-            body,
+        mem.write_slice(head.as_bytes(), req_addr).unwrap();
+        mem.write_slice(
+            body.as_bytes(),
             GuestAddress(req_addr.0 + size_of::<VirtioIommuReqHead>() as u64),
         )
         .unwrap();
-        mem.write_obj(INITIAL_STATUS, tail_addr).unwrap();
+        mem.write_slice(reply, reply_addr).unwrap();
         let req_len = (size_of::<VirtioIommuReqHead>() + size_of::<T>()) as u32;
         vq.dtable[0].set(req_addr.0, req_len, VRING_DESC_F_NEXT as u16, 1);
-        vq.dtable[1].set(tail_addr.0, TAIL_LEN as u32, VRING_DESC_F_WRITE as u16, 0);
+        vq.dtable[1].set(
+            reply_addr.0,
+            reply.len() as u32,
+            VRING_DESC_F_WRITE as u16,
+            0,
+        );
         vq.avail.ring[0].set(0);
         vq.avail.idx.set(1);
 
-        let mut queue = vq.create_queue();
-        let mem_atomic = GuestMemoryAtomic::new(mem.clone());
-        let mut desc_chain = queue.pop_descriptor_chain(mem_atomic.memory()).unwrap();
-        let result = Request::parse(&mut desc_chain, mapping, ext_mapping, (0, 0), &[], None);
-        (result, mem.read_obj(tail_addr).unwrap())
+        (vq.create_queue(), reply_addr)
     }
 
     #[test]
@@ -1782,7 +1965,7 @@ mod tests {
             process_request(VIRTIO_IOMMU_T_DETACH, detach, &mapping, &BTreeMap::new());
         assert_eq!(len.unwrap(), TAIL_LEN);
         assert_eq!(status, VIRTIO_IOMMU_S_INVAL);
-        assert_eq!(mapping.endpoints.read().unwrap().get(&0), Some(&0));
+        assert_eq!(mapping.endpoint_domain_id(0), Some(0));
 
         let valid_map = VirtioIommuReqMap {
             domain: 0,
@@ -1814,6 +1997,29 @@ mod tests {
                 VIRTIO_IOMMU_S_NOENT,
             ),
             (valid_map, VIRTIO_IOMMU_S_OK),
+            (valid_map, VIRTIO_IOMMU_S_INVAL),
+            (
+                VirtioIommuReqMap {
+                    virt_start: 0,
+                    ..valid_map
+                },
+                VIRTIO_IOMMU_S_INVAL,
+            ),
+            (
+                VirtioIommuReqMap {
+                    virt_end: 0x2fff,
+                    ..valid_map
+                },
+                VIRTIO_IOMMU_S_INVAL,
+            ),
+            (
+                VirtioIommuReqMap {
+                    virt_start: 0x2000,
+                    virt_end: 0x2fff,
+                    ..valid_map
+                },
+                VIRTIO_IOMMU_S_OK,
+            ),
         ] {
             let (len, status) =
                 process_request(VIRTIO_IOMMU_T_MAP, request, &mapping, &BTreeMap::new());
@@ -1866,9 +2072,8 @@ mod tests {
     }
 
     #[test]
-    fn external_mapping_failures_report_device_error() {
-        let ext_mapping: BTreeMap<u32, Arc<dyn ExternalDmaMapping>> =
-            BTreeMap::from([(0, Arc::new(FailingMapping) as Arc<dyn ExternalDmaMapping>)]);
+    fn external_map_failure_reports_device_error() {
+        let ext_mapping = BTreeMap::from([(0, ExternalMapping::new(Arc::new(FailingMapping)))]);
         let mapping = Arc::new(iommu_mapping(&[]));
         let request = VirtioIommuReqMap {
             domain: 0,
@@ -1881,42 +2086,18 @@ mod tests {
         assert_eq!(len.unwrap(), TAIL_LEN);
         assert_eq!(status, VIRTIO_IOMMU_S_DEVERR);
         assert!(mapping.domains.read().unwrap()[&0].mappings.is_empty());
-
-        let mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
-        let request = VirtioIommuReqUnmap {
-            domain: 0,
-            virt_start: 0x1000,
-            virt_end: 0x1fff,
-            ..Default::default()
-        };
-        let (len, status) = process_request(VIRTIO_IOMMU_T_UNMAP, request, &mapping, &ext_mapping);
-        assert_eq!(len.unwrap(), TAIL_LEN);
-        assert_eq!(status, VIRTIO_IOMMU_S_DEVERR);
-        assert_eq!(mapping.domains.read().unwrap()[&0].mappings.len(), 1);
     }
 
     #[test]
-    fn external_attach_and_detach_failures_report_device_error() {
-        let ext_mapping: BTreeMap<u32, Arc<dyn ExternalDmaMapping>> =
-            BTreeMap::from([(0, Arc::new(FailingMapping) as Arc<dyn ExternalDmaMapping>)]);
-        // Attaching to domain 0 replays its mappings; moving to domain 1
-        // first unmaps the old domain. Both failures must reach the driver.
-        for domain in [0, 1] {
-            let mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
-            let request = VirtioIommuReqAttach {
-                domain,
-                endpoint: 0,
-                ..Default::default()
-            };
-            let (len, status) =
-                process_request(VIRTIO_IOMMU_T_ATTACH, request, &mapping, &ext_mapping);
-            assert_eq!(len.unwrap(), TAIL_LEN);
-            assert_eq!(status, VIRTIO_IOMMU_S_DEVERR);
-        }
-
+    fn external_attach_failure_reports_device_error() {
+        let ext_mapping = BTreeMap::from([(7, ExternalMapping::new(Arc::new(FailingMapping)))]);
         let mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
-        let request = VirtioIommuReqDetach::default();
-        let (len, status) = process_request(VIRTIO_IOMMU_T_DETACH, request, &mapping, &ext_mapping);
+        mapping.register_valid_endpoint(7);
+        let request = VirtioIommuReqAttach {
+            endpoint: 7,
+            ..Default::default()
+        };
+        let (len, status) = process_request(VIRTIO_IOMMU_T_ATTACH, request, &mapping, &ext_mapping);
         assert_eq!(len.unwrap(), TAIL_LEN);
         assert_eq!(status, VIRTIO_IOMMU_S_DEVERR);
     }
@@ -1932,7 +2113,122 @@ mod tests {
         );
         assert_eq!(len.unwrap(), 0);
         assert_eq!(status, INITIAL_STATUS);
-        assert_eq!(mapping.endpoints.read().unwrap().get(&0), Some(&0));
+        assert_eq!(mapping.endpoint_domain_id(0), Some(0));
+    }
+
+    #[test]
+    fn attach_and_detach_require_a_registered_endpoint() {
+        let mapping = Arc::new(iommu_mapping(&[]));
+        let ext_mapping = BTreeMap::new();
+
+        let (len, status) = process_request(
+            VIRTIO_IOMMU_T_ATTACH,
+            VirtioIommuReqAttach {
+                domain: 0,
+                endpoint: 0xdead,
+                ..Default::default()
+            },
+            &mapping,
+            &ext_mapping,
+        );
+        assert_eq!(len.unwrap(), TAIL_LEN);
+        assert_eq!(status, VIRTIO_IOMMU_S_NOENT);
+        assert_eq!(mapping.endpoint_domain_id(0xdead), None);
+
+        let (len, status) = process_request(
+            VIRTIO_IOMMU_T_DETACH,
+            VirtioIommuReqDetach {
+                endpoint: 0xdead,
+                ..Default::default()
+            },
+            &mapping,
+            &ext_mapping,
+        );
+        assert_eq!(len.unwrap(), TAIL_LEN);
+        assert_eq!(status, VIRTIO_IOMMU_S_NOENT);
+
+        let (len, status) = process_request(
+            VIRTIO_IOMMU_T_ATTACH,
+            VirtioIommuReqAttach {
+                domain: 1,
+                endpoint: 0,
+                ..Default::default()
+            },
+            &mapping,
+            &ext_mapping,
+        );
+        assert_eq!(len.unwrap(), TAIL_LEN);
+        assert_eq!(status, VIRTIO_IOMMU_S_OK);
+        assert_eq!(mapping.endpoint_domain_id(0), Some(1));
+    }
+
+    fn probe_endpoint(
+        mapping: &Arc<IommuMapping>,
+        endpoint: EndpointId,
+        reserved_regions: &[(u64, u64)],
+    ) -> (usize, Vec<u8>) {
+        let mut reply =
+            vec![INITIAL_STATUS; super::probe_size(reserved_regions) as usize + TAIL_LEN];
+        let used = process_request_with_memory(
+            VIRTIO_IOMMU_T_PROBE,
+            VirtioIommuReqProbe {
+                endpoint,
+                ..Default::default()
+            },
+            mapping,
+            &BTreeMap::new(),
+            None,
+            reserved_regions,
+            &mut reply,
+        )
+        .unwrap();
+        (used, reply)
+    }
+
+    fn assert_resv_mem_property(property: &[u8], subtype: u8, start: u64, end: u64) {
+        let (header, payload) = property.split_at(size_of::<super::VirtioIommuProbeProperty>());
+        let header = super::VirtioIommuProbeProperty::read_from_bytes(header).unwrap();
+        let region = super::VirtioIommuProbeResvMem::read_from_bytes(payload).unwrap();
+        assert_eq!(
+            (header.type_, header.length as usize),
+            (super::VIRTIO_IOMMU_PROBE_T_RESV_MEM, payload.len())
+        );
+        assert_eq!(
+            (region.subtype, region.start, region.end),
+            (subtype, start, end)
+        );
+    }
+
+    #[test]
+    fn probe_unknown_endpoint_returns_full_reply_with_noent() {
+        let mapping = new_iommu().mapping;
+        let (used, reply) = probe_endpoint(&mapping, 1, &[(0x1000, 0x1fff)]);
+        let (properties, tail) = reply.split_at(2 * super::PROBE_PROP_SIZE as usize);
+
+        // Linux copies the status back only when the full writable length is used.
+        assert_eq!(used, reply.len());
+        assert!(properties.iter().all(|&b| b == 0));
+        assert_eq!(tail, &[VIRTIO_IOMMU_S_NOENT, 0, 0, 0]);
+    }
+
+    #[test]
+    fn probe_registered_endpoint_returns_reserved_regions() {
+        let mapping = new_iommu().mapping;
+        mapping.register_valid_endpoint(1);
+        let (used, reply) = probe_endpoint(&mapping, 1, &[(0x1000, 0x1fff)]);
+        let property_len = super::PROBE_PROP_SIZE as usize;
+        let (properties, tail) = reply.split_at(2 * property_len);
+        let (msi, reserved) = properties.split_at(property_len);
+
+        assert_eq!(used, reply.len());
+        assert_eq!(tail, &[VIRTIO_IOMMU_S_OK, 0, 0, 0]);
+        assert_resv_mem_property(msi, super::VIRTIO_IOMMU_RESV_MEM_T_MSI, 0, 0);
+        assert_resv_mem_property(
+            reserved,
+            super::VIRTIO_IOMMU_RESV_MEM_T_RESERVED,
+            0x1000,
+            0x1fff,
+        );
     }
 
     #[test]
@@ -2002,7 +2298,7 @@ mod tests {
 
     struct UnmapRecorder {
         unmaps: Arc<Mutex<Vec<(u32, u64, u64)>>>,
-        id: u32,
+        endpoint_id: EndpointId,
     }
 
     impl ExternalDmaMapping for UnmapRecorder {
@@ -2011,16 +2307,451 @@ mod tests {
         }
 
         fn unmap(&self, iova: u64, size: u64) -> Result<(), ExternalDmaMappingError> {
-            self.unmaps.lock().unwrap().push((self.id, iova, size));
+            self.unmaps
+                .lock()
+                .unwrap()
+                .push((self.endpoint_id, iova, size));
             Ok(())
         }
+    }
+
+    #[derive(Default)]
+    struct DmaRecorder {
+        maps: Mutex<Vec<(u64, u64, u64)>>,
+        unmaps: Mutex<Vec<(u64, u64)>>,
+        fail_map_at: Option<u64>,
+        fail_unmap: bool,
+    }
+
+    impl ExternalDmaMapping for DmaRecorder {
+        fn map(&self, iova: u64, gpa: u64, size: u64) -> Result<(), ExternalDmaMappingError> {
+            if self.fail_map_at == Some(iova) {
+                return FailingMapping.map(iova, gpa, size);
+            }
+            self.maps.lock().unwrap().push((iova, gpa, size));
+            Ok(())
+        }
+
+        fn unmap(&self, iova: u64, size: u64) -> Result<(), ExternalDmaMappingError> {
+            self.unmaps.lock().unwrap().push((iova, size));
+            if self.fail_unmap {
+                FailingMapping.unmap(iova, size)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn failed_map_unwinds_only_new_mappings() {
+        let mut iommu = new_iommu();
+        iommu.mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
+        attach_test_endpoint(&iommu.mapping, 7, 0);
+        let first = Arc::new(DmaRecorder::default());
+        let second = Arc::new(DmaRecorder {
+            fail_map_at: Some(0x3000),
+            ..Default::default()
+        });
+        iommu
+            .add_external_mapping(0, Arc::<DmaRecorder>::clone(&first))
+            .unwrap();
+        iommu
+            .add_external_mapping(7, Arc::<DmaRecorder>::clone(&second))
+            .unwrap();
+
+        let request = VirtioIommuReqMap {
+            domain: 0,
+            virt_start: 0x3000,
+            virt_end: 0x3fff,
+            phys_start: 0x5000,
+            flags: Mapping::unrestricted_flags(),
+        };
+        let (len, status) = process_request(
+            VIRTIO_IOMMU_T_MAP,
+            request,
+            &iommu.mapping,
+            &iommu.ext_mapping.lock().unwrap(),
+        );
+        assert_eq!(len.unwrap(), TAIL_LEN);
+        assert_eq!(status, VIRTIO_IOMMU_S_DEVERR);
+        assert_eq!(remaining_iovas(&iommu.mapping), [0x1000]);
+        assert_eq!(
+            *first.maps.lock().unwrap(),
+            [(0x1000, 0x4000, 0x1000), (0x3000, 0x5000, 0x1000)]
+        );
+        assert_eq!(*first.unmaps.lock().unwrap(), [(0x3000, 0x1000)]);
+        assert!(second.unmaps.lock().unwrap().is_empty());
+    }
+
+    fn is_fatal_test_child(test: &str) -> bool {
+        const CHILD: &str = "CH_IOMMU_FATAL_TEST_CHILD";
+        if env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "status: {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    struct NoopInterrupt;
+
+    impl VirtioInterrupt for NoopInterrupt {
+        fn trigger(&self, _: VirtioInterruptType) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_map_rollback_exits_vmm() {
+        if !is_fatal_test_child("iommu::tests::failed_map_rollback_exits_vmm") {
+            return;
+        }
+        let (mut iommu, mem) = new_iommu_with_ranges(&[(GuestAddress(0), 0x10000)]);
+        iommu.mapping = Arc::new(iommu_mapping(&[]));
+        attach_test_endpoint(&iommu.mapping, 7, 0);
+        let first = Arc::new(DmaRecorder {
+            fail_unmap: true,
+            ..Default::default()
+        });
+        iommu.add_external_mapping(0, first).unwrap();
+        iommu
+            .add_external_mapping(7, Arc::new(FailingMapping))
+            .unwrap();
+        let request = VirtioIommuReqMap {
+            domain: 0,
+            virt_start: 0x1000,
+            virt_end: 0x1fff,
+            phys_start: 0x4000,
+            flags: Mapping::unrestricted_flags(),
+        };
+        let (request_queue, _) = queue_request(
+            &mem,
+            VIRTIO_IOMMU_T_MAP,
+            &request,
+            &[INITIAL_STATUS; TAIL_LEN],
+        );
+        let event_fd = || EventFd::new(EFD_NONBLOCK).unwrap();
+        let mut handler = IommuEpollHandler {
+            mem,
+            request_queue,
+            _event_queue: Queue::new(2).unwrap(),
+            interrupt_cb: Arc::new(NoopInterrupt),
+            request_queue_evt: event_fd(),
+            _event_queue_evt: event_fd(),
+            kill_evt: event_fd(),
+            pause_evt: event_fd(),
+            mapping: Arc::clone(&iommu.mapping),
+            ext_mapping: Arc::clone(&iommu.ext_mapping),
+            msi_iova_space: (0, 0),
+            reserved_regions: Vec::new(),
+            input_range: None,
+        };
+
+        // Let coverage profiling fail without trapping before exit_group.
+        let filter = get_seccomp_filter(
+            &SeccompAction::Errno(libc::EPERM as u32),
+            Thread::VirtioIommu,
+        )
+        .unwrap();
+        // SAFETY: This runs in the test subprocess. The alarm terminates it
+        // if the filter denies exit_group and libc exits only the test thread.
+        unsafe { libc::alarm(30) };
+        seccompiler::apply_filter(&filter).unwrap();
+        panic!("expected fatal rollback, got {:?}", handler.request_queue());
+    }
+
+    #[test]
+    fn failed_backend_registration_unwinds_partial_replay() {
+        let mut iommu = new_iommu();
+        iommu.mapping = Arc::new(iommu_mapping(&[
+            (0x1000, 0x4000, 0x1000),
+            (0x3000, 0x6000, 0x1000),
+        ]));
+        let failing = Arc::new(DmaRecorder {
+            fail_map_at: Some(0x3000),
+            ..Default::default()
+        });
+        assert!(matches!(
+            iommu.add_external_mapping(0, Arc::<DmaRecorder>::clone(&failing)),
+            Err(Error::ExternalMapping(_))
+        ));
+        assert_eq!(*failing.unmaps.lock().unwrap(), [(0x1000, 0x1000)]);
+        assert!(iommu.ext_mapping.lock().unwrap().is_empty());
+        assert_eq!(remaining_iovas(&iommu.mapping), [0x1000, 0x3000]);
+
+        let backend = Arc::new(DmaRecorder::default());
+        iommu
+            .add_external_mapping(0, Arc::<DmaRecorder>::clone(&backend))
+            .unwrap();
+        assert_eq!(
+            *backend.maps.lock().unwrap(),
+            [(0x1000, 0x4000, 0x1000), (0x3000, 0x6000, 0x1000)]
+        );
+    }
+
+    #[test]
+    fn failed_backend_registration_cleanup_exits_vmm() {
+        if !is_fatal_test_child("iommu::tests::failed_backend_registration_cleanup_exits_vmm") {
+            return;
+        }
+        let mut iommu = new_iommu();
+        iommu.mapping = Arc::new(iommu_mapping(&[
+            (0x1000, 0x4000, 0x1000),
+            (0x3000, 0x6000, 0x1000),
+        ]));
+        let backend: Arc<dyn ExternalDmaMapping> = Arc::new(DmaRecorder {
+            fail_map_at: Some(0x3000),
+            fail_unmap: true,
+            ..Default::default()
+        });
+        panic!(
+            "expected fatal registration cleanup, got {:?}",
+            iommu.add_external_mapping(0, backend)
+        );
+    }
+
+    fn bypass_attach(iommu: &Iommu, memory: &GuestMemory) -> u8 {
+        iommu.mapping.register_valid_endpoint(0);
+        let mut reply = [INITIAL_STATUS; TAIL_LEN];
+        let len = process_request_with_memory(
+            VIRTIO_IOMMU_T_ATTACH,
+            VirtioIommuReqAttach {
+                flags: super::VIRTIO_IOMMU_ATTACH_F_BYPASS,
+                ..Default::default()
+            },
+            &iommu.mapping,
+            &iommu.ext_mapping.lock().unwrap(),
+            Some(memory),
+            &[],
+            &mut reply,
+        );
+        assert_eq!(len.unwrap(), TAIL_LEN);
+        reply[0]
+    }
+
+    #[test]
+    fn bypass_attach_maps_all_ram_and_detach_unmaps_it() {
+        let (mut iommu, memory) = new_iommu_with_ranges(&[
+            (GuestAddress(0x1000), 0x1000),
+            (GuestAddress(0x4000), 0x2000),
+        ]);
+        let dynamic_region =
+            vm_memory::GuestRegionMmap::from_range(GuestAddress(0x8000), 0x1000, None).unwrap();
+        memory
+            .add_region(&Arc::new(vm_allocator::GuestRegion::from(dynamic_region)))
+            .unwrap();
+        let backend = Arc::new(DmaRecorder::default());
+        iommu
+            .add_external_mapping(0, Arc::<DmaRecorder>::clone(&backend))
+            .unwrap();
+
+        assert_eq!(bypass_attach(&iommu, &memory), VIRTIO_IOMMU_S_OK);
+        assert_eq!(bypass_attach(&iommu, &memory), VIRTIO_IOMMU_S_OK);
+        assert_eq!(
+            *backend.maps.lock().unwrap(),
+            [
+                (0x1000, 0x1000, 0x1000),
+                (0x4000, 0x4000, 0x2000),
+                (0x8000, 0x8000, 0x1000)
+            ]
+        );
+
+        let (len, status) = process_request(
+            VIRTIO_IOMMU_T_DETACH,
+            VirtioIommuReqDetach::default(),
+            &iommu.mapping,
+            &iommu.ext_mapping.lock().unwrap(),
+        );
+        len.unwrap();
+        assert_eq!(status, VIRTIO_IOMMU_S_OK);
+        assert_eq!(
+            *backend.unmaps.lock().unwrap(),
+            [(0x1000, 0x1000), (0x4000, 0x2000), (0x8000, 0x1000)]
+        );
+    }
+
+    #[test]
+    fn failed_bypass_attach_reports_device_error() {
+        let (mut iommu, memory) = new_iommu_with_ranges(&[
+            (GuestAddress(0x1000), 0x1000),
+            (GuestAddress(0x4000), 0x2000),
+        ]);
+        let backend = Arc::new(DmaRecorder {
+            fail_map_at: Some(0x4000),
+            ..Default::default()
+        });
+        iommu
+            .add_external_mapping(0, Arc::<DmaRecorder>::clone(&backend))
+            .unwrap();
+
+        assert_eq!(bypass_attach(&iommu, &memory), VIRTIO_IOMMU_S_DEVERR);
+        assert!(iommu.mapping.endpoints.read().unwrap().is_empty());
+        assert_eq!(*backend.maps.lock().unwrap(), [(0x1000, 0x1000, 0x1000)]);
+        assert_eq!(*backend.unmaps.lock().unwrap(), [(0x1000, 0x1000)]);
+    }
+
+    #[test]
+    fn backend_registration_maps_ram_for_an_attached_bypass_endpoint() {
+        let (mut iommu, memory) = new_iommu_with_ranges(&[(GuestAddress(0x1000), 0x1000)]);
+        assert_eq!(bypass_attach(&iommu, &memory), VIRTIO_IOMMU_S_OK);
+
+        let backend = Arc::new(DmaRecorder::default());
+        iommu
+            .add_external_mapping(0, Arc::<DmaRecorder>::clone(&backend))
+            .unwrap();
+        assert_eq!(*backend.maps.lock().unwrap(), [(0x1000, 0x1000, 0x1000)]);
+    }
+
+    #[test]
+    fn bypass_backends_use_the_domain_identity_ranges() {
+        let (mut iommu, memory) = new_iommu_with_ranges(&[(GuestAddress(0x1000), 0x1000)]);
+        assert_eq!(bypass_attach(&iommu, &memory), VIRTIO_IOMMU_S_OK);
+        let region =
+            vm_memory::GuestRegionMmap::from_range(GuestAddress(0x8000), 0x1000, None).unwrap();
+        memory
+            .add_region(&Arc::new(vm_allocator::GuestRegion::from(region)))
+            .unwrap();
+
+        let first = Arc::new(DmaRecorder::default());
+        let second = Arc::new(DmaRecorder::default());
+        iommu
+            .add_external_mapping(0, Arc::<DmaRecorder>::clone(&first))
+            .unwrap();
+        iommu
+            .add_external_mapping(7, Arc::<DmaRecorder>::clone(&second))
+            .unwrap();
+        iommu.mapping.register_valid_endpoint(7);
+        let mut reply = [INITIAL_STATUS; TAIL_LEN];
+        let len = process_request_with_memory(
+            VIRTIO_IOMMU_T_ATTACH,
+            VirtioIommuReqAttach {
+                endpoint: 7,
+                flags: super::VIRTIO_IOMMU_ATTACH_F_BYPASS,
+                ..Default::default()
+            },
+            &iommu.mapping,
+            &iommu.ext_mapping.lock().unwrap(),
+            Some(&memory),
+            &[],
+            &mut reply,
+        );
+        assert_eq!(len.unwrap(), TAIL_LEN);
+        assert_eq!(reply[0], VIRTIO_IOMMU_S_OK);
+
+        iommu.eject_endpoint(0);
+        iommu.eject_endpoint(7);
+        for backend in [first, second] {
+            assert_eq!(*backend.maps.lock().unwrap(), [(0x1000, 0x1000, 0x1000)]);
+            assert_eq!(*backend.unmaps.lock().unwrap(), [(0x1000, 0x1000)]);
+        }
+    }
+
+    #[test]
+    fn eject_unmaps_only_remaining_domain_mappings() {
+        let mut iommu = new_iommu();
+        iommu.mapping = Arc::new(iommu_mapping(&[]));
+        attach_test_endpoint(&iommu.mapping, 7, 0);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        for endpoint_id in [0, 7] {
+            iommu
+                .add_external_mapping(
+                    endpoint_id,
+                    Arc::new(UnmapRecorder {
+                        unmaps: Arc::clone(&calls),
+                        endpoint_id,
+                    }),
+                )
+                .unwrap();
+        }
+
+        {
+            let backends = iommu.ext_mapping.lock().unwrap();
+            for virt_start in [0x1000, 0x3000] {
+                let request = VirtioIommuReqMap {
+                    domain: 0,
+                    virt_start,
+                    virt_end: virt_start + 0xfff,
+                    phys_start: virt_start + 0x4000,
+                    flags: Mapping::unrestricted_flags(),
+                };
+                let (len, status) =
+                    process_request(VIRTIO_IOMMU_T_MAP, request, &iommu.mapping, &backends);
+                len.unwrap();
+                assert_eq!(status, VIRTIO_IOMMU_S_OK);
+            }
+            let request = VirtioIommuReqUnmap {
+                domain: 0,
+                virt_start: 0x1000,
+                virt_end: 0x1fff,
+                ..Default::default()
+            };
+            let (len, status) =
+                process_request(VIRTIO_IOMMU_T_UNMAP, request, &iommu.mapping, &backends);
+            len.unwrap();
+            assert_eq!(status, VIRTIO_IOMMU_S_OK);
+        }
+        iommu.eject_endpoint(0);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                (0, 0x1000, 0x1000),
+                (7, 0x1000, 0x1000),
+                (0, 0x3000, 0x1000)
+            ]
+        );
+        assert_eq!(remaining_iovas(&iommu.mapping), vec![0x3000]);
+    }
+
+    #[test]
+    fn failed_unmap_exits_vmm() {
+        if !is_fatal_test_child("iommu::tests::failed_unmap_exits_vmm") {
+            return;
+        }
+        let mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
+        let backends =
+            ExternalMappings::from([(0, ExternalMapping::new(Arc::new(FailingMapping)))]);
+        panic!(
+            "expected fatal unmap, got {:?}",
+            run_unmap(0x1000, 0x1fff, &mapping, &backends)
+        );
+    }
+
+    #[test]
+    fn failed_eject_exits_vmm() {
+        if !is_fatal_test_child("iommu::tests::failed_eject_exits_vmm") {
+            return;
+        }
+        let mut iommu = new_iommu();
+        iommu.mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
+        iommu
+            .add_external_mapping(
+                0,
+                Arc::new(DmaRecorder {
+                    fail_unmap: true,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        iommu.eject_endpoint(0);
+        panic!("expected fatal eject");
     }
 
     fn run_unmap(
         virt_start: u64,
         virt_end: u64,
         mapping: &Arc<IommuMapping>,
-        ext_mapping: &BTreeMap<u32, Arc<dyn ExternalDmaMapping>>,
+        ext_mapping: &ExternalMappings,
     ) -> (Result<usize, Error>, u8) {
         let request = VirtioIommuReqUnmap {
             domain: 0,
@@ -2046,24 +2777,17 @@ mod tests {
             (0x2000, 0x5000, 0x2000),
             (0x5000, 0x8000, 0x1000),
         ]));
-        mapping.endpoints.write().unwrap().insert(7, 0);
+        attach_test_endpoint(&mapping, 7, 0);
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let ext: BTreeMap<u32, Arc<dyn ExternalDmaMapping>> = BTreeMap::from([
+        let ext = BTreeMap::from([0, 7].map(|endpoint_id| {
             (
-                0,
-                Arc::new(UnmapRecorder {
+                endpoint_id,
+                ExternalMapping::new(Arc::new(UnmapRecorder {
                     unmaps: Arc::clone(&calls),
-                    id: 0,
-                }) as Arc<dyn ExternalDmaMapping>,
-            ),
-            (
-                7,
-                Arc::new(UnmapRecorder {
-                    unmaps: Arc::clone(&calls),
-                    id: 7,
-                }) as Arc<dyn ExternalDmaMapping>,
-            ),
-        ]);
+                    endpoint_id,
+                })),
+            )
+        }));
 
         let (len, status) = run_unmap(0x2000, 0x3fff, &mapping, &ext);
         assert_eq!(len.unwrap(), TAIL_LEN);
@@ -2099,19 +2823,60 @@ mod tests {
             (0x6000, 0x7000, 0x1000),
         ]));
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let ext: BTreeMap<u32, Arc<dyn ExternalDmaMapping>> = BTreeMap::from([(
+        let ext = BTreeMap::from([(
             0,
-            Arc::new(UnmapRecorder {
+            ExternalMapping::new(Arc::new(UnmapRecorder {
                 unmaps: Arc::clone(&calls),
-                id: 0,
-            }) as Arc<dyn ExternalDmaMapping>,
+                endpoint_id: 0,
+            })),
         )]);
 
         let (len, status) = run_unmap(0x2000, 0x4fff, &mapping, &ext);
         assert_eq!(len.unwrap(), TAIL_LEN);
         assert_eq!(status, VIRTIO_IOMMU_S_OK);
         assert_eq!(remaining_iovas(&mapping), vec![0x1000, 0x6000]);
-        assert_eq!(*calls.lock().unwrap(), vec![(0, 0x2000, 0x3000)]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(0, 0x2000, 0x1000), (0, 0x4000, 0x1000)]
+        );
+    }
+
+    #[test]
+    fn unmap_only_removes_mappings_from_requested_domain() {
+        let mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
+        let other_domain = Domain::new(
+            BTreeMap::from([(
+                0x1000,
+                Mapping {
+                    gpa: 0x4000,
+                    size: 0x2000,
+                    flags: Mapping::unrestricted_flags(),
+                },
+            )]),
+            false,
+        );
+        mapping.domains.write().unwrap().insert(1, other_domain);
+        attach_test_endpoint(&mapping, 7, 1);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut backends = ExternalMappings::new();
+        for endpoint_id in [0, 7] {
+            backends.insert(
+                endpoint_id,
+                ExternalMapping::new(Arc::new(UnmapRecorder {
+                    unmaps: Arc::clone(&calls),
+                    endpoint_id,
+                })),
+            );
+        }
+
+        let (len, status) = run_unmap(0x1000, 0x1fff, &mapping, &backends);
+        len.unwrap();
+        assert_eq!(status, VIRTIO_IOMMU_S_OK);
+        assert_eq!(*calls.lock().unwrap(), vec![(0, 0x1000, 0x1000)]);
+        assert_eq!(
+            mapping.domains.read().unwrap()[&1].mappings[&0x1000].size,
+            0x2000
+        );
     }
 
     #[test]
@@ -2122,12 +2887,12 @@ mod tests {
             (0x5000, 0x8000, 0x2000),
         ]));
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let ext: BTreeMap<u32, Arc<dyn ExternalDmaMapping>> = BTreeMap::from([(
+        let ext = BTreeMap::from([(
             0,
-            Arc::new(UnmapRecorder {
+            ExternalMapping::new(Arc::new(UnmapRecorder {
                 unmaps: Arc::clone(&calls),
-                id: 0,
-            }) as Arc<dyn ExternalDmaMapping>,
+                endpoint_id: 0,
+            })),
         )]);
 
         for (virt_start, virt_end) in [
@@ -2161,12 +2926,12 @@ mod tests {
             (0x5000, 0x8000, 0x1000),
         ]));
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let ext: BTreeMap<u32, Arc<dyn ExternalDmaMapping>> = BTreeMap::from([(
+        let ext = BTreeMap::from([(
             0,
-            Arc::new(UnmapRecorder {
+            ExternalMapping::new(Arc::new(UnmapRecorder {
                 unmaps: Arc::clone(&calls),
-                id: 0,
-            }) as Arc<dyn ExternalDmaMapping>,
+                endpoint_id: 0,
+            })),
         )]);
 
         for (virt_start, virt_end) in [
@@ -2181,7 +2946,7 @@ mod tests {
             assert_eq!(status, VIRTIO_IOMMU_S_OK);
             assert_eq!(remaining_iovas(&mapping), vec![0x2000, 0x5000]);
         }
-        assert_eq!(calls.lock().unwrap().len(), 5);
+        assert!(calls.lock().unwrap().is_empty());
 
         let empty = Arc::new(iommu_mapping(&[]));
         let (len, status) = run_unmap(0x0, 0xfff, &empty, &ext);

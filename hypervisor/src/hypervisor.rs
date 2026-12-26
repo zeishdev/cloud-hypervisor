@@ -9,6 +9,7 @@
 //
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64;
+use std::error::Error as StdError;
 use std::result;
 use std::sync::Arc;
 
@@ -27,42 +28,61 @@ use crate::{HypervisorType, HypervisorVmConfig};
 pub enum HypervisorError {
     /// Hypervisor availability check error
     #[error("Failed to check availability of the hypervisor")]
-    HypervisorAvailableCheck(#[source] anyhow::Error),
+    HypervisorAvailableCheck(#[source] Box<dyn StdError + Send + Sync>),
     /// hypervisor creation error
-    #[error("Failed to create the hypervisor")]
-    HypervisorCreate(#[source] anyhow::Error),
+    #[error("Failed to create the {backend} hypervisor backend")]
+    HypervisorCreate {
+        backend: HypervisorType,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+    /// No hypervisor device node exists
+    #[error("No hypervisor device found, checked {device_nodes}")]
+    NoHypervisorDevice { device_nodes: String },
     /// Vm creation failure
     #[error("Failed to create Vm")]
-    VmCreate(#[source] anyhow::Error),
+    VmCreate(#[source] Box<dyn StdError + Send + Sync>),
     /// CpuId error
     #[error("Failed to get cpuid")]
-    GetCpuId(#[source] anyhow::Error),
+    GetCpuId(#[source] Box<dyn StdError + Send + Sync>),
     /// Failed to retrieve list of MSRs.
     #[error("Failed to get the list of supported MSRs")]
-    GetMsrList(#[source] anyhow::Error),
+    GetMsrList(#[source] Box<dyn StdError + Send + Sync>),
     /// API version is not compatible
     #[error("Incompatible API version")]
     IncompatibleApiVersion,
     /// Checking extensions failed
-    #[error("Checking extensions")]
-    CheckExtensions(#[source] anyhow::Error),
+    #[error("Host KVM lacks a required capability")]
+    CheckExtensions(#[source] Box<dyn StdError + Send + Sync>),
     /// Failed to check the exit hypercall capability
     #[error("Failed to check the exit hypercall capability")]
-    CheckExitHypercall(#[source] anyhow::Error),
+    CheckExitHypercall(#[source] Box<dyn StdError + Send + Sync>),
+    /// KVM cannot save and restore nested vCPU state
+    #[cfg(target_arch = "x86_64")]
+    #[error("Nested virtualization (--cpus nested=on) requires KVM nested state support")]
+    NestedStateNotSupported,
+    /// KVM cannot preserve nested exception payloads
+    #[cfg(target_arch = "x86_64")]
+    #[error("Nested virtualization (--cpus nested=on) requires KVM exception payload support")]
+    NestedExceptionPayloadNotSupported,
+    /// Failed to enable KVM exception payload support
+    #[cfg(target_arch = "x86_64")]
+    #[error("Failed to enable KVM exception payload support")]
+    EnableExceptionPayload(#[source] Box<dyn StdError + Send + Sync>),
     /// Failed to set partition property
     #[error("Failed to set partition property")]
-    SetPartitionProperty(#[source] anyhow::Error),
+    SetPartitionProperty(#[source] Box<dyn StdError + Send + Sync>),
 
     /// The attempt to enable AMX tile state components failed
     #[cfg(target_arch = "x86_64")]
     #[error("Failed to enable AMX tile state components")]
     CouldNotEnableAmxStateComponents(#[source] AmxGuestSupportError),
-    /// Failed to retrieve SEV-SNP capabilities
-    #[error("Failed to retrieve SEV-SNP capabilities:{0}")]
-    SevSnpCapabilities(#[source] anyhow::Error),
+    /// Failed to open the SEV device
+    #[error("Failed to open /dev/sev")]
+    OpenSevDevice(#[source] Box<dyn StdError + Send + Sync>),
     /// Unable to read the requested feature MSRs
     #[error("Failed to get feature MSRs")]
-    GetFeatureMsrs(#[source] anyhow::Error),
+    GetFeatureMsrs(#[source] Box<dyn StdError + Send + Sync>),
     /// Unable to read all feature MSRs advertised by the Hypervisor
     #[error("Unable to read all feature MSRs")]
     GetFeatureMsrsPartial,
@@ -70,7 +90,7 @@ pub enum HypervisorError {
     ///
     /// Nested virtualization requested but not supported
     ///
-    #[error("Nested virtualization requested but not supported")]
+    #[error("Nested virtualization (--cpus nested=on) is not supported by the host")]
     NestedVirtualizationNotSupported,
 }
 
@@ -112,23 +132,18 @@ pub trait Hypervisor: Send + Sync {
     #[cfg(target_arch = "x86_64")]
     /// Determine CPU vendor
     fn get_cpu_vendor(&self) -> CpuVendor {
-        #[allow(unused_unsafe)]
-        // SAFETY: not actually unsafe, but considered unsafe by current stable
-        unsafe {
-            let leaf = x86_64::__cpuid(0x0);
+        let leaf = x86_64::__cpuid(0x0);
 
-            if leaf.ebx == 0x756e_6547 && leaf.ecx == 0x6c65_746e && leaf.edx == 0x4965_6e69 {
-                // Vendor string GenuineIntel
-                CpuVendor::Intel
-            } else if leaf.ebx == 0x6874_7541 && leaf.ecx == 0x444d_4163 && leaf.edx == 0x6974_6e65
-            {
-                // Vendor string AuthenticAMD
-                CpuVendor::AMD
-            } else {
-                // Not known yet, the corresponding manufacturer manual should contain the
-                // necessary info. See also https://wiki.osdev.org/CPUID#CPU_Vendor_ID_String
-                CpuVendor::default()
-            }
+        if leaf.ebx == 0x756e_6547 && leaf.ecx == 0x6c65_746e && leaf.edx == 0x4965_6e69 {
+            // Vendor string GenuineIntel
+            CpuVendor::Intel
+        } else if leaf.ebx == 0x6874_7541 && leaf.ecx == 0x444d_4163 && leaf.edx == 0x6974_6e65 {
+            // Vendor string AuthenticAMD
+            CpuVendor::AMD
+        } else {
+            // Not known yet, the corresponding manufacturer manual should contain the
+            // necessary info. See also https://wiki.osdev.org/CPUID#CPU_Vendor_ID_String
+            CpuVendor::default()
         }
     }
 

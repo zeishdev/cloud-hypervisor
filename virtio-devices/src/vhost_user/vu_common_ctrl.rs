@@ -1,6 +1,7 @@
 // Copyright 2019 Intel Corporation. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -10,11 +11,11 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use std::{ffi, fs, io};
 
-use log::{error, info};
+use log::info;
 use vhost::vhost_kern::vhost_binding::VHOST_VRING_F_LOG;
 use vhost::vhost_user::message::{
     FrontendReq, VhostTransferStateDirection, VhostTransferStatePhase, VhostUserHeaderFlag,
-    VhostUserInflight, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
+    VhostUserProtocolFeatures, VhostUserVirtioFeatures,
 };
 use vhost::vhost_user::{
     Error as VhostUserError, Frontend, FrontendReqHandler, VhostUserFrontend,
@@ -26,9 +27,9 @@ use vhost::{
 };
 use virtio_queue::desc::RawDescriptor;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::guest_memory::Error as MmapError;
 use vm_memory::{
-    Address, FileOffset, GuestAddress, GuestMemoryBackend, GuestMemoryRegion, VolatileMemory,
+    Address, FileOffset, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion,
+    VolatileMemory,
 };
 use vm_migration::protocol::MemoryRangeTable;
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
@@ -36,6 +37,7 @@ use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::timerfd::TimerFd;
 
 use super::{Error, PostcopyHandler, PostcopyRegion, Result, VhostUserState};
+use crate::thread_helper::PauseCommon;
 use crate::vhost_user::Inflight;
 use crate::{
     GuestMemory, GuestRegion, MmapRegion, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_IN_ORDER,
@@ -54,6 +56,7 @@ pub struct VhostUserConfig {
 
 #[derive(Clone)]
 struct VringInfo {
+    queue_index: u16,
     config_data: VringConfigData,
     used_guest_addr: u64,
 }
@@ -74,33 +77,23 @@ pub struct VhostUserHandle {
     acked_features: u64,
     vrings_info: Option<Vec<VringInfo>>,
     queue_indexes: Vec<u16>,
-    vring_bases: Option<Vec<u64>>,
+    pub(super) vring_bases: Option<Vec<u64>>,
+    pub(super) backend_state: Option<Vec<u8>>,
+    mapped_regions: Option<BTreeSet<u64>>,
     postcopy_ctx: Option<PostcopyContext>,
+    pub(super) reconnect: bool,
+    pub(super) unlink_socket: bool,
 }
 
 impl VhostUserHandle {
-    pub fn update_mem_table(&mut self, mem: &GuestMemory) -> Result<()> {
-        let mut regions: Vec<VhostUserMemoryRegionInfo> = Vec::new();
-        for region in mem.iter() {
-            let (mmap_handle, mmap_offset) = match region.file_offset() {
-                Some(_file_offset) => (_file_offset.file().as_raw_fd(), _file_offset.start()),
-                None => {
-                    return Err(Error::VhostUserMemoryRegion(
-                        MmapError::InvalidGuestAddress(region.start_addr()),
-                    ));
-                }
-            };
-
-            let vhost_user_net_reg = VhostUserMemoryRegionInfo {
-                guest_phys_addr: region.start_addr().raw_value(),
-                memory_size: region.len(),
-                userspace_addr: region.as_ptr() as u64,
-                mmap_offset,
-                mmap_handle,
-            };
-
-            regions.push(vhost_user_net_reg);
-        }
+    pub fn update_mem_table<M: GuestMemoryBackend<R = GuestRegion>>(
+        &mut self,
+        mem: &M,
+    ) -> Result<()> {
+        let regions = mem
+            .iter()
+            .map(Self::memory_region_info)
+            .collect::<Result<Vec<_>>>()?;
 
         if let Some(postcopy_ctx) = &self.postcopy_ctx {
             let uffd = postcopy_ctx
@@ -131,14 +124,12 @@ impl VhostUserHandle {
             self.vu
                 .postcopy_ack_mem_regions(FrontendReq::SET_MEM_TABLE)
                 .map_err(Error::VhostUserSetMemTable)?;
-
-            return Ok(());
+        } else {
+            self.vu
+                .set_mem_table(regions.as_slice())
+                .map_err(Error::VhostUserSetMemTable)?;
         }
-
-        self.vu
-            .set_mem_table(regions.as_slice())
-            .map_err(Error::VhostUserSetMemTable)?;
-
+        self.mapped_regions = Some(regions.iter().map(|r| r.guest_phys_addr).collect());
         Ok(())
     }
 
@@ -146,24 +137,62 @@ impl VhostUserHandle {
         self.postcopy_ctx.as_ref().map(|p| &p.handler)
     }
 
-    pub fn add_memory_region(&mut self, region: &Arc<GuestRegion>) -> Result<()> {
-        let (mmap_handle, mmap_offset) = match region.file_offset() {
-            Some(file_offset) => (file_offset.file().as_raw_fd(), file_offset.start()),
-            None => return Err(Error::MissingRegionFd),
-        };
-
-        let region = VhostUserMemoryRegionInfo {
+    fn memory_region_info(region: &GuestRegion) -> Result<VhostUserMemoryRegionInfo> {
+        let file = region
+            .file_offset()
+            .ok_or_else(|| Error::MissingRegionFile {
+                gpa: region.start_addr().raw_value(),
+            })?;
+        Ok(VhostUserMemoryRegionInfo {
             guest_phys_addr: region.start_addr().raw_value(),
             memory_size: region.len(),
             userspace_addr: region.as_ptr() as u64,
-            mmap_offset,
-            mmap_handle,
+            mmap_offset: file.start(),
+            mmap_handle: file.file().as_raw_fd(),
+        })
+    }
+
+    pub(super) fn update_memory_region(
+        &mut self,
+        memory: &GuestMemory,
+        region: &GuestRegion,
+        added: bool,
+        features: u64,
+    ) -> Result<()> {
+        let gpa = region.start_addr().raw_value();
+        // Setup or reconnect can send a full table before a pending notification
+        // gets the handle lock. Skip updates already reflected in that table.
+        let Some(mapped_regions) = &mut self.mapped_regions else {
+            return Ok(());
         };
-
-        self.vu
-            .add_mem_region(&region)
-            .map_err(Error::VhostUserAddMemReg)?;
-
+        if mapped_regions.contains(&gpa) == added {
+            return Ok(());
+        }
+        if self.postcopy_ctx.is_some()
+            || features & VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS.bits() == 0
+        {
+            self.update_mem_table(&*memory.memory())?;
+        } else {
+            let info = Self::memory_region_info(region)?;
+            if added {
+                self.vu
+                    .add_mem_region(&info)
+                    .map_err(Error::VhostUserAddMemReg)?;
+                mapped_regions.insert(gpa);
+            } else {
+                self.vu
+                    .remove_mem_region(&info)
+                    .map_err(Error::VhostUserRemoveMemReg)?;
+                mapped_regions.remove(&gpa);
+            }
+        }
+        // Without REPLY_ACK, wait for the backend to process the removal
+        // before the caller can reuse the address.
+        if !added && features & VhostUserProtocolFeatures::REPLY_ACK.bits() == 0 {
+            self.vu
+                .get_features()
+                .map_err(Error::VhostUserGetFeatures)?;
+        }
         Ok(())
     }
 
@@ -196,7 +225,7 @@ impl VhostUserHandle {
         Ok(())
     }
 
-    pub fn negotiate_features_vhost_user(
+    pub fn negotiate_features(
         &mut self,
         avail_features: u64,
         avail_protocol_features: VhostUserProtocolFeatures,
@@ -238,9 +267,9 @@ impl VhostUserHandle {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub fn setup_vhost_user<S: VhostUserFrontendReqHandler>(
+    pub fn setup<S: VhostUserFrontendReqHandler, M: GuestMemoryBackend<R = GuestRegion>>(
         &mut self,
-        mem: &GuestMemory,
+        mem: &M,
         queues: &[(u16, Queue, EventFd)],
         virtio_interrupt: &dyn VirtioInterrupt,
         acked_features: u64,
@@ -289,15 +318,9 @@ impl VhostUserHandle {
         // Setup for inflight I/O tracking shared memory.
         if let Some(inflight) = inflight {
             if inflight.fd.is_none() {
-                let inflight_req_info = VhostUserInflight {
-                    mmap_size: 0,
-                    mmap_offset: 0,
-                    num_queues,
-                    queue_size: queues[0].1.size(),
-                };
                 let (info, fd) = self
                     .vu
-                    .get_inflight_fd(&inflight_req_info)
+                    .get_inflight_fd(&inflight.info)
                     .map_err(Error::VhostUserGetInflight)?;
                 inflight.info = info;
                 inflight.fd = Some(fd);
@@ -342,6 +365,7 @@ impl VhostUserHandle {
             };
 
             vrings_info.push(VringInfo {
+                queue_index: *queue_index,
                 config_data,
                 used_guest_addr: queue.used_ring(),
             });
@@ -361,8 +385,9 @@ impl VhostUserHandle {
                 .set_vring_base(*queue_index as usize, base)
                 .map_err(Error::VhostUserSetVringBase)?;
 
-            if let Some(eventfd) =
-                virtio_interrupt.notifier(VirtioInterruptType::Queue(*queue_index))
+            if let Some(eventfd) = virtio_interrupt
+                .notifier(VirtioInterruptType::Queue(*queue_index))
+                .map_err(Error::GetInterruptNotifier)?
             {
                 self.vu
                     .set_vring_call(*queue_index as usize, &eventfd)
@@ -376,7 +401,7 @@ impl VhostUserHandle {
             self.queue_indexes.push(*queue_index);
         }
 
-        self.enable_vhost_user_vrings(self.queue_indexes.clone(), true)?;
+        self.enable_vrings(self.queue_indexes.clone(), true)?;
 
         if let Some(backend_req_handler) = backend_req_handler {
             self.vu
@@ -387,10 +412,14 @@ impl VhostUserHandle {
         self.vrings_info = Some(vrings_info);
         self.ready = true;
 
+        for (_, _, queue_evt) in queues {
+            queue_evt.write(1).map_err(Error::VhostUserKickVring)?;
+        }
+
         Ok(())
     }
 
-    fn enable_vhost_user_vrings(&mut self, queue_indexes: Vec<u16>, enable: bool) -> Result<()> {
+    fn enable_vrings(&mut self, queue_indexes: Vec<u16>, enable: bool) -> Result<()> {
         for queue_index in queue_indexes {
             self.vu
                 .set_vring_enable(queue_index as usize, enable)
@@ -400,7 +429,7 @@ impl VhostUserHandle {
         Ok(())
     }
 
-    pub fn reset_vhost_user(&mut self) -> Result<()> {
+    pub fn reset(&mut self) -> Result<()> {
         for queue_index in self.queue_indexes.drain(..) {
             self.vu
                 .set_vring_enable(queue_index as usize, false)
@@ -415,7 +444,7 @@ impl VhostUserHandle {
         Ok(())
     }
 
-    pub fn set_protocol_features_vhost_user(
+    pub fn set_protocol_features(
         &mut self,
         acked_protocol_features: u64,
         postcopy: bool,
@@ -454,22 +483,30 @@ impl VhostUserHandle {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub fn reinitialize_vhost_user<S: VhostUserFrontendReqHandler>(
+    pub fn reinitialize<S: VhostUserFrontendReqHandler, M: GuestMemoryBackend<R = GuestRegion>>(
         &mut self,
-        mem: &GuestMemory,
+        mem: &M,
         queues: &[(u16, Queue, EventFd)],
         virtio_interrupt: &dyn VirtioInterrupt,
         acked_features: u64,
         acked_protocol_features: u64,
         backend_req_handler: &Option<FrontendReqHandler<S>>,
         inflight: Option<&mut Inflight>,
+        vring_bases: Option<&[u64]>,
+        backend_state: Option<&[u8]>,
     ) -> Result<()> {
-        self.set_protocol_features_vhost_user(acked_protocol_features, false)?;
+        self.set_protocol_features(acked_protocol_features, false)?;
+
+        if let Some(state) = backend_state {
+            self.restore_backend_state(state)?;
+        }
 
         // With in-order processing, used_idx is a contiguous completion boundary.
         // Replay descriptors after it when inflight tracking is not available to
         // recover them more precisely.
-        let vring_bases = if inflight.is_none() && acked_features & (1u64 << VIRTIO_F_IN_ORDER) != 0
+        let used_indices = if vring_bases.is_none()
+            && inflight.is_none()
+            && acked_features & (1u64 << VIRTIO_F_IN_ORDER) != 0
         {
             let mut vring_bases = Vec::with_capacity(queues.len());
             for (_, queue, _) in queues {
@@ -484,19 +521,15 @@ impl VhostUserHandle {
             None
         };
 
-        self.setup_vhost_user(
+        self.setup(
             mem,
             queues,
             virtio_interrupt,
             acked_features,
             backend_req_handler,
             inflight,
-            vring_bases.as_deref(),
+            vring_bases.or(used_indices.as_deref()),
         )?;
-
-        for (_, _, queue_evt) in queues {
-            queue_evt.write(1).map_err(Error::VhostUserKickVring)?;
-        }
 
         Ok(())
     }
@@ -516,23 +549,79 @@ impl VhostUserHandle {
         Ok(())
     }
 
-    pub fn connect_vhost_user(
+    /// Connect to a backend during initial device setup, failing if it does
+    /// not become ready within `CONNECT_TIMEOUT`.
+    pub fn connect(
         server: bool,
         socket_path: &str,
         num_queues: u16,
         unlink_socket: bool,
         kill_evt: &EventFd,
+        initialize: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<Self> {
+        Self::connect_internal(
+            server,
+            socket_path,
+            num_queues,
+            unlink_socket,
+            kill_evt,
+            None,
+            initialize,
+        )
+    }
+
+    /// Reconnect to a lost backend from the worker thread, retrying until the
+    /// backend returns or `kill_evt` fires and parking whenever `pause` is
+    /// requested.
+    pub(super) fn reconnect(
+        server: bool,
+        socket_path: &str,
+        num_queues: u16,
+        unlink_socket: bool,
+        kill_evt: &EventFd,
+        pause: &PauseCommon,
+        initialize: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<Self> {
+        Self::connect_internal(
+            server,
+            socket_path,
+            num_queues,
+            unlink_socket,
+            kill_evt,
+            Some(pause),
+            initialize,
+        )
+    }
+
+    // `reconnect` is `None` for initial setup (bounded by `CONNECT_TIMEOUT`)
+    // and `Some(pause)` when recovering a lost connection on the worker.
+    fn connect_internal(
+        server: bool,
+        socket_path: &str,
+        num_queues: u16,
+        unlink_socket: bool,
+        kill_evt: &EventFd,
+        reconnect: Option<&PauseCommon>,
         mut initialize: impl FnMut(&mut Self) -> Result<()>,
     ) -> Result<Self> {
         if server {
             if unlink_socket {
-                fs::remove_file(socket_path).map_err(Error::RemoveSocketPath)?;
+                fs::remove_file(socket_path).map_err(|e| Error::RemoveSocketPath {
+                    path: socket_path.to_owned(),
+                    source: e,
+                })?;
             }
 
             info!("Binding vhost-user listener...");
-            let listener = UnixListener::bind(socket_path).map_err(Error::BindSocket)?;
+            let listener = UnixListener::bind(socket_path).map_err(|e| Error::BindSocket {
+                path: socket_path.to_owned(),
+                source: e,
+            })?;
             info!("Waiting for incoming vhost-user connection...");
-            let (stream, _) = listener.accept().map_err(Error::AcceptConnection)?;
+            let (stream, _) = listener.accept().map_err(|e| Error::AcceptConnection {
+                path: socket_path.to_owned(),
+                source: e,
+            })?;
 
             let mut vhost_user = Self {
                 vu: Frontend::from_stream(stream, num_queues as u64),
@@ -545,7 +634,11 @@ impl VhostUserHandle {
                 vrings_info: None,
                 queue_indexes: Vec::new(),
                 vring_bases: None,
+                backend_state: None,
+                mapped_regions: None,
                 postcopy_ctx: None,
+                reconnect: true,
+                unlink_socket: true,
             };
             vhost_user
                 .vu
@@ -590,21 +683,23 @@ impl VhostUserHandle {
             let mut events = [EpollEvent::default(); 1];
 
             loop {
-                let connection = Frontend::connect(socket_path, num_queues as u64)
-                    .map(|vu| Self {
-                        vu,
-                        backend_features: 0,
-                        ready: false,
-                        supports_migration: false,
-                        supports_device_state: false,
-                        shm_log: None,
-                        acked_features: 0,
-                        vrings_info: None,
-                        queue_indexes: Vec::new(),
-                        vring_bases: None,
-                        postcopy_ctx: None,
-                    })
-                    .map_err(Error::VhostUserConnect);
+                let connection = Frontend::connect(socket_path, num_queues as u64).map(|vu| Self {
+                    vu,
+                    backend_features: 0,
+                    ready: false,
+                    supports_migration: false,
+                    supports_device_state: false,
+                    shm_log: None,
+                    acked_features: 0,
+                    vrings_info: None,
+                    queue_indexes: Vec::new(),
+                    vring_bases: None,
+                    backend_state: None,
+                    mapped_regions: None,
+                    postcopy_ctx: None,
+                    reconnect: true,
+                    unlink_socket: false,
+                });
 
                 let (err, connect_failed) = match connection {
                     Ok(mut vhost_user) => match vhost_user
@@ -619,8 +714,8 @@ impl VhostUserHandle {
                         Err(e) if e.is_transport_lost() => (e, false),
                         Err(e) => return Err(e),
                     },
-                    Err(Error::VhostUserConnect(err)) => {
-                        let retryable = match &err {
+                    Err(source) => {
+                        let retryable = match &source {
                             VhostError::VhostUserProtocol(VhostUserError::SocketConnect(
                                 io_err,
                             )) => {
@@ -634,24 +729,26 @@ impl VhostUserHandle {
                             _ => false,
                         };
 
+                        let err = Error::VhostUserConnect {
+                            path: socket_path.to_owned(),
+                            source,
+                        };
                         if !retryable {
-                            error!(
-                                "Failed connecting to vhost-user backend for socket {socket_path}: {err:?}"
-                            );
-                            return Err(Error::VhostUserConnect(err));
+                            return Err(err);
                         }
 
-                        (Error::VhostUserConnect(err), true)
+                        (err, true)
                     }
-                    Err(e) => return Err(e),
                 };
 
-                if start.elapsed() >= CONNECT_TIMEOUT {
+                if let Some(pause) = reconnect {
+                    pause.wait_if_paused();
+                } else if start.elapsed() >= CONNECT_TIMEOUT {
                     if connect_failed {
-                        error!(
-                            "Timed out waiting for vhost-user connection on socket {socket_path}"
-                        );
-                        return Err(Error::VhostUserConnectTimeout);
+                        return Err(Error::VhostUserConnectTimeout {
+                            path: socket_path.to_owned(),
+                            timeout: CONNECT_TIMEOUT,
+                        });
                     }
                     return Err(err);
                 }
@@ -687,17 +784,17 @@ impl VhostUserHandle {
         &mut self.vu
     }
 
-    pub fn pause_vhost_user(&mut self) -> Result<()> {
+    pub fn pause(&mut self) -> Result<()> {
         if self.ready {
-            self.enable_vhost_user_vrings(self.queue_indexes.clone(), false)?;
+            self.enable_vrings(self.queue_indexes.clone(), false)?;
         }
 
         Ok(())
     }
 
-    fn resume_vhost_user(&mut self) -> Result<()> {
+    fn resume_vrings(&mut self) -> Result<()> {
         if self.ready {
-            self.enable_vhost_user_vrings(self.queue_indexes.clone(), true)?;
+            self.enable_vrings(self.queue_indexes.clone(), true)?;
         }
 
         Ok(())
@@ -715,10 +812,7 @@ impl VhostUserHandle {
         self.supports_device_state
     }
 
-    /// Save backend device state via the SET_DEVICE_STATE_FD protocol.
-    /// Returns the opaque state blob and per-queue vring base indices.
-    pub fn save_backend_state(&mut self) -> Result<(Vec<u8>, Vec<u64>)> {
-        // GET_VRING_BASE for each queue to stop the backend and capture indices
+    pub(super) fn stop_vrings(&mut self) -> Result<Vec<u64>> {
         let mut vring_bases = Vec::new();
         for queue_index in &self.queue_indexes {
             let base = self
@@ -731,10 +825,17 @@ impl VhostUserHandle {
         // The backend considers the vrings stopped after GET_VRING_BASE.
         self.ready = false;
 
-        // Store the vring bases in case any of the operation below fails, or
-        // in case we need to resume after snapshot.
+        // Resume needs the bases even if saving device state fails.
         self.vring_bases = Some(vring_bases.clone());
 
+        Ok(vring_bases)
+    }
+
+    /// Save backend device state via the SET_DEVICE_STATE_FD protocol.
+    /// Returns the opaque state blob and per-queue vring base indices.
+    pub fn save_backend_state(&mut self) -> Result<(Vec<u8>, Vec<u64>)> {
+        self.backend_state = None;
+        let vring_bases = self.stop_vrings()?;
         let (local, remote) = UnixStream::pair().map_err(Error::SaveRestoreBackendState)?;
 
         let mut read_file: File = match self
@@ -761,26 +862,29 @@ impl VhostUserHandle {
             .check_device_state()
             .map_err(Error::VhostUserCheckDeviceState)?;
 
+        self.backend_state = Some(state.clone());
+
         Ok((state, vring_bases))
     }
 
     /// Resume the vhost-user backend from the device thread.
     /// Initialize the vrings from the bases captured earlier, or simply
     /// enable them if they haven't been stopped.
-    pub fn resume<S: VhostUserFrontendReqHandler>(
+    pub fn resume<S: VhostUserFrontendReqHandler, M: GuestMemoryBackend<R = GuestRegion>>(
         &mut self,
-        mem: &GuestMemory,
+        mem: &M,
         queues: &[(u16, Queue, EventFd)],
         virtio_interrupt: &dyn VirtioInterrupt,
         acked_features: u64,
         backend_req_handler: &Option<FrontendReqHandler<S>>,
         inflight: Option<&mut Inflight>,
     ) -> Result<()> {
+        self.backend_state = None;
         let Some(vring_bases) = self.vring_bases.take() else {
-            return self.resume_vhost_user();
+            return self.resume_vrings();
         };
 
-        self.setup_vhost_user(
+        self.setup(
             mem,
             queues,
             virtio_interrupt,
@@ -897,7 +1001,7 @@ impl VhostUserHandle {
 
     fn set_vring_logging(&mut self, enable: bool) -> Result<()> {
         if let Some(vrings_info) = &self.vrings_info {
-            for (i, vring_info) in vrings_info.iter().enumerate() {
+            for vring_info in vrings_info {
                 let mut config_data = vring_info.config_data;
                 config_data.flags = if enable { 1 << VHOST_VRING_F_LOG } else { 0 };
                 config_data.log_addr = if enable {
@@ -906,8 +1010,9 @@ impl VhostUserHandle {
                     None
                 };
 
+                let queue_index = usize::from(vring_info.queue_index);
                 self.vu
-                    .set_vring_addr(i, &config_data)
+                    .set_vring_addr(queue_index, &config_data)
                     .map_err(Error::VhostUserSetVringAddr)?;
             }
         }
@@ -989,19 +1094,21 @@ fn memfd_create(name: &ffi::CStr, flags: u32) -> io::Result<RawFd> {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::sync::{Arc, Mutex};
-    use std::thread;
+    use std::{assert_matches, thread};
 
     use vhost::vhost_user::message::{
         VhostTransferStatePhase, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
     };
     use vhost_user_backend::{VhostUserBackendMut, VhostUserDaemon, VringRwLock};
-    use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap};
+    use vm_memory::{FileOffset, GuestMemoryAtomic, GuestMemoryMmap};
     use vmm_sys_util::epoll::EventSet;
     use vmm_sys_util::tempdir::TempDir;
+    use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
+    use crate::vsock::tests::NoopVirtioInterrupt;
 
     fn test_handle(vu: Frontend) -> VhostUserHandle {
         VhostUserHandle {
@@ -1015,14 +1122,21 @@ mod tests {
             vrings_info: None,
             queue_indexes: Vec::new(),
             vring_bases: None,
+            backend_state: None,
+            mapped_regions: None,
             postcopy_ctx: None,
+            reconnect: true,
+            unlink_socket: false,
         }
     }
 
-    /// Backend that streams a few bytes and then fails CHECK_DEVICE_STATE
-    struct FailingCheckBackend;
+    struct StatefulTestBackend {
+        fail_check: bool,
+        state: Mutex<Vec<u8>>,
+        pending_load: Mutex<Option<File>>,
+    }
 
-    impl VhostUserBackendMut for FailingCheckBackend {
+    impl VhostUserBackendMut for StatefulTestBackend {
         type Bitmap = ();
         type Vring = VringRwLock;
 
@@ -1053,27 +1167,40 @@ mod tests {
         }
         fn set_device_state_fd(
             &mut self,
-            _direction: VhostTransferStateDirection,
+            direction: VhostTransferStateDirection,
             _phase: VhostTransferStatePhase,
             mut file: File,
         ) -> io::Result<Option<File>> {
-            file.write_all(b"state")?;
-            // Dropping `file` signals EOF to the reader.
+            match direction {
+                VhostTransferStateDirection::SAVE => {
+                    file.write_all(&self.state.lock().unwrap())?;
+                }
+                VhostTransferStateDirection::LOAD => {
+                    // The frontend writes the state after SET_DEVICE_STATE_FD replies.
+                    *self.pending_load.lock().unwrap() = Some(file);
+                }
+            }
             Ok(None)
         }
         fn check_device_state(&self) -> io::Result<()> {
-            Err(io::Error::other("injected device state failure"))
+            if let Some(mut file) = self.pending_load.lock().unwrap().take() {
+                let mut state = self.state.lock().unwrap();
+                state.clear();
+                file.read_to_end(&mut state)?;
+            }
+            if self.fail_check {
+                Err(io::Error::other("injected device state failure"))
+            } else {
+                Ok(())
+            }
         }
     }
 
-    /// Start a daemon serving `FailingCheckBackend` and return a handle that
-    /// completed the vhost-user handshake with DEVICE_STATE negotiated.
-    fn connected_handle(dir: &TempDir) -> VhostUserHandle {
-        let path = dir.as_path().join("vu.sock");
-
+    fn spawn_daemon(dir: &TempDir, name: &str, backend: Arc<Mutex<StatefulTestBackend>>) -> String {
+        let path = dir.as_path().join(name);
         let mut daemon = VhostUserDaemon::new(
-            "failing-check".to_string(),
-            Arc::new(Mutex::new(FailingCheckBackend)),
+            name.to_string(),
+            backend,
             GuestMemoryAtomic::new(GuestMemoryMmap::new()),
         )
         .unwrap();
@@ -1081,11 +1208,20 @@ mod tests {
         thread::spawn(move || {
             let _ = daemon.serve(&server_path);
         });
+        path.to_str().unwrap().to_string()
+    }
+
+    fn connected_handle(
+        dir: &TempDir,
+        name: &str,
+        backend: Arc<Mutex<StatefulTestBackend>>,
+    ) -> VhostUserHandle {
+        let socket_path = spawn_daemon(dir, name, backend);
 
         // The daemon binds the socket asynchronously: retry for a short while.
         let mut vu = None;
         for _ in 0..50 {
-            if let Ok(v) = Frontend::connect(path.to_str().unwrap(), 2) {
+            if let Ok(v) = Frontend::connect(&socket_path, 2) {
                 vu = Some(v);
                 break;
             }
@@ -1097,7 +1233,7 @@ mod tests {
         handle.backend_features = handle.vu.get_features().unwrap();
         handle.vu.set_features(handle.backend_features).unwrap();
         handle
-            .negotiate_features_vhost_user(
+            .negotiate_features(
                 handle.backend_features,
                 VhostUserProtocolFeatures::MQ | VhostUserProtocolFeatures::DEVICE_STATE,
                 false,
@@ -1112,19 +1248,107 @@ mod tests {
     #[test]
     fn failed_state_check_keeps_vring_bases_for_resume() {
         let dir = TempDir::new_with_prefix("/tmp/ch-vu-").unwrap();
-        let mut handle = connected_handle(&dir);
+        let backend = Arc::new(Mutex::new(StatefulTestBackend {
+            fail_check: true,
+            state: Mutex::new(b"state".to_vec()),
+            pending_load: Mutex::new(None),
+        }));
+        let mut handle = connected_handle(&dir, "vu.sock", backend);
         handle.queue_indexes = vec![0, 1];
         handle.ready = true;
 
         let err = handle.save_backend_state().unwrap_err();
-        assert!(
-            matches!(err, Error::VhostUserCheckDeviceState(_)),
-            "{err:?}"
-        );
+        assert_matches!(err, Error::VhostUserCheckDeviceState(_), "{err:?}");
 
         // GET_VRING_BASE stopped the backend
         assert!(!handle.ready);
-        // the bases must be kept for resume().
+        // the bases must be kept for resume(), while failed backend state is not.
         assert_eq!(handle.vring_bases.as_ref().map(Vec::len), Some(2));
+        assert!(handle.backend_state.is_none());
+    }
+
+    #[test]
+    fn reinitialize_restores_saved_backend_state() {
+        struct BackendReqHandler;
+        impl VhostUserFrontendReqHandler for BackendReqHandler {}
+
+        let dir = TempDir::new_with_prefix("/tmp/ch-vu-").unwrap();
+        let first_backend = Arc::new(Mutex::new(StatefulTestBackend {
+            fail_check: false,
+            state: Mutex::new(b"fuse-session".to_vec()),
+            pending_load: Mutex::new(None),
+        }));
+        let mut handle = connected_handle(&dir, "first.sock", first_backend);
+        handle.queue_indexes = vec![0];
+        handle.ready = true;
+
+        let (saved_state, saved_bases) = handle.save_backend_state().unwrap();
+        assert_eq!(saved_state, b"fuse-session");
+        assert_eq!(
+            handle.backend_state.as_deref(),
+            Some(b"fuse-session".as_slice())
+        );
+        assert_eq!(handle.vring_bases.as_deref(), Some(saved_bases.as_slice()));
+
+        let backing = TempFile::new().unwrap();
+        let file = backing.as_file().try_clone().unwrap();
+        file.set_len(0x1000).unwrap();
+        let mem = GuestMemory::from_ranges_with_files(&[(
+            GuestAddress(0),
+            0x1000,
+            Some(FileOffset::new(file, 0)),
+        )])
+        .unwrap();
+        let mut queue = Queue::new(8).unwrap();
+        queue
+            .try_set_avail_ring_address(GuestAddress(0x100))
+            .unwrap();
+        queue
+            .try_set_used_ring_address(GuestAddress(0x200))
+            .unwrap();
+        queue.set_ready(true);
+        let queues = [(0, queue, EventFd::new(libc::EFD_NONBLOCK).unwrap())];
+
+        let replacement_backend = Arc::new(Mutex::new(StatefulTestBackend {
+            fail_check: false,
+            state: Mutex::new(Vec::new()),
+            pending_load: Mutex::new(None),
+        }));
+        let second_socket = spawn_daemon(&dir, "second.sock", Arc::clone(&replacement_backend));
+        let kill_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let acked_protocol_features =
+            (VhostUserProtocolFeatures::MQ | VhostUserProtocolFeatures::DEVICE_STATE).bits();
+        VhostUserHandle::connect(false, &second_socket, 2, false, &kill_evt, |replacement| {
+            replacement.reinitialize::<BackendReqHandler, _>(
+                &*mem.memory(),
+                &queues,
+                &NoopVirtioInterrupt {},
+                1u64 << 32,
+                acked_protocol_features,
+                &None,
+                None,
+                handle.vring_bases.as_deref(),
+                handle.backend_state.as_deref(),
+            )
+        })
+        .unwrap();
+
+        assert_eq!(
+            &*replacement_backend.lock().unwrap().state.lock().unwrap(),
+            b"fuse-session"
+        );
+
+        // Resuming in place clears the cached backend state as well.
+        handle
+            .resume::<BackendReqHandler, _>(
+                &*mem.memory(),
+                &queues,
+                &NoopVirtioInterrupt {},
+                1u64 << 32,
+                &None,
+                None,
+            )
+            .unwrap();
+        assert!(handle.backend_state.is_none());
     }
 }

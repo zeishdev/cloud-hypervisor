@@ -3,22 +3,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::{Arc, Barrier};
-use std::time::{SystemTime, UNIX_EPOCH};
-use std::{mem, ptr};
 
 use acpi_tables::{Aml, AmlSink, aml};
+use jiff::Timestamp;
+use jiff::civil::DateTime;
+use jiff::tz::Offset;
 use log::debug;
 use serde::{Deserialize, Serialize};
 use vm_device::BusDevice;
-use vm_memory::{ByteValued, GuestAddress};
+use vm_memory::GuestAddress;
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 pub const ACPI_TAD_MMIO_SIZE: u64 = 20;
 pub const ACPI_TAD_SNAPSHOT_ID: &str = "__acpi_tad";
 const STATUS_OFFSET: u64 = 16;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, FromBytes, Immutable, IntoBytes)]
 struct AcpiTime {
     year: u16,
     month: u8,
@@ -33,14 +35,13 @@ struct AcpiTime {
     reserved: [u8; 3],
 }
 
-// SAFETY: All fields are integers and the C layout has no implicit padding.
-unsafe impl ByteValued for AcpiTime {}
-
 #[derive(Default, Deserialize, Serialize)]
 pub struct AcpiTadState {
     offset_seconds: i64,
     time: AcpiTime,
     status: u32,
+    #[serde(default)]
+    pub address: Option<u64>,
 }
 
 pub struct AcpiTadDevice {
@@ -50,10 +51,9 @@ pub struct AcpiTadDevice {
 
 impl AcpiTadDevice {
     pub fn new(address: GuestAddress, state: Option<AcpiTadState>) -> Self {
-        Self {
-            address,
-            state: state.unwrap_or_default(),
-        }
+        let mut state = state.unwrap_or_default();
+        state.address = Some(address.0);
+        Self { address, state }
     }
 }
 
@@ -73,32 +73,28 @@ impl BusDevice for AcpiTadDevice {
         }
 
         if offset == 0 {
-            let seconds = (SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64)
+            let seconds = Timestamp::now()
+                .as_second()
                 .saturating_add(self.state.offset_seconds);
-            // SAFETY: A zeroed tm is valid and both pointers remain valid during the call.
-            let (tm, valid) = unsafe {
-                let mut tm = mem::zeroed::<libc::tm>();
-                let valid = !libc::gmtime_r(&seconds, &mut tm).is_null();
-                (tm, valid)
+            let time = Timestamp::from_second(seconds).map(|ts| Offset::UTC.to_datetime(ts));
+            self.state.time = match time {
+                Ok(time) if time.year() >= 0 => AcpiTime {
+                    year: time.year() as u16,
+                    month: time.month() as u8,
+                    day: time.day() as u8,
+                    hour: time.hour() as u8,
+                    minute: time.minute() as u8,
+                    second: time.second() as u8,
+                    valid: 1,
+                    ..Default::default()
+                },
+                _ => AcpiTime::default(),
             };
-            self.state.time = AcpiTime {
-                year: (tm.tm_year + 1900) as u16,
-                month: (tm.tm_mon + 1) as u8,
-                day: tm.tm_mday as u8,
-                hour: tm.tm_hour as u8,
-                minute: tm.tm_min as u8,
-                second: tm.tm_sec as u8,
-                valid: u8::from(valid),
-                timezone: 2047,
-                ..Default::default()
-            };
+            self.state.time.timezone = 2047;
         }
 
         let index = offset as usize;
-        data.copy_from_slice(&self.state.time.as_slice()[index..index + 4]);
+        data.copy_from_slice(&self.state.time.as_bytes()[index..index + 4]);
     }
 
     fn write(&mut self, _base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
@@ -111,7 +107,7 @@ impl BusDevice for AcpiTadDevice {
         }
 
         let index = offset as usize;
-        self.state.time.as_mut_slice()[index..index + 4].copy_from_slice(data);
+        self.state.time.as_mut_bytes()[index..index + 4].copy_from_slice(data);
         if offset != STATUS_OFFSET - 4 {
             return None;
         }
@@ -119,11 +115,6 @@ impl BusDevice for AcpiTadDevice {
         self.state.status = 1;
         let time = self.state.time;
         if !(1900..=9999).contains(&time.year)
-            || !(1..=12).contains(&time.month)
-            || !(1..=31).contains(&time.day)
-            || time.hour > 23
-            || time.minute > 59
-            || time.second > 59
             || time.millisecond != 0
             || !matches!(time.timezone, 0 | 2047)
             || time.daylight != 0
@@ -131,30 +122,19 @@ impl BusDevice for AcpiTadDevice {
             return None;
         }
 
-        let mut tm = libc::tm {
-            tm_sec: time.second.into(),
-            tm_min: time.minute.into(),
-            tm_hour: time.hour.into(),
-            tm_mday: time.day.into(),
-            tm_mon: i32::from(time.month) - 1,
-            tm_year: i32::from(time.year) - 1900,
-            tm_wday: 0,
-            tm_yday: 0,
-            tm_isdst: 0,
-            tm_gmtoff: 0,
-            tm_zone: ptr::null(),
-        };
-        // SAFETY: tm is initialized and writable for the duration of the call.
-        let seconds = unsafe { libc::timegm(&mut tm) };
-        if tm.tm_mon != i32::from(time.month) - 1 || tm.tm_mday != i32::from(time.day) {
-            return None;
-        }
+        let datetime = DateTime::new(
+            time.year as i16,
+            time.month.try_into().ok()?,
+            time.day.try_into().ok()?,
+            time.hour.try_into().ok()?,
+            time.minute.try_into().ok()?,
+            time.second.try_into().ok()?,
+            0,
+        )
+        .ok()?;
+        let timestamp = Offset::UTC.to_timestamp(datetime).ok()?;
 
-        self.state.offset_seconds = seconds
-            - SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
+        self.state.offset_seconds = timestamp.as_second() - Timestamp::now().as_second();
         self.state.status = 0;
         None
     }
@@ -168,10 +148,12 @@ impl Aml for AcpiTadDevice {
                 &aml::Name::new("_HID".into(), &"ACPI000E"),
                 &aml::Name::new(
                     "_CRS".into(),
-                    &aml::ResourceTemplate::new(vec![&aml::Memory32Fixed::new(
+                    &aml::ResourceTemplate::new(vec![&aml::AddressSpace::new_memory(
+                        aml::AddressSpaceCacheable::NotCacheable,
                         true,
-                        self.address.0 as u32,
-                        ACPI_TAD_MMIO_SIZE as u32,
+                        self.address.0,
+                        self.address.0 + ACPI_TAD_MMIO_SIZE - 1,
+                        None,
                     )]),
                 ),
                 &aml::OpRegion::new(

@@ -373,7 +373,10 @@ impl MemoryMigrationContext {
     /// Returns the average bandwidth over the whole duration of the migration.
     #[inline]
     pub fn average_bandwidth(&self) -> f64 {
-        Self::calculate_bandwidth(self.total_sent_bytes, self.migration_begin.elapsed())
+        let elapsed = self
+            .migration_duration
+            .unwrap_or_else(|| self.migration_begin.elapsed());
+        Self::calculate_bandwidth(self.total_sent_bytes, elapsed)
     }
 
     /// Calculates the bandwidth in bytes per second.
@@ -426,8 +429,8 @@ impl Display for MemoryMigrationContext {
             .unwrap_or_else(|| Instant::now() - self.migration_begin)
             .as_secs_f64();
 
-        // Internally, this again evaluates `self.migration_begin.elapsed()`
-        // but this is negligible.
+        // When unfinalized, this evaluates `self.migration_begin.elapsed()`
+        // again, which is negligible.
         let avg_bw_mib_s = self.average_bandwidth() / 1024.0 / 1024.0;
 
         // Transfer duration and iteration overhead
@@ -458,6 +461,8 @@ mod tests {
 
     /// Tests for [`CompletedMigrationContext`] and [`OngoingMigrationContext`].
     mod migration_ctx_tests {
+        use std::assert_matches;
+
         use super::*;
 
         #[test]
@@ -471,13 +476,13 @@ mod tests {
             ctx.set_vm_paused(downtime_begin, memory_ctx)
                 .expect("migration context should transition to VmPaused after memory migration");
 
-            assert!(matches!(
+            assert_matches!(
                 ctx,
                 OngoingMigrationContext::VmPaused {
                     downtime_begin: recorded_downtime_begin,
                     ..
                 } if recorded_downtime_begin == downtime_begin
-            ));
+            );
         }
 
         #[test]
@@ -525,6 +530,7 @@ mod tests {
 
     /// Tests for [`MemoryMigrationContext`].
     mod memory_migration_ctx_tests {
+        use std::assert_matches;
         use std::time::{Duration, Instant};
 
         use super::*;
@@ -634,7 +640,7 @@ mod tests {
             // Check finalize() sets migration duration
             assert_eq!(ctx.migration_duration, None);
             ctx.finalize();
-            assert!(matches!(ctx.migration_duration, Some(d) if d >= Scenario::FIXPOINT_PAST));
+            assert_matches!(ctx.migration_duration, Some(d) if d >= Scenario::FIXPOINT_PAST);
         }
 
         #[test]
@@ -657,7 +663,7 @@ mod tests {
             // Check finalize() sets migration duration
             assert_eq!(ctx.migration_duration, None);
             ctx.finalize();
-            assert!(matches!(ctx.migration_duration, Some(d) if d >= Scenario::FIXPOINT_PAST));
+            assert_matches!(ctx.migration_duration, Some(d) if d >= Scenario::FIXPOINT_PAST);
         }
 
         #[test]
@@ -672,16 +678,19 @@ mod tests {
             ctx.update_metrics_after_transfer(s.transfer_begin, Duration::from_secs(1));
             ctx.iteration += 1;
 
-            // Iteration 1: 512 KiB in 1s; fix migration_duration for deterministic elapsed/avg_bw
+            // Iteration 1: 512 KiB in 1s; fix iteration_duration and
+            // migration_duration so overhead, elapsed, and avg_bw are
+            // deterministic and immune to wall-clock jitter.
             ctx.update_metrics_before_transfer(s.iteration_begin, &make_table(512 * 1024));
             ctx.update_metrics_after_transfer(s.transfer_begin, Duration::from_secs(1));
 
+            ctx.iteration_duration = Some(Duration::from_secs(9));
             ctx.migration_duration = Some(Duration::from_secs(2));
             let out = ctx.to_string();
 
             assert_eq!(
                 out,
-                "iter=1 curr=1MiB total=2MiB bw=0.50MiB/s transfer=1.00s overhead=8000ms est_downtime=500ms elapsed=2.00s avg_bw=0.15MiB/s"
+                "iter=1 curr=1MiB total=2MiB bw=0.50MiB/s transfer=1.00s overhead=8000ms est_downtime=500ms elapsed=2.00s avg_bw=0.75MiB/s"
             );
 
             // Should change elapsed() time!

@@ -4,21 +4,18 @@
 //
 
 use std::any::Any;
+use std::result;
 use std::sync::{Arc, Barrier};
-use std::{io, result};
 
 use event_monitor::event;
 use log::{debug, info};
 use pci::{
-    BarReprogrammingParams, PCI_CONFIGURATION_ID, PciBarConfiguration, PciBarPrefetchable,
-    PciBarRegionType, PciBdf, PciClassCode, PciConfiguration, PciDevice, PciDeviceError,
-    PciHeaderType, PciSubclass,
+    PCI_CONFIGURATION_ID, PciBarConfiguration, PciBarPrefetchable, PciBarRegionType, PciBdf,
+    PciClassCode, PciConfiguration, PciDevice, PciDeviceError, PciSubclass, UNASSIGNED_BAR_ADDRESS,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use vm_allocator::{AddressAllocator, SystemAllocator};
-use vm_device::{BusDevice, Resource};
-use vm_memory::{Address, GuestAddress};
+use vm_device::Resource;
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 
 const PVPANIC_VENDOR_ID: u16 = 0x1b36;
@@ -28,7 +25,6 @@ const PVPANIC_SUBSYSTEM_ID: u16 = 0x1100;
 
 const PCI_BAR_REGION_SIZE_MIN: u64 = 0x10;
 pub const PVPANIC_DEVICE_MMIO_SIZE: u64 = 0x2;
-pub const PVPANIC_DEVICE_MMIO_ALIGNMENT: u64 = 0x10;
 
 const PVPANIC_PANICKED: u8 = 1 << 0;
 const PVPANIC_CRASH_LOADED: u8 = 1 << 1;
@@ -60,7 +56,6 @@ pub struct PvPanicDevice {
 
     // PCI configuration registers.
     configuration: PciConfiguration,
-    bar_regions: Vec<PciBarConfiguration>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,25 +68,17 @@ impl PvPanicDevice {
         let pci_configuration_state = vm_migration::state_from_id(snapshot, PCI_CONFIGURATION_ID)
             .map_err(PvPanicError::RetrievePciConfigurationState)?;
 
-        let mut configuration = PciConfiguration::new(
+        let configuration = PciConfiguration::new(
             PVPANIC_VENDOR_ID,
             PVPANIC_DEVICE_ID,
             0x1, // modern pci devices
             PciClassCode::BaseSystemPeripheral,
             &PvPanicSubclass::Other,
             None,
-            PciHeaderType::Device,
             PVPANIC_SUBSYSTEM_VENDOR_ID,
             PVPANIC_SUBSYSTEM_ID,
             None,
             pci_configuration_state,
-        );
-
-        let command: [u8; 2] = [0x03, 0x01];
-        let bar_reprogram = configuration.write_config_register(1, 0, &command);
-        assert!(
-            bar_reprogram.is_empty(),
-            "No bar reprogrammig is expected from writing to the COMMAND register"
         );
 
         let state: Option<PvPanicDeviceState> = snapshot
@@ -110,7 +97,6 @@ impl PvPanicDevice {
             bdf,
             events,
             configuration,
-            bar_regions: vec![],
         };
 
         Ok(pvpanic_device)
@@ -133,46 +119,28 @@ impl PvPanicDevice {
     }
 }
 
-impl BusDevice for PvPanicDevice {
-    fn read(&mut self, base: u64, offset: u64, data: &mut [u8]) {
-        self.read_bar(base, offset, data);
-    }
-
-    fn write(&mut self, _base: u64, _offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
-        if data.len() != 1 {
-            debug!("Invalid sized write of pvpanic register: {}", data.len());
-            return None;
-        }
-        let event = self.event_to_string(data[0]);
-        info!("pvpanic got guest event {event}");
-        event!("guest", "panic", "event", &event);
-        None
-    }
-}
-
 impl PciDevice for PvPanicDevice {
     fn write_config_register(
         &mut self,
         reg_idx: usize,
         offset: u64,
         data: &[u8],
-    ) -> (Vec<BarReprogrammingParams>, Option<Arc<Barrier>>) {
-        (
-            self.configuration
-                .write_config_register(reg_idx, offset, data),
-            None,
-        )
+    ) -> Option<Arc<Barrier>> {
+        self.configuration
+            .write_config_register(reg_idx, offset, data);
+        None
     }
 
     fn read_config_register(&mut self, reg_idx: usize) -> u32 {
         self.configuration.read_reg(reg_idx)
     }
 
-    fn allocate_bars(
+    fn bar_address(&self, bar_idx: usize) -> Option<u64> {
+        self.configuration.bar_address(bar_idx)
+    }
+
+    fn configure_bars(
         &mut self,
-        _allocator: &mut SystemAllocator,
-        mmio32_allocator: &mut AddressAllocator,
-        _mmio64_allocator: &mut AddressAllocator,
         resources: Option<Vec<Resource>>,
     ) -> result::Result<Vec<PciBarConfiguration>, PciDeviceError> {
         let mut bars = Vec::new();
@@ -181,7 +149,7 @@ impl PciDevice for PvPanicDevice {
         let mut region_size = PVPANIC_DEVICE_MMIO_SIZE.max(PCI_BAR_REGION_SIZE_MIN);
         let restoring = resources.is_some();
 
-        let mut bar_addr = None;
+        let mut bar_address = None;
         if let Some(resources) = resources {
             for resource in resources {
                 if let Resource::PciBar {
@@ -189,73 +157,53 @@ impl PciDevice for PvPanicDevice {
                 } = resource
                     && index == bar_id as usize
                 {
-                    bar_addr = Some(GuestAddress(base));
+                    bar_address = Some(base);
                     region_size = size;
                     break;
                 }
             }
-            if bar_addr.is_none() {
-                return Err(PciDeviceError::MissingResource);
+            if bar_address.is_none() {
+                return Err(PciDeviceError::MissingResource(bar_id as usize));
             }
         }
 
-        let bar_addr = mmio32_allocator
-            .allocate(bar_addr, region_size, Some(PVPANIC_DEVICE_MMIO_ALIGNMENT))
-            .ok_or(PciDeviceError::IoAllocationFailed(region_size))?;
-
+        let bar_address = bar_address.unwrap_or(UNASSIGNED_BAR_ADDRESS);
         let bar = PciBarConfiguration::default()
             .set_index(bar_id as usize)
-            .set_address(bar_addr.raw_value())
+            .set_address(bar_address)
             .set_size(region_size)
             .set_region_type(region_type)
             .set_prefetchable(PciBarPrefetchable::NotPrefetchable);
 
-        debug!("pvpanic bar address 0x{:x}", bar_addr.0);
+        debug!("pvpanic bar address 0x{bar_address:x}");
         if !restoring {
             self.configuration
                 .add_pci_bar(&bar)
-                .map_err(|e| PciDeviceError::IoRegistrationFailed(bar_addr.raw_value(), e))?;
+                .map_err(|e| PciDeviceError::IoRegistrationFailed(bar_address, e))?;
         }
 
         bars.push(bar);
-        self.bar_regions.clone_from(&bars);
 
         Ok(bars)
     }
 
-    fn free_bars(
-        &mut self,
-        _allocator: &mut SystemAllocator,
-        mmio32_allocator: &mut AddressAllocator,
-        _mmio64_allocator: &mut AddressAllocator,
-    ) -> result::Result<(), PciDeviceError> {
-        for bar in self.bar_regions.drain(..) {
-            mmio32_allocator.free(GuestAddress(bar.addr()), bar.size());
-        }
-
-        Ok(())
-    }
-
-    fn move_bar(&mut self, bar_idx: usize, new_base: u64) -> io::Result<()> {
-        for bar in self.bar_regions.iter_mut() {
-            if bar.idx() == bar_idx {
-                *bar = bar.set_address(new_base);
-            }
-        }
-
-        Ok(())
-    }
-
-    fn restore_bar_addr(&mut self, params: &BarReprogrammingParams) {
-        self.configuration.restore_bar_addr(params);
-    }
-
-    fn read_bar(&mut self, _base: u64, _offset: u64, data: &mut [u8]) {
+    fn read_bar(&mut self, _bar_idx: usize, _offset: u64, data: &mut [u8]) {
         if data.len() != 1 {
             debug!("Invalid sized read of pvpanic register: {}", data.len());
             return;
         }
         data[0] = self.events;
+    }
+
+    fn write_bar(&mut self, _bar_idx: usize, _offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
+        if data.len() != 1 {
+            debug!("Invalid sized write of pvpanic register: {}", data.len());
+            return None;
+        }
+        let event = self.event_to_string(data[0]);
+        info!("pvpanic got guest event {event}");
+        event!("guest", "panic", "event", &event);
+        None
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {

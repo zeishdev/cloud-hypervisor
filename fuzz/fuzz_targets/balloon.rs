@@ -11,10 +11,11 @@ use seccompiler::SeccompAction;
 use virtio_devices::{VirtioDevice, VirtioInterrupt, VirtioInterruptType};
 use virtio_queue::{Queue, QueueT};
 use vm_allocator::GuestMemory;
-use vm_memory::{ByteValued, Bytes, GuestAddress, GuestMemoryAtomic};
+use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend};
 use vm_migration::{Pausable, Snapshottable};
 use vm_virtio::{AccessPlatform, AccessType};
 use vmm_sys_util::eventfd::{EventFd, EFD_NONBLOCK};
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 const QUEUE_DATA_SIZE: usize = 4;
 const CONTROL_SIZE: usize = 30;
@@ -124,10 +125,11 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
 
     // Setup the guest memory with the input bytes and dedicated queue region.
     let shared_memory = bytes[23] & 0x1 == 0;
-    let mem = match create_guest_memory(shared_memory) {
-        Some(mem) => mem,
+    let guest_memory = match create_guest_memory(shared_memory) {
+        Some(guest_memory) => guest_memory,
         None => return Corpus::Reject,
     };
+    let mem = guest_memory.memory();
     if mem.write_slice(mem_bytes, GuestAddress(0)).is_err() {
         return Corpus::Reject;
     }
@@ -135,20 +137,19 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
     // Setup the virt queues with the input bytes
     let (mut queues, queue_layouts) = setup_virt_queues(
         &[
-            &queue_data[..QUEUE_DATA_SIZE].try_into().unwrap(),
-            &queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
-                .try_into()
+            queue_data[..QUEUE_DATA_SIZE].as_array().unwrap(),
+            queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
+                .as_array()
                 .unwrap(),
-            &queue_data[QUEUE_DATA_SIZE * 2..QUEUE_DATA_SIZE * 3]
-                .try_into()
+            queue_data[QUEUE_DATA_SIZE * 2..QUEUE_DATA_SIZE * 3]
+                .as_array()
                 .unwrap(),
         ],
         QUEUE_REGION_BASE,
     );
-    if !populate_queue_memory(&mem, &queue_layouts, bytes) {
+    if !populate_queue_memory(&*mem, &queue_layouts, bytes) {
         return Corpus::Reject;
     }
-    let guest_memory = GuestMemoryAtomic::new(mem);
 
     let inflate_q = queues.remove(0);
     let inflate_evt = EventFd::new(0).unwrap();
@@ -176,6 +177,7 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
                 (2, reporting_q, reporting_evt),
             ],
             device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            restoring: false,
         })
         .ok();
     balloon.resize(BALLOON_SIZE / 4).ok();
@@ -187,7 +189,7 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
     balloon.reset();
 
     // Activate with two empty queues to exercise non-reporting paths.
-    if let Some(guest_memory) = create_guest_memory(true).map(GuestMemoryAtomic::new) {
+    if let Some(guest_memory) = create_guest_memory(true) {
         let mut balloon_no_reporting = virtio_devices::Balloon::new(
             "fuzzer_balloon_no_reporting".to_owned(),
             BALLOON_SIZE,
@@ -203,9 +205,9 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
 
         let (mut no_reporting_queues, _) = setup_virt_queues(
             &[
-                &queue_data[..QUEUE_DATA_SIZE].try_into().unwrap(),
-                &queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
-                    .try_into()
+                queue_data[..QUEUE_DATA_SIZE].as_array().unwrap(),
+                queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
+                    .as_array()
                     .unwrap(),
             ],
             QUEUE_REGION_BASE,
@@ -227,6 +229,7 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
                 interrupt_cb: Arc::new(NoopVirtioInterrupt {}),
                 queues: vec![(0, inflate_q, inflate_evt), (1, deflate_q, deflate_evt)],
                 device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                restoring: false,
             })
             .ok();
         balloon_no_reporting.wait_for_epoll_threads();
@@ -234,7 +237,7 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
     }
 
     // Activate with an empty reporting queue to exercise its empty path.
-    if let Some(guest_memory) = create_guest_memory(true).map(GuestMemoryAtomic::new) {
+    if let Some(guest_memory) = create_guest_memory(true) {
         let mut balloon_reporting_empty = virtio_devices::Balloon::new(
             "fuzzer_balloon_reporting_empty".to_owned(),
             BALLOON_SIZE,
@@ -250,12 +253,12 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
 
         let (mut reporting_empty_queues, _) = setup_virt_queues(
             &[
-                &queue_data[..QUEUE_DATA_SIZE].try_into().unwrap(),
-                &queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
-                    .try_into()
+                queue_data[..QUEUE_DATA_SIZE].as_array().unwrap(),
+                queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
+                    .as_array()
                     .unwrap(),
-                &queue_data[QUEUE_DATA_SIZE * 2..QUEUE_DATA_SIZE * 3]
-                    .try_into()
+                queue_data[QUEUE_DATA_SIZE * 2..QUEUE_DATA_SIZE * 3]
+                    .as_array()
                     .unwrap(),
             ],
             QUEUE_REGION_BASE,
@@ -285,6 +288,7 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
                     (2, reporting_q, reporting_evt),
                 ],
                 device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                restoring: false,
             })
             .ok();
         balloon_reporting_empty.wait_for_epoll_threads();
@@ -309,15 +313,6 @@ impl VirtioInterrupt for NoopVirtioInterrupt {
     fn trigger(&self, _int_type: VirtioInterruptType) -> std::result::Result<(), std::io::Error> {
         Ok(())
     }
-
-    fn set_notifier(
-        &self,
-        _interrupt: u32,
-        _eventfd: Option<EventFd>,
-        _vm: &dyn hypervisor::Vm,
-    ) -> std::io::Result<()> {
-        unimplemented!()
-    }
 }
 
 pub struct FailingVirtioInterrupt {}
@@ -325,15 +320,6 @@ pub struct FailingVirtioInterrupt {}
 impl VirtioInterrupt for FailingVirtioInterrupt {
     fn trigger(&self, _int_type: VirtioInterruptType) -> std::result::Result<(), std::io::Error> {
         Err(std::io::Error::other("failing interrupt"))
-    }
-
-    fn set_notifier(
-        &self,
-        _interrupt: u32,
-        _eventfd: Option<EventFd>,
-        _vm: &dyn hypervisor::Vm,
-    ) -> std::io::Result<()> {
-        unimplemented!()
     }
 }
 
@@ -428,12 +414,12 @@ fn exercise_stats_queue(bytes: &[u8], queue_data: &[u8]) {
     };
     let (mut queues, layouts) = setup_virt_queues(
         &[
-            &queue_data[..QUEUE_DATA_SIZE].try_into().unwrap(),
-            &queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
-                .try_into()
+            queue_data[..QUEUE_DATA_SIZE].as_array().unwrap(),
+            queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
+                .as_array()
                 .unwrap(),
-            &queue_data[QUEUE_DATA_SIZE * 2..QUEUE_DATA_SIZE * 3]
-                .try_into()
+            queue_data[QUEUE_DATA_SIZE * 2..QUEUE_DATA_SIZE * 3]
+                .as_array()
                 .unwrap(),
         ],
         QUEUE_REGION_BASE,
@@ -441,11 +427,12 @@ fn exercise_stats_queue(bytes: &[u8], queue_data: &[u8]) {
     let stats = layouts[2];
     let stats_addr = INFLATE_DATA_ADDR;
     let stats_data = [4_u64.to_le_bytes(), u64::from(bytes[0]).to_le_bytes()].concat();
-    if mem
+    let map = mem.memory();
+    if map
         .write_slice(&stats_data, GuestAddress(stats_addr))
         .is_err()
-        || !write_descriptor(&mem, stats.desc_table_addr, 0, stats_addr, 16, 0, 0)
-        || !write_avail_ring(&mem, stats.avail_ring_addr, &[0])
+        || !write_descriptor(&*map, stats.desc_table_addr, 0, stats_addr, 16, 0, 0)
+        || !write_avail_ring(&*map, stats.avail_ring_addr, &[0])
     {
         return;
     }
@@ -478,7 +465,7 @@ fn exercise_stats_queue(bytes: &[u8], queue_data: &[u8]) {
     stats_kick_evt.write(1).ok();
     balloon
         .activate(virtio_devices::ActivationContext {
-            mem: GuestMemoryAtomic::new(mem),
+            mem,
             interrupt_cb: Arc::new(NoopVirtioInterrupt {}),
             queues: vec![
                 (0, inflate_q, inflate_evt),
@@ -486,6 +473,7 @@ fn exercise_stats_queue(bytes: &[u8], queue_data: &[u8]) {
                 (2, stats_q, stats_evt),
             ],
             device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            restoring: false,
         })
         .ok();
     balloon.wait_for_epoll_threads();
@@ -547,10 +535,11 @@ fn run_failing_interrupt_case(
     kick_deflate: bool,
     kick_reporting: bool,
 ) {
-    let Some(mem) = create_guest_memory(bytes[23] & 0x1 == 0) else {
+    let Some(guest_memory) = create_guest_memory(bytes[23] & 0x1 == 0) else {
         return;
     };
 
+    let mem = guest_memory.memory();
     if mem
         .write_slice(&bytes[CONTROL_SIZE..], GuestAddress(0))
         .is_err()
@@ -560,21 +549,20 @@ fn run_failing_interrupt_case(
 
     let (mut queues, queue_layouts) = setup_virt_queues(
         &[
-            &queue_data[..QUEUE_DATA_SIZE].try_into().unwrap(),
-            &queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
-                .try_into()
+            queue_data[..QUEUE_DATA_SIZE].as_array().unwrap(),
+            queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
+                .as_array()
                 .unwrap(),
-            &queue_data[QUEUE_DATA_SIZE * 2..QUEUE_DATA_SIZE * 3]
-                .try_into()
+            queue_data[QUEUE_DATA_SIZE * 2..QUEUE_DATA_SIZE * 3]
+                .as_array()
                 .unwrap(),
         ],
         QUEUE_REGION_BASE,
     );
-    if !populate_queue_memory(&mem, &queue_layouts, bytes) {
+    if !populate_queue_memory(&*mem, &queue_layouts, bytes) {
         return;
     }
 
-    let guest_memory = GuestMemoryAtomic::new(mem);
     let inflate_q = queues.remove(0);
     let inflate_evt = EventFd::new(0).unwrap();
     let inflate_kick_evt = inflate_evt.try_clone().unwrap();
@@ -618,6 +606,7 @@ fn run_failing_interrupt_case(
                 (2, reporting_q, reporting_evt),
             ],
             device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            restoring: false,
         })
         .ok();
     let resized = BALLOON_SIZE.saturating_sub((u64::from(bytes[22] & 0x3f)) << 12);
@@ -635,11 +624,11 @@ fn exercise_activation_edges(bytes: &[u8], queue_data: &[u8]) {
 }
 
 fn activate_with_too_few_queues(queue_data: &[u8]) {
-    let Some(guest_memory) = create_guest_memory(true).map(GuestMemoryAtomic::new) else {
+    let Some(guest_memory) = create_guest_memory(true) else {
         return;
     };
     let (mut queues, _) = setup_virt_queues(
-        &[&queue_data[..QUEUE_DATA_SIZE].try_into().unwrap()],
+        &[queue_data[..QUEUE_DATA_SIZE].as_array().unwrap()],
         QUEUE_REGION_BASE,
     );
     let inflate_q = queues.remove(0);
@@ -663,20 +652,21 @@ fn activate_with_too_few_queues(queue_data: &[u8]) {
             interrupt_cb: Arc::new(NoopVirtioInterrupt {}),
             queues: vec![(0, inflate_q, inflate_evt)],
             device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            restoring: false,
         })
         .ok();
     balloon.reset();
 }
 
 fn activate_reporting_acked_without_reporting_queue(queue_data: &[u8]) {
-    let Some(guest_memory) = create_guest_memory(true).map(GuestMemoryAtomic::new) else {
+    let Some(guest_memory) = create_guest_memory(true) else {
         return;
     };
     let (mut queues, _) = setup_virt_queues(
         &[
-            &queue_data[..QUEUE_DATA_SIZE].try_into().unwrap(),
-            &queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
-                .try_into()
+            queue_data[..QUEUE_DATA_SIZE].as_array().unwrap(),
+            queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
+                .as_array()
                 .unwrap(),
         ],
         QUEUE_REGION_BASE,
@@ -710,6 +700,7 @@ fn activate_reporting_acked_without_reporting_queue(queue_data: &[u8]) {
             interrupt_cb: Arc::new(NoopVirtioInterrupt {}),
             queues: vec![(0, inflate_q, inflate_evt), (1, deflate_q, deflate_evt)],
             device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            restoring: false,
         })
         .ok();
     balloon.wait_for_epoll_threads();
@@ -717,17 +708,17 @@ fn activate_reporting_acked_without_reporting_queue(queue_data: &[u8]) {
 }
 
 fn activate_reporting_available_unacked(queue_data: &[u8]) {
-    let Some(guest_memory) = create_guest_memory(true).map(GuestMemoryAtomic::new) else {
+    let Some(guest_memory) = create_guest_memory(true) else {
         return;
     };
     let (mut queues, _) = setup_virt_queues(
         &[
-            &queue_data[..QUEUE_DATA_SIZE].try_into().unwrap(),
-            &queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
-                .try_into()
+            queue_data[..QUEUE_DATA_SIZE].as_array().unwrap(),
+            queue_data[QUEUE_DATA_SIZE..QUEUE_DATA_SIZE * 2]
+                .as_array()
                 .unwrap(),
-            &queue_data[QUEUE_DATA_SIZE * 2..QUEUE_DATA_SIZE * 3]
-                .try_into()
+            queue_data[QUEUE_DATA_SIZE * 2..QUEUE_DATA_SIZE * 3]
+                .as_array()
                 .unwrap(),
         ],
         QUEUE_REGION_BASE,
@@ -768,13 +759,18 @@ fn activate_reporting_available_unacked(queue_data: &[u8]) {
                 (2, reporting_q, reporting_evt),
             ],
             device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            restoring: false,
         })
         .ok();
     balloon.wait_for_epoll_threads();
     balloon.reset();
 }
 
-fn populate_queue_memory(mem: &GuestMemory, queue_layouts: &[QueueLayout], bytes: &[u8]) -> bool {
+fn populate_queue_memory<M: GuestMemoryBackend>(
+    mem: &M,
+    queue_layouts: &[QueueLayout],
+    bytes: &[u8],
+) -> bool {
     if queue_layouts.len() != QUEUE_NUM as usize {
         return false;
     }
@@ -925,7 +921,7 @@ fn populate_queue_memory(mem: &GuestMemory, queue_layouts: &[QueueLayout], bytes
     ) && write_avail_ring(mem, reporting.avail_ring_addr, &[0, 1, 2, 3])
 }
 
-fn write_avail_ring(mem: &GuestMemory, avail_ring_addr: u64, heads: &[u16]) -> bool {
+fn write_avail_ring<M: GuestMemoryBackend>(mem: &M, avail_ring_addr: u64, heads: &[u16]) -> bool {
     if !write_obj(mem, 0u16, avail_ring_addr)
         || !write_obj(mem, heads.len() as u16, avail_ring_addr + 2)
     {
@@ -941,8 +937,8 @@ fn write_avail_ring(mem: &GuestMemory, avail_ring_addr: u64, heads: &[u16]) -> b
     })
 }
 
-fn write_descriptor(
-    mem: &GuestMemory,
+fn write_descriptor<M: GuestMemoryBackend>(
+    mem: &M,
     desc_table_addr: u64,
     index: u16,
     addr: u64,
@@ -957,6 +953,11 @@ fn write_descriptor(
         && write_obj(mem, next, offset + 14)
 }
 
-fn write_obj<T: ByteValued>(mem: &GuestMemory, value: T, addr: u64) -> bool {
-    mem.write_obj(value, GuestAddress(addr)).is_ok()
+fn write_obj<T: FromBytes + IntoBytes + Immutable + Copy + Send + Sync, M: GuestMemoryBackend>(
+    mem: &M,
+    value: T,
+    addr: u64,
+) -> bool {
+    mem.write_slice(value.as_bytes(), GuestAddress(addr))
+        .is_ok()
 }

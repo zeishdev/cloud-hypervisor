@@ -206,7 +206,7 @@ passing through is `0000:00:01.0`.
     --memory size=8G,hugepages=on \
     --disk path=focal-server-cloudimg-amd64.raw,image_type=raw \
     --kernel custom-vmlinux \
-    --cmdline "console=ttyS0 console=hvc0 root=/dev/vda1 rw kvm-intel.nested=1 vfio_iommu_type1.allow_unsafe_interrupts rw hugepagesz=2M hugepages=2048" \
+    --cmdline "console=ttyS0 console=hvc0 root=/dev/vda1 rw kvm-intel.nested=1 iommufd.allow_unsafe_interrupts=1 rw hugepagesz=2M hugepages=2048" \
     --device path=/sys/bus/pci/devices/0000:00:01.0,iommu=virtio
 ```
 
@@ -293,8 +293,8 @@ Requirements:
 
 - AArch64, KVM, and a host kernel with iommufd nested translation support for
   ARM SMMUv3.
-- `--platform iommufd=on`, since the offload goes through iommufd. Requesting
-  `iommu=smmuv3` without it is rejected.
+- The default iommufd backend, since the offload goes through iommufd.
+  Requesting `iommu=smmuv3` with `--platform iommufd=off` is rejected.
 - A host kernel able to map VFIO BAR MMIO into iommufd, or
   `--platform vfio_p2p_dma=off`. See the `vfio_p2p_dma` notes in the
   [VFIO documentation](vfio.md).
@@ -326,8 +326,28 @@ Limitations:
 
 ### Advertised capabilities
 
-The emulated SMMUv3 advertises range invalidation (RIL) and the
-break-before-make level (BBML) only as the host SMMUv3 supports them.  If the
-CPUs support BBML2 without aborts, Linux uses shared virtual addressing (SVA)
-only when the SMMU advertises BBML2, and CUDA on a Grace-Blackwell GPU requires
-SVA.
+The emulated SMMUv3 advertises range invalidation (RIL), the break-before-make
+level (BBML) and 52-bit virtual addresses (VAX) only as the host SMMUv3 supports
+them.  If the CPUs support BBML2 without aborts, Linux uses shared virtual
+addressing (SVA) only when the SMMU advertises BBML2, and CUDA on a
+Grace-Blackwell GPU requires SVA. A Linux guest with 52-bit virtual addresses
+uses SVA only when the SMMU advertises VAX.
+
+The command queue size (IDR1.CMDQS) is bounded by the host SMMUv3's and by the
+smallest page size backing guest memory. Without hugepages, one 4 KiB page
+holds 256 commands.
+
+### Tegra241 CMDQV
+
+On NVIDIA Grace, `iommu=smmuv3_cmdqv` also gives the emulated SMMUv3 a Tegra241
+CMDQV. The guest then issues invalidations through hardware queues without
+exiting to the VMM. This needs `CONFIG_TEGRA241_CMDQV` in the guest and in a
+host running Linux 6.17 or later. It cannot be mixed with `iommu=smmuv3` in a
+VM, as the configuration does not tell which devices share a host SMMUv3.
+Adding the device fails if the host cannot provide the CMDQV. The requirements
+and limitations of `iommu=smmuv3` apply to it as well. Snapshot, and with it
+live migration, fails, as the host owns the hardware queues.
+
+The guest sizes these queues from IDR1.CMDQS, which keeps each one contiguous
+in host physical memory. The host CMDQV gives a VM a fixed number of StreamIDs
+per host SMMUv3 (16 on Grace), which bounds the devices behind each one.

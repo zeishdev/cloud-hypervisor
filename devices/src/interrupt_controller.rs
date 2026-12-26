@@ -44,6 +44,10 @@ pub enum Error {
     /// Failed restoring GIC device.
     #[error("Failed restoring GIC device")]
     RestoreGic(#[source] gic::Error),
+    #[cfg(target_arch = "aarch64")]
+    /// Failed saving the GIC pending tables.
+    #[error("Could not save GICv3ITS GIC pending tables")]
+    SaveGicPendingTables(#[source] gic::Error),
     #[cfg(target_arch = "riscv64")]
     /// Failed creating AIA device.
     #[error("Failed creating AIA device")]
@@ -60,5 +64,5 @@ pub trait InterruptController: Send {
     fn service_irq(&mut self, irq: usize) -> Result<()>;
     #[cfg(target_arch = "x86_64")]
     fn end_of_interrupt(&mut self, vec: u8);
-    fn notifier(&self, irq: usize) -> Option<EventFd>;
+    fn notifier(&self, irq: usize) -> io::Result<Option<EventFd>>;
 }

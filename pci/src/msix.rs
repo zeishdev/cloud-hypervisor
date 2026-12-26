@@ -3,18 +3,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR BSD-3-Clause
 //
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::{io, result};
 
 use log::{debug, error};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vm_device::interrupt::{
-    self, InterruptIndex, InterruptSourceConfig, InterruptSourceGroup, MsiIrqSourceConfig,
+    InterruptIndex, InterruptSourceConfig, InterruptSourceGroup, MsiIrqSourceConfig,
 };
-use vm_memory::ByteValued;
 use vm_migration::{MigratableError, Pausable, Snapshot, Snapshottable};
-use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{PciCapability, PciCapabilityId};
 
@@ -72,67 +71,11 @@ pub struct MsixConfigState {
     enabled: bool,
 }
 
-#[derive(Clone)]
-pub enum MaybeMutInterruptSourceGroup {
-    Immutable(Arc<dyn InterruptSourceGroup>),
-    Mutable(Arc<Mutex<dyn InterruptSourceGroup>>),
-}
-
-macro_rules! impl_method {
-    ($(
-        fn $i: ident(&self $(,$index:ident : $InterruptIndex:ty)*$(,)?) -> $r: ty;
-    )*) => {
-        $(
-            fn $i(&self $(,$index: $InterruptIndex)*) -> $r {
-                match self {
-                    Self::Immutable(source) => source.$i($($index),*),
-                    Self::Mutable(source) => source.lock().unwrap().$i($($index),*),
-                }
-            }
-        )*
-    };
-}
-
-impl InterruptSourceGroup for MaybeMutInterruptSourceGroup {
-    impl_method! {
-        fn trigger(&self, index: InterruptIndex) -> interrupt::Result<()>;
-
-        fn notifier(&self, index: InterruptIndex) -> Option<EventFd>;
-
-        fn update(
-            &self,
-            index: InterruptIndex,
-            config: InterruptSourceConfig,
-            masked: bool,
-            set_gsi: bool,
-        ) -> interrupt::Result<()>;
-
-        fn set_gsi(&self) -> interrupt::Result<()>;
-    }
-}
-
-impl MaybeMutInterruptSourceGroup {
-    pub fn set_notifier(
-        &self,
-        index: InterruptIndex,
-        eventfd: Option<EventFd>,
-        vm: &dyn hypervisor::Vm,
-    ) -> io::Result<()> {
-        match self {
-            #[expect(clippy::panic, reason = "device programming error")]
-            Self::Immutable(_) => panic!(
-                "Attempted to set a notifier of an immutable source.  You must mark your device as needing a mutable source by having sets_irqfd() return true."
-            ),
-            Self::Mutable(source) => source.lock().unwrap().set_notifier(index, eventfd, vm),
-        }
-    }
-}
-
 pub struct MsixConfig {
     pub table_entries: Vec<MsixTableEntry>,
     pub pba_entries: Vec<u64>,
     pub devid: u32,
-    interrupt_source_group: MaybeMutInterruptSourceGroup,
+    interrupt_source_group: Arc<dyn InterruptSourceGroup>,
     masked: bool,
     enabled: bool,
 }
@@ -140,7 +83,7 @@ pub struct MsixConfig {
 impl MsixConfig {
     pub fn new(
         msix_vectors: u16,
-        interrupt_source_group: MaybeMutInterruptSourceGroup,
+        interrupt_source_group: Arc<dyn InterruptSourceGroup>,
         devid: u32,
         state: Option<MsixConfigState>,
     ) -> result::Result<Self, Error> {
@@ -243,13 +186,13 @@ impl MsixConfig {
                         table_entry.masked(),
                         true,
                     ) {
-                        error!("Failed updating vector: {e:?}");
+                        error!("Failed updating vector: {e}");
                     }
                 }
             } else if old_enabled || !old_masked {
                 debug!("MSI-X disabled for device 0x{:x}", self.devid);
                 if let Err(e) = self.interrupt_source_group.disable() {
-                    error!("Failed disabling irq_fd: {e:?}");
+                    error!("Failed disabling irq_fd: {e}");
                 }
             }
         }
@@ -349,7 +292,7 @@ impl MsixConfig {
 
         match data.len() {
             4 => {
-                let value = u32::from_le_bytes(data.try_into().expect("data should be 4 bytes"));
+                let value = u32::from_le_bytes(*data.as_array().expect("data should be 4 bytes"));
                 match modulo_offset {
                     0x0 => self.table_entries[index].msg_addr_lo = value,
                     0x4 => self.table_entries[index].msg_addr_hi = value,
@@ -363,7 +306,7 @@ impl MsixConfig {
                 debug!("MSI_W TABLE offset 0x{offset:x} data 0x{value:x}");
             }
             8 => {
-                let value = u64::from_le_bytes(data.try_into().expect("data should be 8 bytes"));
+                let value = u64::from_le_bytes(*data.as_array().expect("data should be 8 bytes"));
                 match modulo_offset {
                     0x0 => {
                         self.table_entries[index].msg_addr_lo = (value & 0xffff_ffffu64) as u32;
@@ -406,7 +349,7 @@ impl MsixConfig {
                 table_entry.masked(),
                 true,
             ) {
-                error!("Failed updating vector: {e:?}");
+                error!("Failed updating vector: {e}");
             }
         }
 
@@ -536,7 +479,7 @@ impl Snapshottable for MsixConfig {
 }
 
 #[repr(C, packed)]
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize, FromBytes, Immutable, IntoBytes)]
 pub struct MsixCap {
     // Message Control Register
     //   10-0:  MSI-X Table size
@@ -554,12 +497,9 @@ pub struct MsixCap {
     pub pba: u32,
 }
 
-// SAFETY: All members are simple numbers and any value is valid.
-unsafe impl ByteValued for MsixCap {}
-
 impl PciCapability for MsixCap {
     fn bytes(&self) -> &[u8] {
-        self.as_slice()
+        self.as_bytes()
     }
 
     fn id(&self) -> PciCapabilityId {
@@ -645,6 +585,8 @@ impl MsixCap {
 
 #[cfg(test)]
 mod tests {
+    use vmm_sys_util::eventfd::EventFd;
+
     use super::*;
 
     struct TestInterruptSourceGroup;
@@ -654,7 +596,7 @@ mod tests {
             unreachable!()
         }
 
-        fn notifier(&self, _index: InterruptIndex) -> Option<EventFd> {
+        fn notifier(&self, _index: InterruptIndex) -> io::Result<Option<EventFd>> {
             unreachable!()
         }
 
@@ -677,7 +619,7 @@ mod tests {
     fn test_set_pba_bit() {
         let mut config = MsixConfig::new(
             MAX_MSIX_VECTORS_PER_DEVICE,
-            MaybeMutInterruptSourceGroup::Immutable(Arc::new(TestInterruptSourceGroup)),
+            Arc::new(TestInterruptSourceGroup),
             0,
             None,
         )

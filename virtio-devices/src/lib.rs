@@ -10,11 +10,13 @@
 
 //! Implements virtio devices, queues, and transport mechanisms.
 
+use std::error::Error as StdError;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::{fmt, io, result};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use util::flatten_error_chain_to_string;
 use vmm_sys_util::errno::Error as ErrnoError;
 
 #[macro_use]
@@ -52,8 +54,8 @@ pub use self::device::{
 pub use self::epoll_helper::{
     EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError, EpollHelperHandler,
 };
-pub use self::iommu::{AccessPlatformMapping, Iommu, IommuMapping};
-pub use self::mem::{BlocksState, Mem, VIRTIO_MEM_ALIGN_SIZE, VirtioMemMappingSource};
+pub use self::iommu::{AccessPlatformMapping, Error as IommuError, Iommu, IommuMapping};
+pub use self::mem::{BlocksState, Mem, VirtioMemMappingSource};
 pub use self::net::{Net, NetCtrlEpollHandler};
 pub use self::pmem::Pmem;
 pub use self::rng::Rng;
@@ -89,12 +91,18 @@ pub enum ActivateError {
     BadActivate,
     #[error("VIRTIO_F_ACCESS_PLATFORM was not acknowledged")]
     AccessPlatformNotAcknowledged,
+    #[error("Enabled {actual} queues but the device requires at least {min}")]
+    TooFewQueues { min: u16, actual: usize },
     #[error("Failed to clone EventFd")]
     CloneEventFd(#[source] io::Error),
     #[error("Failed to create EventFd")]
     CreateEventFd(#[source] io::Error),
-    #[error("Failed to spawn thread")]
-    ThreadSpawn(#[source] io::Error),
+    #[error("Failed to spawn thread {name}")]
+    ThreadSpawn {
+        name: String,
+        #[source]
+        source: io::Error,
+    },
     #[error("Failed to setup vhost-user daemon")]
     VhostUserSetup(#[source] vhost_user::Error),
     #[error("Failed to create seccomp filter")]
@@ -105,9 +113,19 @@ pub enum ActivateError {
     ActivateVdpa(#[source] vdpa::Error),
     #[error("Failed to create TimerFd")]
     CreateTimerFd(#[source] ErrnoError),
+    #[error("Failed to clone TimerFd")]
+    CloneTimerFd(#[source] io::Error),
 }
 
 pub type ActivateResult = result::Result<(), ActivateError>;
+
+#[derive(Error, Debug, PartialEq, Eq)]
+pub enum FeatureError {
+    #[error("VIRTIO_F_ACCESS_PLATFORM was offered but not acknowledged")]
+    AccessPlatformNotAcknowledged,
+}
+
+pub type FeatureResult = result::Result<(), FeatureError>;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -115,14 +133,12 @@ pub enum Error {
     FailedSignalingUsedQueue(#[source] io::Error),
     #[error("I/O Error")]
     IoError(#[source] io::Error),
-    #[error("Failed to update memory vhost-user")]
-    VhostUserUpdateMemory(#[source] vhost_user::Error),
-    #[error("Failed to add memory region vhost-user")]
-    VhostUserAddMemoryRegion(#[source] vhost_user::Error),
     #[error("Failed to set shared memory region")]
     SetShmRegionsNotSupported,
     #[error("Failed to process net queue")]
     NetQueuePair(#[source] ::net_util::NetQueuePairError),
+    #[error("Could not notify restored virtio worker on resume")]
+    NotifyRestoredWorker(#[source] io::Error),
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -227,19 +243,21 @@ pub fn get_host_address_range<M: GuestMemoryBackend + ?Sized>(
 /// malformed descriptor chain or similar) is detected and the worker thread
 /// has stopped processing the device's queues.
 ///
-/// `context` is included verbatim in the warning log to identify the cause.
+/// The warning log includes `context` and the full chain of `error`.
 pub(crate) fn mark_device_needs_reset(
     device_status: &AtomicU8,
     interrupt_cb: &dyn self::VirtioInterrupt,
     context: fmt::Arguments<'_>,
+    error: &dyn StdError,
 ) {
+    let error_chain = flatten_error_chain_to_string(error);
     log::warn!(
-        "Corrupted request detected ({context}). Setting device status to 'NEEDS_RESET' and stopping processing queues until reset."
+        "{context}: {error_chain}. Setting device status to 'NEEDS_RESET' and stopping processing queues until reset."
     );
 
     device_status.fetch_or(DEVICE_NEEDS_RESET as u8, Ordering::SeqCst);
 
     if let Err(e) = interrupt_cb.trigger(self::VirtioInterruptType::Config) {
-        log::error!("Failed to signal config interrupt: {e:?}");
+        log::error!("Failed to signal config interrupt: {e}");
     }
 }

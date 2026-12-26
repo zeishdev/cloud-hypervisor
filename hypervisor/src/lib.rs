@@ -44,14 +44,14 @@ mod cpu;
 /// Device related module
 mod device;
 
-use std::result;
+use std::str::FromStr;
 use std::sync::Arc;
 #[cfg(target_arch = "x86_64")]
 use std::time::SystemTime;
-#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+#[cfg(all(target_arch = "x86_64", any(feature = "kvm", feature = "mshv")))]
 use std::time::UNIX_EPOCH;
+use std::{fmt, result};
 
-use anyhow::anyhow;
 use concat_idents::concat_idents;
 #[cfg(target_arch = "x86_64")]
 pub use cpu::CpuVendor;
@@ -78,6 +78,17 @@ pub enum HypervisorType {
     Mshv,
 }
 
+impl fmt::Display for HypervisorType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            #[cfg(feature = "kvm")]
+            Self::Kvm => f.write_str("KVM"),
+            #[cfg(feature = "mshv")]
+            Self::Mshv => f.write_str("MSHV"),
+        }
+    }
+}
+
 pub fn new() -> result::Result<Arc<dyn Hypervisor>, HypervisorError> {
     #[cfg(feature = "kvm")]
     if kvm::KvmHypervisor::is_available()? {
@@ -89,9 +100,15 @@ pub fn new() -> result::Result<Arc<dyn Hypervisor>, HypervisorError> {
         return mshv::MshvHypervisor::new();
     }
 
-    Err(HypervisorError::HypervisorCreate(anyhow!(
-        "no supported hypervisor"
-    )))
+    let device_nodes: &[&str] = &[
+        #[cfg(feature = "kvm")]
+        "/dev/kvm",
+        #[cfg(feature = "mshv")]
+        "/dev/mshv",
+    ];
+    Err(HypervisorError::NoHypervisorDevice {
+        device_nodes: device_nodes.join(" and "),
+    })
 }
 
 // Returns a `Vec<T>` with a size in bytes at least as large as `size_in_bytes`.
@@ -157,6 +174,15 @@ pub enum IoEventAddress {
     Mmio(u64),
 }
 
+impl fmt::Display for IoEventAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IoEventAddress::Pio(addr) => write!(f, "PIO address {addr:#x}"),
+            IoEventAddress::Mmio(addr) => write!(f, "MMIO address {addr:#x}"),
+        }
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum CpuState {
@@ -193,6 +219,8 @@ impl ClockData {
         match self {
             #[cfg(feature = "kvm")]
             ClockData::Kvm(s) => s.flags & kvm_bindings::KVM_CLOCK_REALTIME != 0,
+            #[cfg(feature = "mshv")]
+            ClockData::Mshv(s) => s.host_realtime_ns != 0,
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -207,6 +235,12 @@ impl ClockData {
                     s.flags |= kvm_bindings::KVM_CLOCK_REALTIME;
                 }
             }
+            #[cfg(feature = "mshv")]
+            ClockData::Mshv(s) => {
+                if let Ok(time_since_epoch) = realtime.duration_since(UNIX_EPOCH) {
+                    s.host_realtime_ns = time_since_epoch.as_nanos() as u64;
+                }
+            }
             #[allow(unreachable_patterns)]
             _ => {
                 let _ = realtime;
@@ -216,7 +250,7 @@ impl ClockData {
 
     /// Returns the clock with `CLOCK_REALTIME` filled from the host wall clock
     /// when absent, so a later restore can advance the guest to current wall
-    /// time. No-op for backends without a realtime field (e.g. MSHV).
+    /// time.
     #[must_use]
     pub fn with_realtime_filled(mut self) -> Self {
         if !self.has_realtime() {
@@ -256,25 +290,102 @@ pub struct TimerState {
     pub cntfrq: u64,
 }
 
+/// Whether to advance the saved guest clock or preserve its value on restore.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum SnapshotClockMode {
+    /// Advance the clock by the wall time elapsed since capture, when supported.
+    #[default]
+    Advance,
+    /// Restore the clock without adding elapsed wall time.
+    Preserve,
+}
+
+impl FromStr for SnapshotClockMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "advance" => Ok(Self::Advance),
+            "preserve" => Ok(Self::Preserve),
+            _ => Err(format!("Invalid clock restore mode: {s}")),
+        }
+    }
+}
+
 /// How the guest clock is re-established when the vCPUs resume: a same-host
-/// pause/resume left it running, whereas a snapshot restore / migration-receive
-/// means the guest was off-host and the clock must catch up to wall time.
+/// pause leaves it running, whereas snapshot restore and incoming migration
+/// use [`SnapshotClockMode`] to decide whether to add elapsed wall time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockRestoreMode {
     /// Same-host pause -> resume; the clock kept running, nothing to advance.
     SameHostResume,
-    /// Restored from a snapshot or migrated in; advance to current wall time.
-    SnapshotRestore,
+    /// Resume from a snapshot or incoming migration using the specified clock mode.
+    SnapshotRestore(SnapshotClockMode),
+}
+
+/// VM type requested in the platform configuration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum VmType {
+    #[default]
+    Default,
+    #[cfg(feature = "sev_snp")]
+    SevSnp,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("VmType {0} is not supported")]
+pub struct ParseVmTypeError(String);
+
+impl FromStr for VmType {
+    type Err = ParseVmTypeError;
+
+    fn from_str(s: &str) -> Result<Self, ParseVmTypeError> {
+        match s {
+            "default" => Ok(VmType::Default),
+            #[cfg(feature = "sev_snp")]
+            "sev_snp" => Ok(VmType::SevSnp),
+            _ => Err(ParseVmTypeError(s.to_owned())),
+        }
+    }
+}
+
+/// Launch settings for each confidential computing platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CvmConfig {
+    #[cfg(feature = "sev_snp")]
+    SevSnp { vmsa_features: u64 },
+}
+
+impl CvmConfig {
+    #[cfg(feature = "sev_snp")]
+    pub fn new(vm_type: VmType, igvm: Option<&igvm::IgvmFile>) -> Option<Self> {
+        match vm_type {
+            VmType::Default => None,
+            VmType::SevSnp => Some(CvmConfig::SevSnp {
+                vmsa_features: igvm.map_or(0, sev_features),
+            }),
+        }
+    }
+}
+
+/// Extract sev_features from the boot CPU (vp_index 0) VMSA.
+#[cfg(feature = "sev_snp")]
+fn sev_features(igvm_file: &igvm::IgvmFile) -> u64 {
+    for header in igvm_file.directives() {
+        if let igvm::IgvmDirectiveHeader::SnpVpContext { vp_index, vmsa, .. } = header
+            && *vp_index == 0
+        {
+            return vmsa.sev_features.into();
+        }
+    }
+    0
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HypervisorVmConfig {
-    #[cfg(feature = "sev_snp")]
-    pub sev_snp_enabled: bool,
+    pub cvm: Option<CvmConfig>,
     #[cfg(feature = "sev_snp")]
     pub mem_size: u64,
-    #[cfg(feature = "sev_snp")]
-    pub vmsa_features: u64,
     pub nested: bool,
     pub smt_enabled: bool,
 }

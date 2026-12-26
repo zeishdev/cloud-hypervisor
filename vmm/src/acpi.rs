@@ -23,14 +23,14 @@ use log::{info, warn};
 use pci::PciBdf;
 use thiserror::Error;
 use tracer::trace_scoped;
-use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryRegion};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
+use crate::GuestRegion;
 use crate::cpu::CpuManager;
 use crate::device_manager::DeviceManager;
 use crate::memory_manager::MemoryManager;
 use crate::pci_segment::PciSegment;
-use crate::{GuestMemory, GuestRegion};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -43,8 +43,8 @@ pub enum Error {
     #[error("Failed to write ACPI data to guest memory")]
     GuestMemory(#[source] vm_memory::GuestMemoryError),
 
-    #[error("ACPI tables exceed their reserved memory")]
-    TablesTooLarge,
+    #[error("ACPI tables of size {size:#x} exceed their reserved memory of {max:#x}")]
+    TablesTooLarge { size: u64, max: u64 },
 
     #[error("Failed to add ACPI data to fw_cfg")]
     FwCfg(#[source] io::Error),
@@ -275,6 +275,8 @@ pub(crate) fn create_dsdt_table(
     device_manager: &DeviceManager,
     cpu_manager: &CpuManager,
     memory_manager: &MemoryManager,
+    #[cfg(target_arch = "aarch64")] smmus: &[Smmuv3AcpiInfo],
+    #[cfg(target_arch = "aarch64")] smmu_node_ids: &[u32],
 ) -> Sdt {
     trace_scoped!("create_dsdt_table");
     // DSDT
@@ -285,6 +287,10 @@ pub(crate) fn create_dsdt_table(
     device_manager.to_aml_bytes(&mut bytes);
     cpu_manager.to_aml_bytes(&mut bytes);
     memory_manager.to_aml_bytes(&mut bytes);
+    #[cfg(target_arch = "aarch64")]
+    for (smmu, iort_node_id) in smmus.iter().zip(smmu_node_ids) {
+        smmu.cmdqv_to_aml_bytes(*iort_node_id, &mut bytes);
+    }
     dsdt.append_slice(&bytes);
 
     dsdt
@@ -805,7 +811,7 @@ struct RcIdMapping {
 #[cfg(target_arch = "aarch64")]
 // Generate IORT table based on Spec Revision E.e:
 // https://developer.arm.com/documentation/den0049/ee/?lang=en
-fn create_iort_table(pci_segments: &[PciSegment], smmus: &[Smmuv3AcpiInfo]) -> Sdt {
+fn create_iort_table(pci_segments: &[PciSegment], smmus: &[Smmuv3AcpiInfo]) -> (Sdt, Vec<u32>) {
     const ACPI_IORT_HEADER_SIZE: u32 = 36;
     const DEVICE_IDS_PER_SEGMENT: usize = 256;
     const ACPI_IORT_NODE_ITS_GROUP: u8 = 0x00;
@@ -878,10 +884,13 @@ fn create_iort_table(pci_segments: &[PciSegment], smmus: &[Smmuv3AcpiInfo]) -> S
     iort.append_slice(&vec![0u8; padding]); // Add padding to align to 8 bytes
 
     let mut smmu_node_offsets: Vec<usize> = Vec::with_capacity(smmus.len());
+    let mut smmu_node_ids = Vec::with_capacity(smmus.len());
     for smmu in smmus {
         assert!(align_to_8_bytes(iort.len()) == 0);
         let smmu_node_offset = iort.len();
         smmu_node_offsets.push(smmu_node_offset);
+        let node_id = next_node_id(&mut next_id);
+        smmu_node_ids.push(node_id);
 
         // Single ID mapping since all StreamIDs map to a single ITS group
         let num_id_mappings = 1;
@@ -899,7 +908,7 @@ fn create_iort_table(pci_segments: &[PciSegment], smmus: &[Smmuv3AcpiInfo]) -> S
                 type_: ACPI_IORT_NODE_SMMU_V3,
                 length: (node_size + padding) as u16,
                 revision: 5,
-                node_id: next_node_id(&mut next_id),
+                node_id,
                 num_id_mappings: num_id_mappings as u32,
                 id_mappings_array_offset: size_of::<IortSmmuV3Base>() as u32,
             },
@@ -1074,7 +1083,7 @@ fn create_iort_table(pci_segments: &[PciSegment], smmus: &[Smmuv3AcpiInfo]) -> S
 
     iort.update_checksum();
 
-    iort
+    (iort, smmu_node_ids)
 }
 
 fn create_viot_table(iommu_bdf: &PciBdf, devices_bdf: &[PciBdf]) -> Sdt {
@@ -1133,8 +1142,21 @@ fn create_acpi_tables_internal(
     // List of table pointers stored in XSDT
     let mut xsdt_table_pointers: Vec<u64> = Vec::new();
 
+    #[cfg(target_arch = "aarch64")]
+    let smmus = device_manager.smmuv3_acpi_infos();
+    #[cfg(target_arch = "aarch64")]
+    let (iort, smmu_node_ids) = create_iort_table(device_manager.pci_segments(), &smmus);
+
     // DSDT
-    let dsdt = create_dsdt_table(device_manager, cpu_manager, memory_manager);
+    let dsdt = create_dsdt_table(
+        device_manager,
+        cpu_manager,
+        memory_manager,
+        #[cfg(target_arch = "aarch64")]
+        &smmus,
+        #[cfg(target_arch = "aarch64")]
+        &smmu_node_ids,
+    );
     tables_bytes.extend_from_slice(dsdt.as_slice());
 
     // FACP aka FADT
@@ -1283,8 +1305,6 @@ fn create_acpi_tables_internal(
 
     #[cfg(target_arch = "aarch64")]
     {
-        let smmus = device_manager.smmuv3_acpi_infos();
-        let iort = create_iort_table(device_manager.pci_segments(), &smmus);
         let iort_addr = next_table_address(prev_tbl_addr, prev_tbl_len)?;
         tables_bytes.extend_from_slice(iort.as_slice());
         xsdt_table_pointers.push(iort_addr.0);
@@ -1375,8 +1395,8 @@ pub(crate) fn create_acpi_tables_for_fw_cfg(
         .map_err(Error::FwCfg)
 }
 
-pub(crate) fn create_acpi_tables(
-    guest_mem: &GuestMemory,
+pub(crate) fn create_acpi_tables<M: GuestMemoryBackend>(
+    guest_mem: &M,
     device_manager: &DeviceManager,
     cpu_manager: &CpuManager,
     memory_manager: &MemoryManager,
@@ -1398,8 +1418,12 @@ pub(crate) fn create_acpi_tables(
         tpm_enabled,
     )?;
 
-    if Rsdp::len() as u64 + tables_bytes.len() as u64 > layout::ACPI_MAX_SIZE {
-        return Err(Error::TablesTooLarge);
+    let size = Rsdp::len() as u64 + tables_bytes.len() as u64;
+    if size > layout::ACPI_MAX_SIZE {
+        return Err(Error::TablesTooLarge {
+            size,
+            max: layout::ACPI_MAX_SIZE,
+        });
     }
 
     guest_mem
@@ -1421,7 +1445,7 @@ pub(crate) fn create_acpi_tables(
 
 #[cfg(test)]
 mod tests {
-    use std::slice;
+    use std::{assert_matches, slice};
 
     use super::*;
 
@@ -1431,10 +1455,10 @@ mod tests {
             next_table_address(GuestAddress(0x1000), 0x20).unwrap(),
             GuestAddress(0x1020)
         );
-        assert!(matches!(
+        assert_matches!(
             next_table_address(GuestAddress(u64::MAX), 1),
             Err(Error::AddressOverflow)
-        ));
+        );
     }
 
     #[test]

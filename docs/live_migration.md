@@ -310,7 +310,6 @@ following parameters. Unless marked otherwise, they apply to
   - vDPA devices
   - vfio-user devices
   - memory prefault (`prefault=on`)
-  - multiple connections (`connections` greater than `1`)
 - `preserve_source <on|off>`: \
   Keep the source VM in a paused state after migration completes. This is only
   supported with `memory_mode=memfds` and defaults to `off`.
@@ -322,17 +321,22 @@ following parameters. Unless marked otherwise, they apply to
   Replacement file descriptors opened on the destination. Use `net(<id>)`
   for network FDs, `vfio(<id>)` for VFIO cdev FDs, and `iommu` for the
   iommufd FD. For migratable VFIO devices, see [Destination File Descriptors](vfio.md#destination-file-descriptors).
+- `clock_restore_mode <advance|preserve>` (`receive-migration`): \
+  `advance` (default) advances the guest clock by the elapsed wall time on
+  backends that support it. `preserve` restores it without that adjustment.
+
 - `background_fetch_pages <on|off>` (`receive-migration`): \
   For postcopy migration and on-demand restore, keep fetching the remaining
   guest pages in the background after the VM resumed. With `off`, only the
   pages that the guest or the VMM access are fetched. Defaults to `on`.
-- `serial_file <path>`, `serial_socket <path>`, or `serial_tcp <ip>:<port>`
-  (`receive-migration`): \
+- `serial_file <path>`, `serial_socket <path>`, `serial_tcp <ip>:<port>`, or
+  `serial_tee [<output>,file=<path>]` (`receive-migration`): \
   New output of the serial port on the destination, for example if the output
   of the source is not available there. It must use the same mode as the output
-  of the source VM.
-- `console_file <path>`, `console_socket <path>`, or `console_tcp <ip>:<port>`
-  (`receive-migration`): \
+  of the source VM. For `tee`, both inner output modes must also match the
+  source VM and only their paths or addresses can change.
+- `console_file <path>`, `console_socket <path>`, `console_tcp <ip>:<port>`, or
+  `console_tee [<output>,file=<path>]` (`receive-migration`): \
   The same for the `virtio-console` device.
 
 ## Connection Timeouts
@@ -397,6 +401,11 @@ the previous two versions ("n-2"), e.g. `v54` accepts migrations from `v52` and
 strongly recommended to do incremental upgrades, e.g., `v54 -> v56 -> v58`.
 Backward migrations, such as `v54 -> v52`, are **not** supported. Experimental
 features, such as `memory_mode=postcopy`, are excluded from this guarantee.
+
+Since `v56`, snapshots and migrated VM state record the Cloud Hypervisor
+version, the CPU architecture, and the hypervisor. On restore and incoming
+migration, Cloud Hypervisor logs the version, warns if it is outside "n-2", and
+rejects state from another CPU architecture or hypervisor.
 
 New VMM functionality is designed in a way that it does not cause any
 incompatibility for VMs coming from older versions of Cloud Hypervisor. If new

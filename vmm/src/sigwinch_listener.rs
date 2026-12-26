@@ -1,7 +1,7 @@
 // Copyright 2021, 2023 Alyssa Ross <hi@alyssa.is>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cell::RefCell;
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::fs::{File, read_dir};
 use std::io::{self, ErrorKind, Read, Write};
@@ -10,6 +10,7 @@ use std::mem::{MaybeUninit, size_of};
 use std::os::unix::prelude::*;
 use std::process::exit;
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 
 use arch::_NSIG;
 use libc::{
@@ -24,14 +25,12 @@ use vmm_sys_util::signal::register_signal_handler;
 use crate::clone3::{CLONE_CLEAR_SIGHAND, clone_args, clone3};
 use crate::seccomp_filters::{Thread, get_seccomp_filter};
 
-thread_local! {
-    // The tty file descriptor is stored in a global variable so it
-    // can be accessed by a signal handler.
-    static TX: RefCell<Option<File>> = const { RefCell::new(None) };
-}
+// The tty file descriptor is stored in a global variable so it
+// can be accessed by a signal handler.
+static TX: OnceLock<File> = OnceLock::new();
 
 fn with_tx<R, F: FnOnce(&File) -> R>(f: F) -> R {
-    TX.with(|tx| f(tx.borrow().as_ref().unwrap()))
+    f(TX.get().unwrap())
 }
 
 // This function has to be safe to call from a signal handler, and
@@ -169,7 +168,7 @@ fn sigwinch_listener_main(seccomp_filter: BpfProgramRef, tx: File, tty: File) ->
         close_unused_fds(&mut [STDERR_FILENO, tx.as_raw_fd(), tty.as_raw_fd()]);
     }
 
-    TX.with(|opt| opt.replace(Some(tx)));
+    TX.set(tx).unwrap();
 
     unblock_all_signals().unwrap();
 
@@ -195,8 +194,9 @@ fn sigwinch_listener_main(seccomp_filter: BpfProgramRef, tx: File, tty: File) ->
         // SAFETY: FFI call with valid arguments
         while unsafe { poll(&mut pollfd, 1, -1) } == -1 {
             let e = io::Error::last_os_error();
-            assert!(
-                matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock),
+            assert_matches!(
+                e.kind(),
+                ErrorKind::Interrupted | ErrorKind::WouldBlock,
                 "poll: {e}"
             );
         }

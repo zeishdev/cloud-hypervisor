@@ -24,7 +24,7 @@ use thiserror::Error;
 use vm_fdt::{FdtWriter, FdtWriterResult};
 use vm_memory::{Address, Bytes, GuestMemoryBackend, GuestMemoryError, GuestMemoryRegion};
 
-use super::super::{DeviceType, GuestMemory, InitramfsConfig};
+use super::super::{DeviceType, InitramfsConfig};
 use super::cache::{CacheTopologyInfo, read_cache_topology};
 use super::layout::{
     GIC_V2M_COMPATIBLE, GICV2M_SPI_BASE, GICV2M_SPI_NUM, IRQ_BASE, MEM_32BIT_DEVICES_SIZE,
@@ -95,8 +95,8 @@ type Result<T> = result::Result<T, Error>;
 
 /// Creates the flattened device tree for this aarch64 VM.
 #[expect(clippy::too_many_arguments)]
-pub fn create_fdt<T: DeviceInfoForFdt + Clone + Debug, S: BuildHasher>(
-    guest_mem: &GuestMemory,
+pub fn create_fdt<T: DeviceInfoForFdt + Clone + Debug, S: BuildHasher, M: GuestMemoryBackend>(
+    guest_mem: &M,
     cmdline: &str,
     vcpu_mpidr: &[u64],
     vcpu_topology: Option<(u16, u16, u16, u16)>,
@@ -151,7 +151,7 @@ pub fn create_fdt<T: DeviceInfoForFdt + Clone + Debug, S: BuildHasher>(
     Ok(fdt_final)
 }
 
-pub fn write_fdt_to_memory(fdt_final: &[u8], guest_mem: &GuestMemory) -> Result<()> {
+pub fn write_fdt_to_memory<M: GuestMemoryBackend>(fdt_final: &[u8], guest_mem: &M) -> Result<()> {
     if fdt_final.len() as u64 > super::layout::FDT_MAX_SIZE {
         return Err(Error::FdtTooLarge(
             fdt_final.len(),
@@ -329,7 +329,7 @@ fn create_cpu_nodes(
 
         // Create device tree nodes with regard of above mapping.
         for package_idx in 0..packages {
-            let package_name = format!("socket{package_idx:x}");
+            let package_name = format!("socket{package_idx}");
             let package_node = fdt.begin_node(&package_name)?;
 
             // Cluster is the container of cores, and it is mandatory in the CPU topology.
@@ -337,11 +337,11 @@ fn create_cpu_nodes(
             let cluster_node = fdt.begin_node("cluster0")?;
 
             for core_idx in 0..cores_per_package {
-                let core_name = format!("core{core_idx:x}");
+                let core_name = format!("core{core_idx}");
                 let core_node = fdt.begin_node(&core_name)?;
 
                 for thread_idx in 0..threads_per_core {
-                    let thread_name = format!("thread{thread_idx:x}");
+                    let thread_name = format!("thread{thread_idx}");
                     let thread_node = fdt.begin_node(&thread_name)?;
                     let cpu_idx = threads_per_core * cores_per_package * package_idx
                         + threads_per_core * core_idx
@@ -365,9 +365,9 @@ fn create_cpu_nodes(
     Ok(())
 }
 
-fn create_memory_node(
+fn create_memory_node<M: GuestMemoryBackend>(
     fdt: &mut FdtWriter,
-    guest_mem: &GuestMemory,
+    guest_mem: &M,
     numa_nodes: &NumaNodes,
 ) -> FdtWriterResult<()> {
     // See https://github.com/torvalds/linux/blob/58ae0b51506802713aa0e9956d1853ba4c722c98/Documentation/devicetree/bindings/numa.txt
@@ -1088,7 +1088,11 @@ fn print_node(node: FdtNode<'_, '_>, n_spaces: usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::BTreeMap;
+
+    use vm_allocator::GuestMemory;
+    use vm_memory::GuestAddressSpace;
 
     use super::super::layout;
     use super::*;
@@ -1097,13 +1101,15 @@ mod tests {
     #[test]
     fn test_write_fdt_to_memory_size() {
         let max = usize::try_from(layout::FDT_MAX_SIZE).unwrap();
-        let mem = GuestMemory::from_ranges(&[(layout::RAM_START, 2 * max)]).unwrap();
+        let mem = GuestMemory::from_ranges(&[(layout::RAM_START, 2 * max)])
+            .unwrap()
+            .memory();
 
-        write_fdt_to_memory(&vec![0; max], &mem).unwrap();
-        assert!(matches!(
-            write_fdt_to_memory(&vec![0; max + 1], &mem),
+        write_fdt_to_memory(&vec![0; max], &*mem).unwrap();
+        assert_matches!(
+            write_fdt_to_memory(&vec![0; max + 1], &*mem),
             Err(Error::FdtTooLarge(n, m)) if n == max + 1 && m == layout::FDT_MAX_SIZE
-        ));
+        );
     }
 
     #[test]

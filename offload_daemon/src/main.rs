@@ -19,6 +19,7 @@
 use std::ffi::{CString, NulError};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -44,21 +45,38 @@ use vmm_sys_util::errno;
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 const MIGRATION_CONFIG_FILENAME: &str = "migration_config.json";
+const MAX_FAULT_CONNECTIONS: u32 = 128;
 
 #[derive(Debug, Error)]
 enum Error {
-    #[error("Creating the output directory")]
-    CreateOutputDir(#[source] io::Error),
-    #[error("Opening the socket lock file")]
-    OpenLockFile(#[source] io::Error),
+    #[error("Creating the output directory {path:?}")]
+    CreateOutputDir {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Opening the socket lock file {path:?}")]
+    OpenLockFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("Socket {0:?} is already in use by another daemon")]
     SocketInUse(PathBuf),
     #[error("Locking the socket")]
     LockSocket(#[source] io::Error),
-    #[error("Binding the UNIX socket")]
-    BindSocket(#[source] io::Error),
-    #[error("Connecting to the CH socket")]
-    Connect(#[source] io::Error),
+    #[error("Binding the UNIX socket {path:?}")]
+    BindSocket {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Connecting to the CH socket {path:?}")]
+    Connect {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("Accepting CH connection")]
     Accept(#[source] io::Error),
     #[error("Migration protocol")]
@@ -69,10 +87,18 @@ enum Error {
     MissingMemoryFd,
     #[error("Sending memory fd")]
     SendMemoryFd(#[source] errno::Error),
-    #[error("Reading a snapshot artifact")]
-    ReadFile(#[source] io::Error),
-    #[error("Writing a snapshot artifact")]
-    WriteFile(#[source] io::Error),
+    #[error("Reading the snapshot artifact {path:?}")]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Writing the snapshot artifact {path:?}")]
+    WriteFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("Reading migration payload")]
     ReadPayload(#[source] io::Error),
     #[error("Sending migration payload")]
@@ -103,9 +129,9 @@ enum Error {
     GuestRegion,
     #[error("Cloning memfd for mmap")]
     CloneMemfd(#[source] io::Error),
-    #[error("Spawning the fault serve thread")]
+    #[error("Spawning a fault serve thread")]
     SpawnServeThread(#[source] io::Error),
-    #[error("The fault serve thread panicked")]
+    #[error("A fault serve thread panicked")]
     ServeThreadPanic,
     #[error("PageFault gpa={0:#x} len={1} is not within any slot")]
     PageFaultUnmapped(u64, u64),
@@ -134,6 +160,14 @@ struct Cli {
 enum Mode {
     /// Read a snapshot from disk and stream it to a listening CH instance.
     Restore {
+        /// Number of connections used for pagefaults.
+        #[arg(
+            long,
+            requires = "ondemand",
+            default_value_t = NonZeroU32::MIN,
+            value_parser = parse_connections
+        )]
+        connections: NonZeroU32,
         /// Directory to read snapshot artifacts from.
         #[arg(long)]
         input_dir: PathBuf,
@@ -159,6 +193,16 @@ enum Mode {
     },
 }
 
+fn parse_connections(value: &str) -> result::Result<NonZeroU32, String> {
+    let connections: NonZeroU32 = value.parse().map_err(|e| format!("{e}"))?;
+    if connections.get() > MAX_FAULT_CONNECTIONS {
+        return Err(format!(
+            "{connections} is not in 1..={MAX_FAULT_CONNECTIONS}"
+        ));
+    }
+    Ok(connections)
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
@@ -170,24 +214,24 @@ fn main() -> Result<()> {
             input_dir,
             resume,
             ondemand,
-        } => run_restore(&socket, &input_dir, resume, ondemand),
+            connections,
+        } => run_restore(&socket, &input_dir, resume, ondemand, connections),
     }
 }
 
 /// Take an exclusive lock on `<socket>.lock` so two daemons can't bind the same
 /// socket, and so removing a stale socket file is safe.
 fn acquire_socket_lock(socket_path: &Path) -> Result<File> {
-    let lock_path: PathBuf = {
-        let mut p = socket_path.as_os_str().to_os_string();
-        p.push(".lock");
-        p.into()
-    };
+    let lock_path = socket_path.with_added_extension("lock");
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&lock_path)
-        .map_err(Error::OpenLockFile)?;
+        .map_err(|e| Error::OpenLockFile {
+            path: lock_path,
+            source: e,
+        })?;
 
     let flock = libc::flock {
         l_type: libc::F_WRLCK as libc::c_short,
@@ -217,13 +261,19 @@ fn acquire_socket_lock(socket_path: &Path) -> Result<File> {
 
 // Snapshot mode (migration receiver).
 fn run_snapshot(socket_path: &Path, output_dir: &Path) -> Result<()> {
-    fs::create_dir_all(output_dir).map_err(Error::CreateOutputDir)?;
+    fs::create_dir_all(output_dir).map_err(|e| Error::CreateOutputDir {
+        path: output_dir.to_path_buf(),
+        source: e,
+    })?;
 
     // Hold the lock for the daemon's lifetime. While we hold it, any socket at
     // this path is stale from a crashed run, so removing it before bind is safe.
     let _lock = acquire_socket_lock(socket_path)?;
     let _ = fs::remove_file(socket_path);
-    let listener = UnixListener::bind(socket_path).map_err(Error::BindSocket)?;
+    let listener = UnixListener::bind(socket_path).map_err(|e| Error::BindSocket {
+        path: socket_path.to_path_buf(),
+        source: e,
+    })?;
     info!("Offload daemon listening at {socket_path:?}");
 
     let (mut stream, _) = listener.accept().map_err(Error::Accept)?;
@@ -254,8 +304,8 @@ fn run_snapshot(socket_path: &Path, output_dir: &Path) -> Result<()> {
                 let mut buf = vec![0u8; req.length() as usize];
                 stream.read_exact(&mut buf).map_err(Error::ReadPayload)?;
                 migration_config = Some(serde_json::from_slice(&buf)?);
-                fs::write(output_dir.join(MIGRATION_CONFIG_FILENAME), &buf)
-                    .map_err(Error::WriteFile)?;
+                let path = output_dir.join(MIGRATION_CONFIG_FILENAME);
+                fs::write(&path, &buf).map_err(|e| Error::WriteFile { path, source: e })?;
                 Response::ok()
                     .write_to(&mut stream)
                     .map_err(Error::Protocol)?;
@@ -263,7 +313,8 @@ fn run_snapshot(socket_path: &Path, output_dir: &Path) -> Result<()> {
             Command::State => {
                 let mut buf = vec![0u8; req.length() as usize];
                 stream.read_exact(&mut buf).map_err(Error::ReadPayload)?;
-                fs::write(output_dir.join(SNAPSHOT_STATE_FILE), &buf).map_err(Error::WriteFile)?;
+                let path = output_dir.join(SNAPSHOT_STATE_FILE);
+                fs::write(&path, &buf).map_err(|e| Error::WriteFile { path, source: e })?;
                 state_bytes = Some(buf);
                 Response::ok()
                     .write_to(&mut stream)
@@ -337,11 +388,20 @@ fn dump_fd_to_path(file: &File, src_offset: u64, size: u64, path: &Path) -> Resu
         .truncate(true)
         .write(true)
         .open(path)
-        .map_err(Error::WriteFile)?;
-    out.set_len(size).map_err(Error::WriteFile)?;
+        .map_err(|e| Error::WriteFile {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+    out.set_len(size).map_err(|e| Error::WriteFile {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
     // Keep `out` sparse: holes are left as holes (read back as zero).
     copy_region(file, src_offset, &out, 0, size).map_err(Error::CopyMemory)?;
-    out.sync_all().map_err(Error::WriteFile)?;
+    out.sync_all().map_err(|e| Error::WriteFile {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
     Ok(())
 }
 
@@ -355,31 +415,31 @@ fn slot_sizes(config: &VmMigrationConfig) -> Result<Vec<(u32, u64, u64)>> {
 }
 
 fn slot_info(config: &VmMigrationConfig) -> Result<Vec<(u32, u64, u64, u64)>> {
-    parse_guest_ram_mappings(&serde_json::to_value(config.memory_manager_data())?)
+    parse_guest_ram_region_states(&serde_json::to_value(config.memory_manager_data())?)
 }
 
-/// Parse the `guest_ram_mappings` array out of the serialized
+/// Parse the `guest_ram_region_states` array out of the serialized
 /// `MemoryManagerSnapshotData`.
-fn parse_guest_ram_mappings(value: &serde_json::Value) -> Result<Vec<(u32, u64, u64, u64)>> {
-    let mappings = value
-        .get("guest_ram_mappings")
+fn parse_guest_ram_region_states(value: &serde_json::Value) -> Result<Vec<(u32, u64, u64, u64)>> {
+    let guest_ram_region_states = value
+        .get("guest_ram_region_states")
         .and_then(|v| v.as_array())
-        .ok_or(Error::MissingField("guest_ram_mappings"))?;
+        .ok_or(Error::MissingField("guest_ram_region_states"))?;
     let mut out = Vec::new();
-    for m in mappings {
-        let slot = m
+    for state in guest_ram_region_states {
+        let slot = state
             .get("slot")
             .and_then(|v| v.as_u64())
             .ok_or(Error::MissingField("slot"))? as u32;
-        let gpa = m
+        let gpa = state
             .get("gpa")
             .and_then(|v| v.as_u64())
             .ok_or(Error::MissingField("gpa"))?;
-        let size = m
+        let size = state
             .get("size")
             .and_then(|v| v.as_u64())
             .ok_or(Error::MissingField("size"))?;
-        let file_offset = m
+        let file_offset = state
             .get("file_offset")
             .and_then(|v| v.as_u64())
             .ok_or(Error::MissingField("file_offset"))?;
@@ -391,11 +451,19 @@ fn parse_guest_ram_mappings(value: &serde_json::Value) -> Result<Vec<(u32, u64, 
 }
 
 // Restore mode (migration sender).
-fn run_restore(socket_path: &Path, input_dir: &Path, resume: bool, ondemand: bool) -> Result<()> {
+fn run_restore(
+    socket_path: &Path,
+    input_dir: &Path,
+    resume: bool,
+    ondemand: bool,
+    connections: NonZeroU32,
+) -> Result<()> {
+    let path = input_dir.join(MIGRATION_CONFIG_FILENAME);
     let migration_config_bytes =
-        fs::read(input_dir.join(MIGRATION_CONFIG_FILENAME)).map_err(Error::ReadFile)?;
+        fs::read(&path).map_err(|e| Error::ReadFile { path, source: e })?;
     let mut migration_config: VmMigrationConfig = serde_json::from_slice(&migration_config_bytes)?;
-    let state_bytes = fs::read(input_dir.join(SNAPSHOT_STATE_FILE)).map_err(Error::ReadFile)?;
+    let path = input_dir.join(SNAPSHOT_STATE_FILE);
+    let state_bytes = fs::read(&path).map_err(|e| Error::ReadFile { path, source: e })?;
 
     migration_config.set_memory_mode(if ondemand {
         MigrationMode::Postcopy
@@ -403,9 +471,15 @@ fn run_restore(socket_path: &Path, input_dir: &Path, resume: bool, ondemand: boo
         // Ignored
         MigrationMode::default()
     });
+    if ondemand {
+        migration_config.set_postcopy_connections(connections);
+    }
     let migration_config_bytes = serde_json::to_vec(&migration_config)?;
 
-    let mut stream = UnixStream::connect(socket_path).map_err(Error::Connect)?;
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| Error::Connect {
+        path: socket_path.to_path_buf(),
+        source: e,
+    })?;
     info!("Offload daemon connected to {socket_path:?} (ondemand={ondemand})");
 
     send_request_expect_ok(&mut stream, Request::start(), "Start")?;
@@ -446,24 +520,33 @@ fn run_restore(socket_path: &Path, input_dir: &Path, resume: bool, ondemand: boo
         "Config",
     )?;
 
-    // For on demand (postcopy) restore the fault connection must be serving before
-    // CH processes State, so connect it here and serve on its own thread.
-    let serve_handle = if ondemand {
+    // For on demand (postcopy) restore the fault connections must be serving
+    // before CH processes State, so connect them here and serve each one on its
+    // own thread.
+    let serve_handles = if ondemand {
         let slots = Arc::new(ondemand_slots);
-        let mut fault_stream = UnixStream::connect(socket_path).map_err(Error::Connect)?;
-        ConnectionRole::Fault
-            .write_to(&mut fault_stream)
-            .map_err(Error::Protocol)?;
+        let mut handles = Vec::new();
+        for _ in 0..connections.get() {
+            let mut fault_stream =
+                UnixStream::connect(socket_path).map_err(|e| Error::Connect {
+                    path: socket_path.to_path_buf(),
+                    source: e,
+                })?;
+            ConnectionRole::Fault
+                .write_to(&mut fault_stream)
+                .map_err(Error::Protocol)?;
+            let serve_slots = Arc::clone(&slots);
+            let handle = thread::Builder::new()
+                .name("offload-fault-serve".to_owned())
+                .spawn(move || serve_page_faults(&mut fault_stream, serve_slots.as_slice()))
+                .map_err(Error::SpawnServeThread)?;
+            handles.push(handle);
+        }
         info!(
-            "offload daemon: connected dedicated fault connection, serving {} slot(s)",
+            "offload daemon: connected {connections} dedicated fault connection(s), serving {} slot(s)",
             slots.len()
         );
-        let serve_slots = Arc::clone(&slots);
-        let handle = thread::Builder::new()
-            .name("offload-fault-serve".to_owned())
-            .spawn(move || serve_page_faults(&mut fault_stream, serve_slots.as_slice()))
-            .map_err(Error::SpawnServeThread)?;
-        Some(handle)
+        Some(handles)
     } else {
         None
     };
@@ -482,9 +565,19 @@ fn run_restore(socket_path: &Path, input_dir: &Path, resume: bool, ondemand: boo
     };
     send_request_expect_ok(&mut stream, final_req, "Complete")?;
 
-    if let Some(handle) = serve_handle {
+    if let Some(handles) = serve_handles {
         info!("Offload daemon: waiting for fault serving to finish");
-        handle.join().map_err(|_| Error::ServeThreadPanic)??;
+        let mut result = Ok(());
+        for handle in handles {
+            let thread_result = match handle.join() {
+                Ok(thread_result) => thread_result,
+                Err(_) => Err(Error::ServeThreadPanic),
+            };
+            if result.is_ok() {
+                result = thread_result;
+            }
+        }
+        result?;
     }
 
     info!("Restore replay finished");
@@ -509,7 +602,10 @@ impl OnDemandSlot {
         )
         .map_err(Error::Mmap)?;
         let region = GuestRegionMmap::new(mmap, GuestAddress(gpa)).ok_or(Error::GuestRegion)?;
-        let disk = File::open(disk_path).map_err(Error::ReadFile)?;
+        let disk = File::open(disk_path).map_err(|e| Error::ReadFile {
+            path: disk_path.to_path_buf(),
+            source: e,
+        })?;
         Ok(Self { region, disk })
     }
 
@@ -526,7 +622,7 @@ fn serve_page_faults(stream: &mut UnixStream, slots: &[OnDemandSlot]) -> Result<
         let req = match Request::read_from(stream) {
             Ok(r) => r,
             Err(e) => {
-                info!("Serve loop: socket closed after {served} PageFault(s) ({e:?})");
+                info!("Serve loop: socket closed after {served} PageFault(s) ({e})");
                 return Ok(());
             }
         };
@@ -616,7 +712,10 @@ fn create_memfd_with_contents(
 ) -> Result<File> {
     // Size the memfd to cover the range CH maps at `file_offset`.
     let memfd = create_empty_memfd(file_offset + size, name)?;
-    let src = File::open(src_path).map_err(Error::ReadFile)?;
+    let src = File::open(src_path).map_err(|e| Error::ReadFile {
+        path: src_path.to_path_buf(),
+        source: e,
+    })?;
     // Copy sparsely so the memfd keeps the snapshot's holes.
     copy_region(&src, 0, &memfd, file_offset, size).map_err(Error::CopyMemory)?;
     Ok(memfd)
@@ -624,6 +723,8 @@ fn create_memfd_with_contents(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use clap::CommandFactory;
     use serde_json::json;
 
@@ -670,34 +771,35 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_guest_ram_mappings() {
+    fn test_parse_guest_ram_region_states() {
         let value = json!({
-            "guest_ram_mappings": [
+            "guest_ram_region_states": [
                 { "slot": 0, "gpa": 0u64, "size": 4096u64, "file_offset": 0u64, "virtio_mem": true },
                 { "slot": 1, "gpa": 0x4000u64, "size": 8192u64, "file_offset": 4096u64 },
             ]
         });
         assert_eq!(
-            parse_guest_ram_mappings(&value).unwrap(),
+            parse_guest_ram_region_states(&value).unwrap(),
             vec![(0, 0, 4096, 0), (1, 0x4000, 8192, 4096)]
         );
     }
 
     #[test]
-    fn test_parse_guest_ram_mappings_missing_array() {
+    fn test_parse_guest_ram_region_states_missing_array() {
         let value = json!({});
-        assert!(matches!(
-            parse_guest_ram_mappings(&value),
-            Err(Error::MissingField("guest_ram_mappings"))
-        ));
+        assert_matches!(
+            parse_guest_ram_region_states(&value),
+            Err(Error::MissingField("guest_ram_region_states"))
+        );
     }
 
     #[test]
-    fn test_parse_guest_ram_mappings_missing_field() {
-        let value = json!({ "guest_ram_mappings": [{ "slot": 0, "gpa": 0u64, "size": 4096u64 }] });
-        assert!(matches!(
-            parse_guest_ram_mappings(&value),
+    fn test_parse_guest_ram_region_states_missing_field() {
+        let value =
+            json!({ "guest_ram_region_states": [{ "slot": 0, "gpa": 0u64, "size": 4096u64 }] });
+        assert_matches!(
+            parse_guest_ram_region_states(&value),
             Err(Error::MissingField("file_offset"))
-        ));
+        );
     }
 }

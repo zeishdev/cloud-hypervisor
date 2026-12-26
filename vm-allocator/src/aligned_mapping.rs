@@ -4,10 +4,10 @@
 
 //! Helpers for `mmap()`
 
-use core::ffi::{c_int, c_void};
-use core::ptr::null_mut;
+use std::ffi::{c_int, c_void};
 use std::io::{self, Error, ErrorKind};
 use std::os::fd::{AsRawFd as _, BorrowedFd};
+use std::ptr::null_mut;
 
 use libc::size_t;
 use log::warn;
@@ -241,7 +241,7 @@ mod tests {
         len: size_t,
         alignment: usize,
     ) -> (usize, size_t) {
-        let reserve = len.checked_add(alignment).unwrap();
+        let reserve = len.strict_add(alignment);
         let aligned_addr = base_addr.next_multiple_of(alignment);
 
         tail_trim_range(base_addr, reserve, aligned_addr, len)

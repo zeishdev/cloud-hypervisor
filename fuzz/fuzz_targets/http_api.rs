@@ -17,7 +17,7 @@ use vmm::api::{
     ApiRequest, BalloonStatsResponse, RequestHandler, VmInfoResponse, VmReceiveMigrationData,
     VmSendMigrationData, VmmPingResponse,
 };
-use vmm::config::RestoreConfig;
+use vmm::config::{RestoreConfig, VmSnapshotConfig};
 use vmm::vm::{Error as VmError, VmState};
 use vmm::vm_config::*;
 use vmm::{EpollContext, EpollDispatch};
@@ -105,7 +105,7 @@ impl RequestHandler for StubApiRequestHandler {
         Ok(())
     }
 
-    fn vm_snapshot(&mut self, _: &str) -> Result<(), VmError> {
+    fn vm_snapshot(&mut self, _: &VmSnapshotConfig) -> Result<(), VmError> {
         Ok(())
     }
 
@@ -141,18 +141,18 @@ impl RequestHandler for StubApiRequestHandler {
                     #[cfg(target_arch = "x86_64")]
                     kvm_hint_realtime: false,
                     max_phys_bits: 46,
-                    affinity: None,
+                    affinity: Box::new([]),
                     features: CpuFeatures::default(),
                     profile: Default::default(),
                     #[cfg(target_arch = "x86_64")]
-                    cpuid_overrides: Vec::new(),
+                    cpuid_overrides: Box::new([]),
                     nested: true,
                     core_scheduling: CoreScheduling::default(),
                 },
                 memory: MemoryConfig {
                     size: 536_870_912,
                     mergeable: false,
-                    hotplug_method: HotplugMethod::Acpi,
+                    hotplug_method: HotplugMethod::default(),
                     hotplug_size: None,
                     hotplugged_size: None,
                     shared: false,
@@ -160,7 +160,7 @@ impl RequestHandler for StubApiRequestHandler {
                     hugepage_size: None,
                     prefault: false,
                     reserve: None,
-                    zones: None,
+                    zones: Box::new([]),
                     thp: true,
                 },
                 payload: Some(PayloadConfig {
@@ -171,17 +171,17 @@ impl RequestHandler for StubApiRequestHandler {
                     #[cfg(feature = "igvm")]
                     igvm: None,
                 }),
-                rate_limit_groups: None,
-                disks: None,
-                net: None,
+                rate_limit_groups: Box::new([]),
+                disks: vec![],
+                net: vec![],
                 rng: RngConfig {
                     src: PathBuf::from("/dev/urandom"),
                     pci_common: PciDeviceCommonConfig::default(),
                 },
                 balloon: None,
-                fs: None,
-                generic_vhost_user: None,
-                pmem: None,
+                fs: vec![],
+                generic_vhost_user: vec![],
+                pmem: vec![],
                 serial: SerialConfig {
                     output: ConsoleOutput::Tty,
                 },
@@ -191,23 +191,23 @@ impl RequestHandler for StubApiRequestHandler {
                 },
                 #[cfg(target_arch = "x86_64")]
                 debug_console: DebugConsoleConfig::default(),
-                devices: None,
-                user_devices: None,
-                vdpa: None,
+                devices: vec![],
+                user_devices: vec![],
+                vdpa: vec![],
                 vsock: None,
                 pvpanic: false,
                 #[cfg(feature = "pvmemcontrol")]
                 pvmemcontrol: None,
                 iommu: false,
-                numa: None,
+                numa: Box::new([]),
                 watchdog: false,
                 rtc: None,
                 gdb: false,
-                pci_segments: None,
+                pci_segments: Box::new([]),
                 platform: None,
                 tpm: None,
                 landlock_enable: false,
-                landlock_rules: None,
+                landlock_rules: Box::new([]),
                 #[cfg(feature = "ivshmem")]
                 ivshmem: None,
             }),
@@ -230,7 +230,7 @@ impl RequestHandler for StubApiRequestHandler {
             build_version: String::new(),
             version: String::new(),
             pid: 0,
-            features: Vec::new(),
+            features: Box::default(),
         }
     }
 

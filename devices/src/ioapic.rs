@@ -9,8 +9,8 @@
 // Implementation of an intel 82093AA Input/Output Advanced Programmable Interrupt Controller
 // See https://pdos.csail.mit.edu/6.828/2016/readings/ia32/ioapic.pdf for a specification.
 
-use std::result;
 use std::sync::{Arc, Barrier};
+use std::{io, result};
 
 use log::{debug, error, trace};
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,7 @@ impl BusDevice for Ioapic {
     }
 
     fn write(&mut self, _base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
-        let Ok(data) = <[u8; size_of::<u32>()]>::try_from(data) else {
+        let Some(&data) = data.as_array::<{ size_of::<u32>() }>() else {
             debug!("Invalid write size on IOAPIC: {}", data.len());
             return None;
         };
@@ -282,7 +282,7 @@ impl Ioapic {
                 // The entry must be updated through the interrupt source
                 // group.
                 if let Err(e) = self.update_entry(index, true) {
-                    error!("Failed updating IOAPIC entry: {e:?}");
+                    error!("Failed updating IOAPIC entry: {e}");
                 }
                 // Store the information this IRQ is now being used.
                 self.used_entries[index] = true;
@@ -430,7 +430,7 @@ impl InterruptController for Ioapic {
         Ok(())
     }
 
-    fn notifier(&self, irq: usize) -> Option<EventFd> {
+    fn notifier(&self, irq: usize) -> io::Result<Option<EventFd>> {
         self.interrupt_source_group.notifier(irq as InterruptIndex)
     }
 }

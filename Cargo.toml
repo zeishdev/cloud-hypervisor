@@ -8,6 +8,13 @@ lto = true
 opt-level = "s"
 strip = true
 
+# Optimize CPU-bound data path for speed.
+[profile.release.package.virtio-devices]
+opt-level = 3
+
+[profile.release.package.vm-memory]
+opt-level = 3
+
 [profile.profiling]
 debug = true
 inherits = "release"
@@ -33,6 +40,7 @@ default-members = [
   "serial_buffer",
   # "test_infra",
   "tracer",
+  "util",
   "vhost_user_block",
   "vhost_user_net",
   "virtio-devices",
@@ -59,6 +67,7 @@ members = [
   "serial_buffer",
   "test_infra",
   "tracer",
+  "util",
   "vhost_user_block",
   "vhost_user_net",
   "virtio-devices",
@@ -76,14 +85,14 @@ package.edition = "2024"
 # a.) A dependency requires it,
 # b.) If we want to use a new feature and that MSRV is at least 6 months old,
 # c.) There is a security issue that is addressed by the toolchain update.
-package.rust-version = "1.89.0"
+package.rust-version = "1.96.0"
 resolver = "3"
 
 [workspace.dependencies]
 # rust-vmm crates
 acpi_tables = "0.2.1"
 iommufd-bindings = "0.2.0"
-iommufd-ioctls = "0.4.0"
+iommufd-ioctls = "0.5.0"
 kvm-bindings = "0.14.2"
 kvm-ioctls = "0.25.1"
 linux-loader = { version = "0.14.0", default-features = false }
@@ -91,8 +100,8 @@ mshv-bindings = "0.7.1"
 mshv-ioctls = "0.7.1"
 seccompiler = "0.5.0"
 vfio-bindings = { version = "0.7.0", default-features = false }
-vfio-ioctls = { version = "0.10.0", default-features = false }
-vfio_user = { version = "0.1.7", default-features = false }
+vfio-ioctls = { version = "0.11.0", default-features = false }
+vfio_user = { version = "0.1.8", default-features = false }
 vhost = { version = "0.18.1", default-features = false }
 vhost-user-backend = { version = "0.24.1", default-features = false }
 virtio-bindings = "0.2.6"
@@ -107,15 +116,13 @@ igvm_defs = "0.5.0"
 
 # serde crates
 serde = { version = "1.0.228", default-features = false }
-serde_json = "1.0.150"
+serde_json = "1.0.157"
 serde_with = { version = "3.19.0", default-features = false }
 
 # other crates
-anyhow = { version = "1.0.102", default-features = false }
 base64 = { version = "0.23.0", default-features = false }
 bitfield-struct = "0.13.0"
 bitflags = "2.11.1"
-cfg-if = "1.0.4"
 clap = { version = "4.6.1", default-features = false }
 crc-any = { version = "3.0.0", default-features = false }
 dhat = "0.3.3"
@@ -123,7 +130,7 @@ dirs = "7.0.0"
 env_logger = { version = "0.11.10", default-features = false }
 epoll = "4.4.0"
 getrandom = { version = "0.4.3", features = ["std"] }
-jiff = { version = "0.2", default-features = false, features = [
+jiff = { version = "1.1.0", default-features = false, features = [
   "std",
   "tz-system",
   "tzdb-zoneinfo",

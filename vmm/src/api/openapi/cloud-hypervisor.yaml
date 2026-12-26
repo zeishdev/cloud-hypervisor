@@ -712,7 +712,7 @@ components:
             description: The virtio device type, such as block or net
         additionalProperties:
           type: integer
-          format: int64
+          format: uint64
 
     BalloonStatsResponse:
       required:
@@ -1068,7 +1068,7 @@ components:
     IommuType:
       description: Virtual IOMMU the device is attached to.
       type: string
-      enum: ["Off", "Virtio", "Smmuv3"]
+      enum: ["Off", "Virtio", "Smmuv3", "Smmuv3Cmdqv"]
       default: "Off"
 
     PlatformConfig:
@@ -1108,12 +1108,17 @@ components:
         sev_snp:
           type: boolean
           default: false
+          deprecated: true
+          description: Set vm_type to SevSnp to enable SEV-SNP.
         iommufd:
           type: boolean
-          default: false
+          default: true
         vfio_p2p_dma:
           type: boolean
           default: true
+        vm_type:
+          type: string
+          enum: ["Default", "SevSnp"]
 
     MemoryZoneConfig:
       required:
@@ -1155,6 +1160,13 @@ components:
         reserve:
           type: boolean
           description: Defaults to the value of hugepages.
+        snapshot_policy:
+          type: string
+          enum: ["Auto", "Skip"]
+          default: "Auto"
+          description: >-
+            Controls whether this memory zone is included in snapshots. Set to
+            "Skip" to omit the zone's contents from snapshot memory files.
 
     MemoryConfig:
       required:
@@ -1176,7 +1188,7 @@ components:
         hotplug_method:
           type: string
           enum: ["Acpi", "VirtioMem"]
-          default: "Acpi"
+          default: "VirtioMem"
           description: >-
             ACPI memory hotplug is deprecated and will be removed in a future
             release. Use VirtioMem instead.
@@ -1542,6 +1554,9 @@ components:
         discard_writes:
           type: boolean
           default: false
+        readonly:
+          type: boolean
+          default: false
         pci_segment:
           type: integer
           format: int16
@@ -1553,7 +1568,7 @@ components:
 
     ConsoleMode:
       type: string
-      enum: ["Off", "Pty", "Tty", "File", "Socket", "Tcp", "Null"]
+      enum: ["Off", "Pty", "Tty", "File", "Socket", "Tcp", "Tee", "Null"]
 
     TcpConsoleConfig:
       required:
@@ -1591,6 +1606,16 @@ components:
           allOf:
             - $ref: "#/components/schemas/TcpConsoleConfig"
           description: Required if `mode` is `Tcp`.
+        tee:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: "#/components/schemas/SerialConfig"
+          description: |
+            Required if `mode` is `Tee`. Holds two console outputs: the first
+            handles input and output (and cannot be `Off` or `Tee`) and the
+            second receives output only (currently `File`).
         mode:
           $ref: "#/components/schemas/ConsoleMode"
         iommu:
@@ -1621,6 +1646,16 @@ components:
           allOf:
             - $ref: "#/components/schemas/TcpConsoleConfig"
           description: Required if `mode` is `Tcp`.
+        tee:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: "#/components/schemas/SerialConfig"
+          description: |
+            Required if `mode` is `Tee`. Holds two console outputs: the first
+            handles input and output (and cannot be `Off` or `Tee`) and the
+            second receives output only (currently `File`).
         mode:
           $ref: "#/components/schemas/ConsoleMode"
 
@@ -1632,9 +1667,18 @@ components:
         file:
           type: string
           description: Required if `mode` is `File`.
+        tee:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: "#/components/schemas/SerialConfig"
+          description: |
+            Required if `mode` is `Tee`. The first output must be `File`, `Tty`
+            or `Null` and the second must be `File`.
         mode:
           type: string
-          enum: ["Off", "Tty", "File", "Null"]
+          enum: ["Off", "Tty", "File", "Tee", "Null"]
         iobase:
           type: integer
 
@@ -1843,6 +1887,13 @@ components:
       properties:
         destination_url:
           type: string
+        mode:
+          $ref: "#/components/schemas/SnapshotMode"
+
+    SnapshotMode:
+      type: string
+      enum: [Full, Delta]
+      default: Full
 
     VmCoredumpData:
       required:
@@ -1852,6 +1903,14 @@ components:
         destination_url:
           type: string
 
+    SnapshotClockMode:
+      type: string
+      enum: [Advance, Preserve]
+      default: Advance
+      description: >
+        Whether to advance the guest clock by elapsed wall time when supported
+        (Advance) or restore it without that adjustment (Preserve).
+
     MemoryRestoreMode:
       type: string
       enum: [Copy, OnDemand, OnDemandNoBackgroundFetchPages, CopyOnWrite]
@@ -1859,30 +1918,41 @@ components:
 
     ExternalFdTarget:
       oneOf:
-        - type: object
-          required:
-            - Net
-          properties:
-            Net:
-              type: object
-              required:
-                - id
-              properties:
-                id:
-                  type: string
-        - type: object
-          required:
-            - Vfio
-          properties:
-            Vfio:
-              type: object
-              required:
-                - id
-              properties:
-                id:
-                  type: string
-        - type: string
-          enum: [Iommu]
+        - $ref: "#/components/schemas/ExternalFdDeviceTarget"
+        - $ref: "#/components/schemas/ExternalFdVmTarget"
+
+    ExternalFdDeviceTarget:
+      oneOf:
+        - $ref: "#/components/schemas/ExternalFdNetTarget"
+        - $ref: "#/components/schemas/ExternalFdVfioTarget"
+
+    ExternalFdNetTarget:
+      type: object
+      required:
+        - Net
+      properties:
+        Net:
+          $ref: "#/components/schemas/ExternalFdDeviceId"
+
+    ExternalFdVfioTarget:
+      type: object
+      required:
+        - Vfio
+      properties:
+        Vfio:
+          $ref: "#/components/schemas/ExternalFdDeviceId"
+
+    ExternalFdDeviceId:
+      type: object
+      required:
+        - id
+      properties:
+        id:
+          type: string
+
+    ExternalFdVmTarget:
+      type: string
+      enum: [Iommu]
 
     RestoredNetConfig:
       type: object
@@ -1925,6 +1995,15 @@ components:
           type: boolean
         memory_restore_mode:
           $ref: "#/components/schemas/MemoryRestoreMode"
+        num_ondemand_handlers:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 128
+          description: >
+            How many pagefault handlers used for file on-demand restore.
+            Only valid with memory_restore_mode=OnDemand or
+            OnDemandNoBackgroundFetchPages, with the default to 1.
         net_fds:
           type: array
           deprecated: true
@@ -1947,6 +2026,8 @@ components:
             Deprecated: use external_fds with an Iommu target instead.
         resume:
           type: boolean
+        clock_restore_mode:
+          $ref: "#/components/schemas/SnapshotClockMode"
         zone_updates:
           type: array
           items:
@@ -1985,6 +2066,8 @@ components:
       properties:
         receiver_url:
           type: string
+        clock_restore_mode:
+          $ref: "#/components/schemas/SnapshotClockMode"
         vfio_fds:
           type: array
           deprecated: true

@@ -290,8 +290,8 @@ where
                     // We are not expecting any other errors when reading from the underlying
                     // stream. If any show up, we'll immediately kill this connection.
                     error!(
-                        "vsock: error reading from backing stream: lp={}, pp={}, err={:?}",
-                        self.local_port, self.peer_port, err
+                        "vsock: error reading from backing stream: lp={}, pp={}, err={err}",
+                        self.local_port, self.peer_port
                     );
                     pkt.set_op(uapi::VSOCK_OP_RST);
                     self.last_fwd_cnt_to_peer = self.fwd_cnt;
@@ -352,8 +352,8 @@ where
                     // If we can't write to the host stream, that's an unrecoverable error, so
                     // we'll terminate this connection.
                     warn!(
-                        "vsock: error writing to local stream (lp={}, pp={}): {:?}",
-                        self.local_port, self.peer_port, err
+                        "vsock: error writing to local stream (lp={}, pp={}): {err}",
+                        self.local_port, self.peer_port
                     );
                     self.kill();
                     return Ok(());
@@ -546,8 +546,8 @@ where
             }
             let flushed = self.stream.flush().unwrap_or_else(|err| {
                 warn!(
-                    "vsock: error flushing TX buf for (lp={}, pp={}): {:?}",
-                    self.local_port, self.peer_port, err
+                    "vsock: error flushing TX buf for (lp={}, pp={}): {err}",
+                    self.local_port, self.peer_port
                 );
                 match err {
                     Error::TxBufFlush(inner) if inner.kind() == ErrorKind::WouldBlock => {
@@ -711,7 +711,7 @@ where
         // memory
         if unsafe { libc::shutdown(self.stream.as_raw_fd(), libc::SHUT_WR) } != 0 {
             warn!(
-                "vsock: error shutting down host write side (lp={}, pp={}): {:?}",
+                "vsock: error shutting down host write side (lp={}, pp={}): {}",
                 self.local_port,
                 self.peer_port,
                 io::Error::last_os_error()
@@ -915,7 +915,7 @@ mod tests {
     // primitives. A single `VsockPacket` object will be enough for our testing needs. We'll be
     // using it for simulating both packet sends and packet receives. We need to keep the vsock
     // testing context alive, since `VsockPacket` is just a pointer-wrapper over some data that
-    // resides in guest memory. The vsock test context owns the `GuestMemory` object, so we'll make
+    // resides in guest memory. The vsock test context owns the guest memory, so we'll make
     // it a member here, in order to make sure that guest memory outlives our testing packet.  A
     // single `VsockConnection` object will also suffice for our testing needs. We'll be using a
     // specially crafted `Read + Write + AsRawFd` object as a backing stream, so that we can
@@ -937,10 +937,11 @@ mod tests {
             let stream = Box::new(StreamTransport::from(TestStream::new()));
             let mut pkt = VsockPacket::from_rx_virtq_head(
                 &mut handler_ctx.handler.queues[0]
-                    .iter(&vsock_test_ctx.mem)
+                    .iter(&*vsock_test_ctx.map)
                     .unwrap()
                     .next()
                     .unwrap(),
+                &handler_ctx.handler.mem,
                 None,
             )
             .unwrap();

@@ -7,20 +7,20 @@ version = "0.1.0"
 
 [dependencies]
 acpi_tables = { workspace = true }
-anyhow = { workspace = true, features = ["std"] }
 arch = { path = "../arch" }
 bitfield-struct = { workspace = true, optional = true }
 bitflags = { workspace = true }
 event_monitor = { path = "../event_monitor" }
 getrandom = { workspace = true }
 hypervisor = { path = "../hypervisor" }
+jiff = { workspace = true }
 libc = { workspace = true }
-linux-loader = { workspace = true, optional = true }
 log = { workspace = true }
 pci = { path = "../pci" }
 serde = { workspace = true, features = ["derive", "std"] }
 thiserror = { workspace = true }
 tpm = { path = "../tpm" }
+util = { path = "../util" }
 vm-allocator = { path = "../vm-allocator" }
 vm-device = { path = "../vm-device" }
 vm-memory = { workspace = true, features = [
@@ -30,7 +30,10 @@ vm-memory = { workspace = true, features = [
 ] }
 vm-migration = { path = "../vm-migration" }
 vmm-sys-util = { workspace = true }
-zerocopy = { workspace = true, features = ["alloc", "derive"], optional = true }
+zerocopy = { workspace = true, features = ["alloc", "derive"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+linux-loader = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 iommufd-bindings = { workspace = true }
@@ -38,7 +41,7 @@ iommufd-ioctls = { workspace = true }
 
 [features]
 default = []
-fw_cfg = ["arch/fw_cfg", "bitfield-struct", "linux-loader", "zerocopy"]
+fw_cfg = ["arch/fw_cfg", "bitfield-struct", "linux-loader"]
 ivshmem = []
 kvm = ["arch/kvm"]
 pvmemcontrol = []

@@ -16,7 +16,7 @@ use seccompiler::SeccompAction;
 use virtio_devices::{Endpoint, VirtioDevice, VirtioInterrupt, VirtioInterruptType};
 use virtio_queue::{Queue, QueueT};
 use vm_allocator::GuestMemory;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryAtomic};
+use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend};
 use vm_migration::{Pausable, Snapshot, Snapshottable};
 use vm_virtio::{AccessPlatform, AccessType};
 use vmm_sys_util::eventfd::{EventFd, EFD_NONBLOCK};
@@ -112,6 +112,7 @@ fn run_console_case(bytes: &[u8], cursor_offset: usize, mode: u8) -> Result<(), 
     let (mut console, _) = virtio_devices::Console::new(
         "fuzzer_console".to_owned(),
         endpoint.endpoint.clone(),
+        None,
         resize_rx,
         access_platform_enabled,
         SeccompAction::Allow,
@@ -156,6 +157,7 @@ fn run_console_case(bytes: &[u8], cursor_offset: usize, mode: u8) -> Result<(), 
             let (mut restored_console, _) = virtio_devices::Console::new(
                 "fuzzer_console_restored".to_owned(),
                 endpoint.endpoint.clone(),
+                None,
                 restored_resize_rx,
                 access_platform_enabled,
                 SeccompAction::Allow,
@@ -180,7 +182,7 @@ fn run_console_case(bytes: &[u8], cursor_offset: usize, mode: u8) -> Result<(), 
         _ => 0,
     };
     let mut queues = setup_virt_queues(&mut cursor, BASE_VIRT_QUEUE_ADDR, bad_used_ring_mask);
-    let mem = GuestMemory::from_ranges(&[
+    let guest_memory = GuestMemory::from_ranges(&[
         (GuestAddress(0), MEM_SIZE),
         (GuestAddress(BASE_VIRT_QUEUE_ADDR), QUEUE_REGION_SIZE),
     ])
@@ -193,7 +195,7 @@ fn run_console_case(bytes: &[u8], cursor_offset: usize, mode: u8) -> Result<(), 
             InputDescriptorMode::Fuzz
         };
         if !populate_queue_memory(
-            &mem,
+            &*guest_memory.memory(),
             queue_index,
             queue,
             queue_index == 0,
@@ -203,8 +205,6 @@ fn run_console_case(bytes: &[u8], cursor_offset: usize, mode: u8) -> Result<(), 
             return Err(());
         }
     }
-
-    let guest_memory = GuestMemoryAtomic::new(mem);
 
     let input_queue = queues.remove(0);
     let input_evt = EventFd::new(0).map_err(|_| ())?;
@@ -251,6 +251,7 @@ fn run_console_case(bytes: &[u8], cursor_offset: usize, mode: u8) -> Result<(), 
             interrupt_cb: interrupt,
             queues: vec![(0, input_queue, input_evt), (1, output_queue, output_evt)],
             device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            restoring: false,
         })
         .is_err()
     {
@@ -297,6 +298,7 @@ fn exercise_queue_event_read_error(
         "fuzzer_console_bad_queue_evt".to_owned(),
         Endpoint::Null,
         None,
+        None,
         false,
         SeccompAction::Allow,
         EventFd::new(EFD_NONBLOCK).map_err(|_| ())?,
@@ -312,7 +314,7 @@ fn exercise_queue_event_read_error(
     .map_err(|_| ())?;
     for (queue_index, queue) in queues.iter_mut().enumerate() {
         if !populate_queue_memory(
-            &mem,
+            &*mem.memory(),
             queue_index,
             queue,
             queue_index == 0,
@@ -338,13 +340,14 @@ fn exercise_queue_event_read_error(
 
     if console
         .activate(virtio_devices::ActivationContext {
-            mem: GuestMemoryAtomic::new(mem),
+            mem,
             interrupt_cb: Arc::new(FuzzVirtioInterrupt {
                 fail_config: false,
                 fail_queue: false,
             }),
             queues: vec![(0, input_queue, input_evt), (1, output_queue, output_evt)],
             device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            restoring: false,
         })
         .is_err()
     {
@@ -364,15 +367,14 @@ fn exercise_activation_failure(
         "fuzzer_console_bad_activate".to_owned(),
         endpoint,
         None,
+        None,
         access_platform_enabled,
         SeccompAction::Allow,
         EventFd::new(EFD_NONBLOCK).map_err(|_| ())?,
         None,
     )
     .map_err(|_| ())?;
-    let mem = GuestMemoryAtomic::new(
-        GuestMemory::from_ranges(&[(GuestAddress(0), MEM_SIZE)]).map_err(|_| ())?,
-    );
+    let mem = GuestMemory::from_ranges(&[(GuestAddress(0), MEM_SIZE)]).map_err(|_| ())?;
 
     let _ = console.activate(virtio_devices::ActivationContext {
         mem,
@@ -382,6 +384,7 @@ fn exercise_activation_failure(
         }),
         queues: Vec::new(),
         device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        restoring: false,
     });
 
     Ok(())
@@ -400,6 +403,7 @@ fn exercise_restored_input_queue(
         "fuzzer_console_restored_input".to_owned(),
         endpoint,
         None,
+        None,
         access_platform_enabled,
         SeccompAction::Allow,
         EventFd::new(EFD_NONBLOCK).map_err(|_| ())?,
@@ -412,14 +416,14 @@ fn exercise_restored_input_queue(
 
     let bad_used_ring_mask = if bad_used_ring { 1 } else { 0 };
     let mut queues = setup_virt_queues(cursor, BASE_VIRT_QUEUE_ADDR, bad_used_ring_mask);
-    let mem = GuestMemory::from_ranges(&[
+    let guest_memory = GuestMemory::from_ranges(&[
         (GuestAddress(0), MEM_SIZE),
         (GuestAddress(BASE_VIRT_QUEUE_ADDR), QUEUE_REGION_SIZE),
     ])
     .map_err(|_| ())?;
     for (queue_index, queue) in queues.iter_mut().enumerate() {
         if !populate_queue_memory(
-            &mem,
+            &*guest_memory.memory(),
             queue_index,
             queue,
             queue_index == 0,
@@ -430,7 +434,6 @@ fn exercise_restored_input_queue(
         }
     }
 
-    let guest_memory = GuestMemoryAtomic::new(mem);
     let input_queue = queues.remove(0);
     let input_evt = EventFd::new(0).map_err(|_| ())?;
     let input_queue_evt = dup_eventfd(&input_evt).map_err(|_| ())?;
@@ -447,6 +450,7 @@ fn exercise_restored_input_queue(
             }),
             queues: vec![(0, input_queue, input_evt), (1, output_queue, output_evt)],
             device_status: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            restoring: false,
         })
         .is_err()
     {
@@ -496,15 +500,6 @@ impl VirtioInterrupt for FuzzVirtioInterrupt {
             _ => {}
         }
         Ok(())
-    }
-
-    fn set_notifier(
-        &self,
-        _interrupt: u32,
-        _eventfd: Option<EventFd>,
-        _vm: &dyn hypervisor::Vm,
-    ) -> std::io::Result<()> {
-        unimplemented!()
     }
 }
 
@@ -625,8 +620,8 @@ fn setup_virt_queues(
     queues
 }
 
-fn populate_queue_memory(
-    mem: &GuestMemory,
+fn populate_queue_memory<M: GuestMemoryBackend>(
+    mem: &M,
     queue_index: usize,
     queue: &mut Queue,
     is_input: bool,
@@ -736,13 +731,13 @@ fn populate_queue_memory(
     true
 }
 
-fn write_u16(mem: &GuestMemory, addr: u64, value: u16) -> bool {
+fn write_u16<M: GuestMemoryBackend>(mem: &M, addr: u64, value: u16) -> bool {
     mem.write_slice(&value.to_le_bytes(), GuestAddress(addr))
         .is_ok()
 }
 
-fn write_desc(
-    mem: &GuestMemory,
+fn write_desc<M: GuestMemoryBackend>(
+    mem: &M,
     table_addr: u64,
     index: u16,
     addr: u64,

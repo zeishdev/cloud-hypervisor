@@ -81,7 +81,6 @@ impl AsyncIo for QcowSync {
                 op.offset() as u64,
                 &op,
                 &self.metadata,
-                &self.data_file,
                 &self.backing_file,
                 self.cluster_size,
             )?;
@@ -143,7 +142,7 @@ mod tests {
     use std::os::unix::fs::FileExt;
     use std::path::Path;
     use std::sync::Arc;
-    use std::{env, thread};
+    use std::{assert_matches, env, thread};
 
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
     use vmm_sys_util::tempdir::TempDir;
@@ -1026,7 +1025,7 @@ mod tests {
 
         let err = QcowDisk::new(File::open(&overlay_path).unwrap(), false, true, true, false)
             .unwrap_err();
-        assert!(matches!(err.kind(), BlockErrorKind::Io));
+        assert_matches!(err.kind(), BlockErrorKind::Io);
 
         let expected_path = test_dir
             .as_path()
@@ -1109,7 +1108,7 @@ mod tests {
 
         let overlay_file = overlay_temp.into_file();
         let err = QcowDisk::new(overlay_file, false, true, true, false).unwrap_err();
-        assert!(matches!(err.kind(), BlockErrorKind::Io));
+        assert_matches!(err.kind(), BlockErrorKind::Io);
 
         match err.downcast_ref::<QcowError>() {
             Some(QcowError::BackingFileIo(path, _)) => assert_eq!(path, "missing.raw"),
@@ -1969,21 +1968,14 @@ mod tests {
         let (temp, disk) = create_disk_with_data(4 * CLUSTER_SIZE, &data, 0, true, false);
         drop(disk);
 
-        let raw = AlignedFile::new(temp.as_file().try_clone().unwrap(), false);
+        // Open read-only so the partial-cluster zeroing write fails on the
+        // host fd after mapping the already-allocated cluster.
+        let read_only = File::open(temp.as_path()).unwrap();
+        let raw = AlignedFile::new(read_only, false);
         let (inner, backing, sparse) = super::super::parser::parse_qcow(raw, 0, true).unwrap();
         assert!(backing.is_none());
-        let refcount_bits = 1u64 << inner.header.refcount_order;
+        let data_file = inner.raw_file.clone();
         let metadata = Arc::new(QcowMetadata::new(inner));
-
-        // Metadata remains writable, but use a read-only per-queue data fd so
-        // the partial-cluster WriteZeroes action deterministically fails.
-        let read_only = File::open(temp.as_path()).unwrap();
-        let data_file = QcowRawFile::from(
-            AlignedFile::new(read_only, false),
-            CLUSTER_SIZE,
-            refcount_bits,
-        )
-        .unwrap();
         let mut aio = QcowSync::new(Arc::clone(&metadata), data_file, None, sparse);
 
         aio.write_zeroes(4096, 4096, 901).unwrap();
@@ -2253,16 +2245,11 @@ mod tests {
             .deallocate_bytes(0, CLUSTER_SIZE as usize, true, false, None)
             .unwrap();
         assert_eq!(actions.len(), 1);
-        let stale_punch_offset = match actions[0] {
-            DeallocAction::PunchHole {
-                host_offset,
-                length,
-            } => {
-                assert_eq!(length, CLUSTER_SIZE);
-                host_offset
-            }
-            _ => panic!("expected one full-cluster PunchHole"),
-        };
+        let DeallocAction::PunchHole {
+            host_offset: stale_punch_offset,
+            length,
+        } = actions[0];
+        assert_eq!(length, CLUSTER_SIZE);
 
         // Queue B: guest FLUSH must not publish the pending-punch cluster.
         metadata.flush().unwrap();

@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 //
 
+use std::any::type_name;
 use std::collections::BTreeMap;
+use std::error::Error as StdError;
 use std::{io, result};
 
-use anyhow::anyhow;
 pub use context::{
     CompletedMigrationContext, DowntimeContext, MemoryMigrationContext, MigrationContextError,
     OngoingMigrationContext,
@@ -53,32 +54,52 @@ pub enum UffdError {
     #[error("Failed to spawn handler thread")]
     SpawnThread(#[source] io::Error),
 
-    #[error("Handler terminated before startup completed")]
-    HandlerStartup,
+    #[error("Handler {index} terminated before startup completed")]
+    HandlerStartup { index: usize },
 
     #[error("Handler failed after startup")]
     HandlerFailed(#[source] io::Error),
 }
 
 #[derive(Error, Debug)]
+enum SnapshotDataError {
+    #[error("Error deserialising the {type_name} state")]
+    Deserialize {
+        /// See [`std::any::type_name()`].
+        type_name: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("Error serialising")]
+    Serialize(#[source] serde_json::Error),
+
+    #[error("Missing snapshot data for the {type_name} state")]
+    Missing {
+        /// See [`std::any::type_name()`].
+        type_name: &'static str,
+    },
+}
+
+#[derive(Error, Debug)]
 pub enum MigratableError {
     #[error("Failed to pause migratable component")]
-    Pause(#[source] anyhow::Error),
+    Pause(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Failed to resume migratable component")]
-    Resume(#[source] anyhow::Error),
+    Resume(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Failed to snapshot migratable component")]
-    Snapshot(#[source] anyhow::Error),
+    Snapshot(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Failed to restore migratable component")]
-    Restore(#[source] anyhow::Error),
+    Restore(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Failed to send migratable component snapshot")]
-    MigrateSend(#[source] anyhow::Error),
+    MigrateSend(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Failed to receive migratable component snapshot")]
-    MigrateReceive(#[source] anyhow::Error),
+    MigrateReceive(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("On-demand restore failed")]
     OnDemandRestore(#[source] UffdError),
@@ -86,38 +107,101 @@ pub enum MigratableError {
     #[error("Socket error")]
     MigrateSocket(#[source] io::Error),
 
-    #[error("Failed to start migration for migratable component")]
-    StartDirtyLog(#[source] anyhow::Error),
+    #[error("Failed to start dirty logging for migratable component")]
+    StartDirtyLog(#[source] Box<dyn StdError + Send + Sync>),
 
-    #[error("Failed to stop migration for migratable component")]
-    StopDirtyLog(#[source] anyhow::Error),
+    #[error("Failed to stop dirty logging for migratable component")]
+    StopDirtyLog(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Failed to retrieve dirty ranges for migratable component")]
-    DirtyLog(#[source] anyhow::Error),
+    DirtyLog(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Failed to start migration for migratable component")]
-    StartMigration(#[source] anyhow::Error),
+    StartMigration(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Failed to abort migration for migratable component")]
-    AbortMigration(#[source] anyhow::Error),
+    AbortMigration(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Failed to complete migration for migratable component")]
-    CompleteMigration(#[source] anyhow::Error),
+    CompleteMigration(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Migration was cancelled")]
     Cancelled,
 
     #[error("Failed to release a disk lock")]
-    UnlockError(#[source] anyhow::Error),
+    UnlockError(#[source] Box<dyn StdError + Send + Sync>),
 
     #[error("Lifecycle operation skipped for disconnected component {0}")]
     DeviceDisconnected(String),
+
+    #[error("Failed to pause migratable component {id:?}")]
+    PauseComponent {
+        id: String,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    #[error("Failed to resume migratable component {id:?}")]
+    ResumeComponent {
+        id: String,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    #[error("Failed to snapshot migratable component {id:?}")]
+    SnapshotComponent {
+        id: String,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    #[error("Failed to start dirty logging for migratable component {id:?}")]
+    StartDirtyLogComponent {
+        id: String,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    #[error("Failed to stop dirty logging for migratable component {id:?}")]
+    StopDirtyLogComponent {
+        id: String,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    #[error("Failed to retrieve dirty ranges for migratable component {id:?}")]
+    DirtyLogComponent {
+        id: String,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    #[error("Failed to start migration for migratable component {id:?}")]
+    StartMigrationComponent {
+        id: String,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    #[error("Failed to abort migration for migratable component {id:?}")]
+    AbortMigrationComponent {
+        id: String,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
+    #[error("Failed to complete migration for migratable component {id:?}")]
+    CompleteMigrationComponent {
+        id: String,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
 
     #[error("Error setting up a TLS-encrypted connection")]
     Tls(#[source] tls::TlsError),
 
     #[error("The request conflicts with current state")]
-    Conflict(#[source] anyhow::Error),
+    Conflict(#[source] Box<dyn StdError + Send + Sync>),
 }
 
 /// A Pausable component can be paused and resumed.
@@ -151,7 +235,11 @@ impl SnapshotData {
         T: Deserialize<'a>,
     {
         serde_json::from_str(&self.state)
-            .map_err(|e| MigratableError::Restore(anyhow!("Error deserialising: {e}")))
+            .map_err(|source| SnapshotDataError::Deserialize {
+                type_name: type_name::<T>(),
+                source,
+            })
+            .map_err(|e| MigratableError::Restore(e.into()))
     }
 
     /// Create from state that can be serialized
@@ -160,7 +248,8 @@ impl SnapshotData {
         T: Serialize,
     {
         let state = serde_json::to_string(state)
-            .map_err(|e| MigratableError::Snapshot(anyhow!("Error serialising: {e}")))?;
+            .map_err(SnapshotDataError::Serialize)
+            .map_err(|e| MigratableError::Snapshot(e.into()))?;
 
         Ok(SnapshotData { state })
     }
@@ -217,7 +306,10 @@ impl Snapshot {
     {
         self.snapshot_data
             .as_ref()
-            .ok_or_else(|| MigratableError::Restore(anyhow!("Missing snapshot data")))?
+            .ok_or_else(|| SnapshotDataError::Missing {
+                type_name: type_name::<T>(),
+            })
+            .map_err(|e| MigratableError::Restore(e.into()))?
             .to_state()
     }
 }

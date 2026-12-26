@@ -12,10 +12,13 @@ use thiserror::Error as ThisError;
 use vm_allocator::GuestMemory;
 use vm_device::BusDevice;
 use vm_device::interrupt::InterruptSourceGroup;
-use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryError};
+use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryError};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 
 use crate::iommu::{Error as IommuError, HwInfo, Invalidation, PhysicalIommu, TableEntry};
+use crate::tegra241_cmdqv::{
+    TEGRA241_CMDQV_MMIO_SIZE, Tegra241Cmdqv, VINTF0_LVCMDQ_ERR_MAP_ENTRIES,
+};
 use crate::{read_le_u32, read_le_u64, write_le_u32, write_le_u64};
 
 // All constants below are based on the reference specification that
@@ -23,6 +26,8 @@ use crate::{read_le_u32, read_le_u64, write_le_u32, write_le_u64};
 pub const SMMU_V3_MMIO_SIZE: u64 = 0x2_0000;
 // Registers are exposed through two 64KiB pages.
 pub const SMMU_V3_MMIO_PAGE_SIZE: u64 = 0x1_0000;
+pub(crate) const SMMU_V3_CMDQV_OFFSET: u64 = SMMU_V3_MMIO_SIZE;
+pub const SMMU_V3_WITH_CMDQV_MMIO_SIZE: u64 = SMMU_V3_CMDQV_OFFSET + TEGRA241_CMDQV_MMIO_SIZE;
 
 const CMDQ_ENTRY_SIZE: u64 = 16;
 
@@ -97,11 +102,13 @@ const IDR1_SIDSIZE: u32 = 16;
 const IDR1_SIDSIZE_MASK: u32 = 0x3f;
 const IDR1_SSIDSIZE_SHIFT: u32 = 6;
 const IDR1_SSIDSIZE_MASK: u32 = 0x1f << IDR1_SSIDSIZE_SHIFT;
-const IDR1_CMDQS: u32 = Q_MAX_LOG2SIZE << 21;
+const IDR1_CMDQS_SHIFT: u32 = 21;
+const IDR1_CMDQS_MASK: u32 = 0x1f << IDR1_CMDQS_SHIFT;
+const IDR1_CMDQS: u32 = Q_MAX_LOG2SIZE << IDR1_CMDQS_SHIFT;
 const IDR1_EVENTQS: u32 = Q_MAX_LOG2SIZE << 16;
 // Emulation model supported features
 //   SIDSIZE: StreamIDs are 16 bits.
-//   CMDQS:   Command queue holds Q_MAX_LOG2SIZE entries.
+//   CMDQS:   Command queue holds at most Q_MAX_LOG2SIZE entries.
 //   EVENTQS: Event queue holds Q_MAX_LOG2SIZE entries.
 const IDR1_MODEL_FEATURES: u32 = IDR1_SIDSIZE | IDR1_CMDQS | IDR1_EVENTQS;
 
@@ -113,12 +120,15 @@ const IDR3_BBML_MASK: u32 = 0b11 << 11;
 const IDR3_HOST_FEATURES_MASK: u32 = IDR3_RIL | IDR3_BBML_MASK;
 
 // IDR5 fields
+//   VAX: virtual address extend
 const IDR5_OAS_MASK: u32 = 0b111;
 const IDR5_OAS_48BIT: u32 = 0b101;
 const IDR5_GRAN4K: u32 = 1 << 4;
 const IDR5_GRAN16K: u32 = 1 << 5;
 const IDR5_GRAN64K: u32 = 1 << 6;
 const IDR5_GRAN_MASK: u32 = IDR5_GRAN4K | IDR5_GRAN16K | IDR5_GRAN64K;
+const IDR5_VAX_MASK: u32 = 0b11 << 10;
+const IDR5_VAX_52BIT: u32 = 0b01 << 10;
 const IDR5_MODEL_FEATURES: u32 = 0;
 
 // CR0 fields
@@ -278,6 +288,8 @@ pub enum Error {
     AccessWidth(usize),
     #[error("Unknown register offset {0:#x}")]
     UnknownOffset(u64),
+    #[error("SMMUv3 with a Tegra241 CMDQV does not support snapshot")]
+    SnapshotWithCmdqv,
 }
 
 impl Error {
@@ -308,12 +320,12 @@ struct QueueLayout {
 }
 
 impl QueueLayout {
-    fn new(base: u64) -> Self {
+    fn new(base: u64, max_log2size: u32) -> Self {
         let log2size = (base & Q_BASE_LOG2SIZE_MASK) as u32;
 
         QueueLayout {
             base: base & Q_BASE_ADDR_MASK,
-            log2size: log2size.min(Q_MAX_LOG2SIZE),
+            log2size: log2size.min(max_log2size),
         }
     }
 
@@ -359,6 +371,13 @@ pub struct Smmuv3Interrupts {
     pub event: Arc<dyn InterruptSourceGroup>,
     pub gerror: Arc<dyn InterruptSourceGroup>,
     pub sync: Arc<dyn InterruptSourceGroup>,
+    pub cmdqv_error: Option<Arc<dyn InterruptSourceGroup>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HostEvent {
+    Smmuv3(Option<EventRecord>),
+    Tegra241Cmdqv(Option<[u64; VINTF0_LVCMDQ_ERR_MAP_ENTRIES]>),
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -420,18 +439,21 @@ pub struct Smmuv3 {
     stream_ids: BTreeSet<u32>,
     restored: bool,
 
-    mem: GuestMemoryAtomic<GuestMemory>,
+    mem: GuestMemory,
     interrupts: Smmuv3Interrupts,
     backend: Arc<dyn PhysicalIommu>,
+
+    cmdqv: Option<Tegra241Cmdqv>,
 }
 
 impl Smmuv3 {
     pub fn new(
         id: String,
-        mem: GuestMemoryAtomic<GuestMemory>,
+        mem: GuestMemory,
         interrupts: Smmuv3Interrupts,
         backend: Arc<dyn PhysicalIommu>,
         state: Option<Smmuv3State>,
+        cmdqv: Option<Tegra241Cmdqv>,
     ) -> Self {
         let restored = state.is_some();
         let state = state.unwrap_or(Smmuv3State {
@@ -470,6 +492,7 @@ impl Smmuv3 {
             mem,
             interrupts,
             backend,
+            cmdqv,
         }
     }
 
@@ -505,7 +528,7 @@ impl Smmuv3 {
     }
 
     /// Refine ID registers exposed to the guest based on host information
-    pub fn initialize(&mut self) -> Result<(), Error> {
+    pub fn initialize(&mut self, host_page_size: u64) -> Result<(), Error> {
         if self.restored {
             return Ok(());
         }
@@ -517,7 +540,25 @@ impl Smmuv3 {
             return Err(Error::BackendHwInfoMismatch);
         };
 
-        self.set_host_id_regs(&idr, ats_supported)
+        self.set_host_id_regs(&idr, ats_supported)?;
+
+        let page_log2size = (host_page_size / CMDQ_ENTRY_SIZE)
+            .checked_ilog2()
+            .unwrap_or(0);
+        let host_log2size = (idr[1] & IDR1_CMDQS_MASK) >> IDR1_CMDQS_SHIFT;
+        let max_log2size = self
+            .max_cmdq_log2size()
+            .min(host_log2size)
+            .min(page_log2size);
+        self.idr1 = (self.idr1 & !IDR1_CMDQS_MASK) | (max_log2size << IDR1_CMDQS_SHIFT);
+
+        // A guest sizes its VCMDQs from CMDQS too.
+        let max_queue_size = CMDQ_ENTRY_SIZE << self.max_cmdq_log2size();
+        if let Some(cmdqv) = self.cmdqv.as_mut() {
+            cmdqv.set_max_queue_size(max_queue_size);
+        }
+
+        Ok(())
     }
 
     fn set_host_id_regs(&mut self, idr: &[u32; 6], ats_supported: bool) -> Result<(), Error> {
@@ -537,9 +578,18 @@ impl Smmuv3 {
         if granules == 0 {
             return Err(Error::MissingHostGranules);
         }
-        self.idr5 = oas | granules;
+        let vax = if h5 & IDR5_VAX_MASK >= IDR5_VAX_52BIT && granules & IDR5_GRAN64K != 0 {
+            IDR5_VAX_52BIT
+        } else {
+            0
+        };
+        self.idr5 = oas | granules | vax;
 
         Ok(())
+    }
+
+    fn max_cmdq_log2size(&self) -> u32 {
+        (self.idr1 & IDR1_CMDQS_MASK) >> IDR1_CMDQS_SHIFT
     }
 
     fn read_reg(&self, offset: u64, len: usize) -> Result<u64, Error> {
@@ -685,7 +735,7 @@ impl Smmuv3 {
             return Ok(());
         }
 
-        let queue = QueueLayout::new(self.cmdq_base);
+        let queue = QueueLayout::new(self.cmdq_base, self.max_cmdq_log2size());
 
         let mem = self.mem.clone();
         let guard = mem.memory();
@@ -817,7 +867,13 @@ impl Smmuv3 {
             .map_err(|e| Error::BackendStream(sid, e));
         }
 
-        match self.fetch_ste(sid)? {
+        let ste = self.fetch_ste(sid).inspect_err(|_| {
+            if let Err(err) = self.backend.set_blocking(sid) {
+                warn!("SMMUv3 failed to block SID {sid:#x}: {err}");
+            }
+        })?;
+
+        match ste {
             Some(SteConfig {
                 config: STE_CONFIG_BYPASS,
                 ..
@@ -834,11 +890,15 @@ impl Smmuv3 {
     }
 
     fn configure_all_streams(&mut self) -> Result<(), Error> {
+        let mut result = Ok(());
         for sid in self.stream_ids.clone() {
-            self.configure_stream(sid)?;
+            let r = self.configure_stream(sid);
+            if result.is_ok() {
+                result = r;
+            }
         }
 
-        Ok(())
+        result
     }
 
     fn dispatch_command(&mut self, cmd: &Command) -> Result<(), Error> {
@@ -911,8 +971,33 @@ impl Smmuv3 {
         }
     }
 
+    pub(crate) fn report_host_event(&mut self, lost: bool, event: HostEvent) {
+        match event {
+            HostEvent::Smmuv3(record) => {
+                if lost {
+                    self.set_event_overflow();
+                }
+                if let Some(record) = record
+                    && let Err(e) = self.push_event(&record)
+                {
+                    warn!("SMMUv3 failed to push a guest event: {e}");
+                }
+            }
+            HostEvent::Tegra241Cmdqv(lvcmdq_err_map) => {
+                let Some(cmdqv) = &mut self.cmdqv else {
+                    return;
+                };
+                if lost {
+                    cmdqv.report_vcmdq_errors([u64::MAX; VINTF0_LVCMDQ_ERR_MAP_ENTRIES]);
+                } else if let Some(lvcmdq_err_map) = lvcmdq_err_map {
+                    cmdqv.report_vcmdq_errors(lvcmdq_err_map);
+                }
+            }
+        }
+    }
+
     /// Signal an overflow on the EVENTQ
-    pub fn set_event_overflow(&mut self) {
+    fn set_event_overflow(&mut self) {
         let acknowledged = (self.eventq_prod & EVENTQ_PROD_OVFLG != 0)
             == (self.eventq_cons & EVENTQ_CONS_OVACKFLG != 0);
 
@@ -924,7 +1009,7 @@ impl Smmuv3 {
     }
 
     /// Push an event to the EVENTQ
-    pub fn push_event(&mut self, record: &EventRecord) -> Result<(), Error> {
+    fn push_event(&mut self, record: &EventRecord) -> Result<(), Error> {
         if self.cr0 & CR0_EVENTQEN == 0 {
             return Err(Error::EventQueueDisabled);
         }
@@ -933,7 +1018,7 @@ impl Smmuv3 {
             return Err(Error::EventQueueAbortPending);
         }
 
-        let queue = QueueLayout::new(self.eventq_base);
+        let queue = QueueLayout::new(self.eventq_base, Q_MAX_LOG2SIZE);
 
         if queue.is_full(self.eventq_prod, self.eventq_cons) {
             self.set_event_overflow();
@@ -965,13 +1050,18 @@ impl Smmuv3 {
 
 impl BusDevice for Smmuv3 {
     fn read(&mut self, _base: u64, offset: u64, data: &mut [u8]) {
-        match self.read_reg(offset, data.len()) {
+        let result = if let Some(cmdqv) = self.cmdqv.as_ref()
+            && offset >= SMMU_V3_CMDQV_OFFSET
+        {
+            cmdqv.read_reg(offset - SMMU_V3_CMDQV_OFFSET, data.len())
+        } else {
+            self.read_reg(offset, data.len())
+        };
+
+        match result {
             Ok(val) if data.len() == 8 => write_le_u64(data, val),
             Ok(val) => write_le_u32(data, val as u32),
-            Err(e) => {
-                debug!("SMMUv3 read at {offset:#x}: {e}");
-                data.fill(0);
-            }
+            Err(e) => debug!("SMMUv3 read at {offset:#x}: {e}"),
         }
     }
 
@@ -982,7 +1072,15 @@ impl BusDevice for Smmuv3 {
             _ => 0,
         };
 
-        if let Err(e) = self.write_reg(offset, val, data.len()) {
+        let result = if let Some(cmdqv) = self.cmdqv.as_mut()
+            && offset >= SMMU_V3_CMDQV_OFFSET
+        {
+            cmdqv.write_reg(offset - SMMU_V3_CMDQV_OFFSET, val, data.len())
+        } else {
+            self.write_reg(offset, val, data.len())
+        };
+
+        if let Err(e) = result {
             debug!("SMMUv3 write at {offset:#x}: {e}");
         }
 
@@ -998,6 +1096,10 @@ impl Snapshottable for Smmuv3 {
     }
 
     fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
+        if self.cmdqv.is_some() {
+            return Err(MigratableError::Snapshot(Error::SnapshotWithCmdqv.into()));
+        }
+
         Snapshot::new_from_state(&self.state())
     }
 }
@@ -1007,15 +1109,19 @@ impl Migratable for Smmuv3 {}
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{assert_matches, io};
 
+    use vm_allocator::GuestMemory;
     use vm_device::interrupt::{InterruptIndex, InterruptSourceConfig};
     use vmm_sys_util::eventfd::EventFd;
 
     use super::*;
     use crate::iommu::Error as IommuError;
+    use crate::tegra241_cmdqv::HostCmdqvInfo;
+
+    const UNBOUNDED_QUEUE_SIZE: u64 = CMDQ_ENTRY_SIZE << Q_MAX_LOG2SIZE;
 
     struct NoopInterrupts;
 
@@ -1024,8 +1130,8 @@ mod tests {
             Ok(())
         }
 
-        fn notifier(&self, _index: InterruptIndex) -> Option<EventFd> {
-            None
+        fn notifier(&self, _index: InterruptIndex) -> io::Result<Option<EventFd>> {
+            Ok(None)
         }
 
         fn update(
@@ -1074,10 +1180,42 @@ mod tests {
         }
     }
 
-    fn test_smmuv3() -> Smmuv3 {
-        let mem = GuestMemoryAtomic::new(
-            GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap(),
+    fn smmuv3_with_cmdqv(cmdqv_error: Arc<dyn InterruptSourceGroup>) -> Smmuv3 {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
+        let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
+        let cmdqv = Tegra241Cmdqv::new(
+            Arc::new(NoopBackend),
+            Arc::clone(&cmdqv_error),
+            // 2 VCMDQs, 16 SIDs
+            HostCmdqvInfo {
+                num_vcmdqs_log2: 1,
+                num_sids_log2: 4,
+            },
         );
+
+        Smmuv3::new(
+            "smmuv3".to_string(),
+            mem,
+            Smmuv3Interrupts {
+                event: group(),
+                gerror: group(),
+                sync: group(),
+                cmdqv_error: Some(cmdqv_error),
+            },
+            Arc::new(NoopBackend),
+            None,
+            Some(cmdqv),
+        )
+    }
+
+    fn read_u32(smmuv3: &mut Smmuv3, offset: u64) -> u32 {
+        let mut data = [0u8; 4];
+        smmuv3.read(0, offset, &mut data);
+        read_le_u32(&data)
+    }
+
+    fn test_smmuv3() -> Smmuv3 {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
         let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
 
         Smmuv3::new(
@@ -1087,10 +1225,51 @@ mod tests {
                 event: group(),
                 gerror: group(),
                 sync: group(),
+                cmdqv_error: None,
             },
             Arc::new(NoopBackend),
             None,
+            None,
         )
+    }
+
+    #[test]
+    fn test_cmdqv_registers_follow_the_smmuv3s() {
+        // CMDQV CONFIG, PARAM and STATUS
+        const CONFIG: u64 = SMMU_V3_CMDQV_OFFSET;
+        const PARAM: u64 = SMMU_V3_CMDQV_OFFSET + 0x4;
+        const STATUS: u64 = SMMU_V3_CMDQV_OFFSET + 0x8;
+        let mut smmuv3 = smmuv3_with_cmdqv(Arc::new(NoopInterrupts));
+        // Enabled, version 1, 2 VCMDQs, 16 SIDs
+        assert_eq!(read_u32(&mut smmuv3, CONFIG), 1);
+        assert_eq!(read_u32(&mut smmuv3, PARAM), 0x4011);
+        assert_eq!(read_u32(&mut smmuv3, IDR0), smmuv3.idr0);
+
+        // Disabling the CMDQV clears its STATUS, not the SMMUv3's CR0.
+        smmuv3.write(0, CONFIG, &[0; 4]);
+        assert_eq!(read_u32(&mut smmuv3, STATUS), 0);
+        smmuv3.write_reg(CR0, u64::from(CR0_CMDQEN), 4).unwrap();
+        smmuv3.write(0, CONFIG, &[1, 0, 0, 0]);
+        assert_eq!(read_u32(&mut smmuv3, CR0), CR0_CMDQEN);
+    }
+
+    #[test]
+    fn test_lost_events_reach_the_queue_that_lost_them() {
+        // CMDQV VINTF0_CONFIG and VINTF0_LVCMDQ_ERR_MAP
+        const VINTF0_CONFIG: u64 = SMMU_V3_CMDQV_OFFSET + 0x1000;
+        const VINTF0_LVCMDQ_ERR_MAP: u64 = SMMU_V3_CMDQV_OFFSET + 0x10c0;
+        let mut smmuv3 = smmuv3_with_cmdqv(Arc::new(NoopInterrupts));
+        smmuv3.write(0, VINTF0_CONFIG, &[1, 0, 0, 0]);
+
+        smmuv3.report_host_event(true, HostEvent::Tegra241Cmdqv(None));
+        assert_eq!(read_u32(&mut smmuv3, VINTF0_LVCMDQ_ERR_MAP), 0b11);
+        assert_eq!(read_u32(&mut smmuv3, EVENTQ_PROD) & EVENTQ_PROD_OVFLG, 0);
+
+        smmuv3.report_host_event(true, HostEvent::Smmuv3(None));
+        assert_eq!(
+            read_u32(&mut smmuv3, EVENTQ_PROD) & EVENTQ_PROD_OVFLG,
+            EVENTQ_PROD_OVFLG
+        );
     }
 
     struct FailingBackend {
@@ -1180,9 +1359,7 @@ mod tests {
     }
 
     fn smmuv3_with_host_info(backend: &Arc<HostInfoBackend>) -> Smmuv3 {
-        let mem = GuestMemoryAtomic::new(
-            GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap(),
-        );
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
         let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
 
         Smmuv3::new(
@@ -1192,8 +1369,10 @@ mod tests {
                 event: group(),
                 gerror: group(),
                 sync: group(),
+                cmdqv_error: None,
             },
             Arc::clone(backend) as Arc<dyn PhysicalIommu>,
+            None,
             None,
         )
     }
@@ -1205,9 +1384,7 @@ mod tests {
     }
 
     fn smmuv3_with_command(failing: &Arc<AtomicBool>, word0: u64) -> Smmuv3 {
-        let mem = GuestMemoryAtomic::new(
-            GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap(),
-        );
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
         mem.memory()
             .write_obj::<u64>(word0, GuestAddress(TEST_CMDQ_BASE))
             .unwrap();
@@ -1223,10 +1400,12 @@ mod tests {
                 event: group(),
                 gerror: group(),
                 sync: group(),
+                cmdqv_error: None,
             },
             Arc::new(FailingBackend {
                 failing: Arc::clone(failing),
             }),
+            None,
             None,
         );
 
@@ -1257,7 +1436,7 @@ mod tests {
 
         let err = smmuv3.write_reg(CMDQ_PROD, 1, 4).unwrap_err();
 
-        assert!(matches!(err, Error::IllegalCommand(0x7f)));
+        assert_matches!(err, Error::IllegalCommand(0x7f));
         assert_eq!(cmdq_error(&smmuv3), CERROR_ILL);
         assert_eq!(smmuv3.cmdq_cons & 0xf, 0);
     }
@@ -1269,7 +1448,7 @@ mod tests {
 
         let err = smmuv3.write_reg(CMDQ_PROD, 1, 4).unwrap_err();
 
-        assert!(matches!(err, Error::SecureCommand(CMD_CFGI_STE)));
+        assert_matches!(err, Error::SecureCommand(CMD_CFGI_STE));
         assert_eq!(cmdq_error(&smmuv3), CERROR_ILL);
         assert_eq!(smmuv3.cmdq_cons & 0xf, 0);
     }
@@ -1292,7 +1471,7 @@ mod tests {
 
         let err = smmuv3.write_reg(CMDQ_PROD, 1, 4).unwrap_err();
 
-        assert!(matches!(err, Error::Backend(CMD_TLBI_NH_ALL, _)));
+        assert_matches!(err, Error::Backend(CMD_TLBI_NH_ALL, _));
         assert_eq!(cmdq_error(&smmuv3), CERROR_ILL);
         assert_ne!(smmuv3.gerror & GERROR_CMDQ_ERR, 0);
         assert_eq!(smmuv3.cmdq_cons & 0xf, 0);
@@ -1333,7 +1512,7 @@ mod tests {
     }
 
     fn test_queue() -> QueueLayout {
-        QueueLayout::new(2)
+        QueueLayout::new(2, Q_MAX_LOG2SIZE)
     }
 
     #[test]
@@ -1384,23 +1563,26 @@ mod tests {
 
     #[test]
     fn test_queue_caps_oversized() {
-        let max = QueueLayout::new(u64::from(Q_MAX_LOG2SIZE));
+        let max = QueueLayout::new(u64::from(Q_MAX_LOG2SIZE), Q_MAX_LOG2SIZE);
         assert_eq!(max.log2size, Q_MAX_LOG2SIZE);
 
-        let oversized = QueueLayout::new(Q_BASE_LOG2SIZE_MASK);
+        let oversized = QueueLayout::new(Q_BASE_LOG2SIZE_MASK, Q_MAX_LOG2SIZE);
         assert_eq!(oversized.log2size, Q_MAX_LOG2SIZE);
+
+        // The command queue is capped at the advertised CMDQS.
+        assert_eq!(QueueLayout::new(Q_BASE_LOG2SIZE_MASK, 8).log2size, 8);
     }
 
     #[test]
     fn test_set_host_id_regs_ats_and_ssidsize() {
         let mut idr = [0u32; 6];
         idr[0] = IDR0_COHACC | IDR0_ASID16 | IDR0_CD2L | IDR0_STLEVEL_2LVL;
-        idr[1] = 20 << IDR1_SSIDSIZE_SHIFT;
+        idr[1] = 20 << IDR1_SSIDSIZE_SHIFT | IDR1_CMDQS;
         idr[5] = IDR5_OAS_48BIT | IDR5_GRAN4K | IDR5_GRAN64K;
 
         let backend = HostInfoBackend::new(idr, true);
         let mut smmuv3 = smmuv3_with_host_info(&backend);
-        smmuv3.initialize().unwrap();
+        smmuv3.initialize(UNBOUNDED_QUEUE_SIZE).unwrap();
         assert_ne!(
             smmuv3.idr0 & IDR0_ATS,
             0,
@@ -1412,27 +1594,43 @@ mod tests {
         assert_eq!(smmuv3.idr1 & 0x3f, IDR1_SIDSIZE);
 
         *backend.ats_supported.lock().unwrap() = false;
-        smmuv3.initialize().unwrap();
+        smmuv3.initialize(UNBOUNDED_QUEUE_SIZE).unwrap();
         assert_eq!(smmuv3.idr0 & IDR0_ATS, 0);
 
         backend.idr.lock().unwrap()[1] = 0;
-        smmuv3.initialize().unwrap();
+        smmuv3.initialize(UNBOUNDED_QUEUE_SIZE).unwrap();
         assert_eq!(smmuv3.idr1 & IDR1_SSIDSIZE_MASK, 0);
     }
 
     #[test]
+    fn test_cmdqs_is_bounded_by_the_host_and_the_page_size() {
+        let mut idr = [0u32; 6];
+        idr[1] = 8 << IDR1_CMDQS_SHIFT;
+        idr[5] = IDR5_OAS_48BIT | IDR5_GRAN64K;
+        let backend = HostInfoBackend::new(idr, false);
+
+        let mut smmuv3 = smmuv3_with_host_info(&backend);
+        smmuv3.initialize(UNBOUNDED_QUEUE_SIZE).unwrap();
+        assert_eq!(smmuv3.max_cmdq_log2size(), 8);
+
+        // 4096 commands fill 64 KiB.
+        backend.idr.lock().unwrap()[1] = 19 << IDR1_CMDQS_SHIFT;
+        smmuv3.initialize(0x1_0000).unwrap();
+        assert_eq!(smmuv3.max_cmdq_log2size(), 12);
+    }
+
+    #[test]
     fn test_set_host_id_regs_mirrors_ril_and_bbm() {
-        // RIL, BBM level 2, FWB, and 52-bit VA (IDR5.VAX) on the host.
+        // RIL, BBM level 2 and FWB on the host.
         let mut idr = [0u32; 6];
         idr[3] = IDR3_RIL | (2 << 11) | (1 << 8);
-        idr[5] = IDR5_OAS_48BIT | IDR5_GRAN4K | (1 << 10);
+        idr[5] = IDR5_OAS_48BIT | IDR5_GRAN4K;
         let backend = HostInfoBackend::new(idr, false);
         let mut smmuv3 = smmuv3_with_host_info(&backend);
 
-        smmuv3.initialize().unwrap();
+        smmuv3.initialize(UNBOUNDED_QUEUE_SIZE).unwrap();
 
         assert_eq!(smmuv3.idr3, IDR3_RIL | (2 << 11), "RIL and BBM, never FWB");
-        assert_eq!(smmuv3.idr5 & (0b11 << 10), 0, "VAX stays hidden, as QEMU's");
         assert_eq!(smmuv3.read_reg(IDR3, 4).unwrap(), u64::from(smmuv3.idr3));
     }
 
@@ -1443,9 +1641,51 @@ mod tests {
         let backend = HostInfoBackend::new(idr, false);
         let mut smmuv3 = smmuv3_with_host_info(&backend);
 
-        smmuv3.initialize().unwrap();
+        smmuv3.initialize(UNBOUNDED_QUEUE_SIZE).unwrap();
 
         assert_eq!(smmuv3.idr3, 0);
+    }
+
+    #[test]
+    fn test_set_host_id_regs_mirrors_vax() {
+        let mut idr = [0u32; 6];
+        idr[5] = IDR5_OAS_48BIT | IDR5_GRAN64K | IDR5_VAX_52BIT;
+        let backend = HostInfoBackend::new(idr, false);
+        let mut smmuv3 = smmuv3_with_host_info(&backend);
+
+        smmuv3.initialize(UNBOUNDED_QUEUE_SIZE).unwrap();
+
+        assert_eq!(smmuv3.idr5 & IDR5_VAX_MASK, IDR5_VAX_52BIT);
+        assert_eq!(smmuv3.read_reg(IDR5, 4).unwrap(), u64::from(smmuv3.idr5));
+    }
+
+    #[test]
+    fn test_set_host_id_regs_caps_vax_at_52_bits() {
+        let mut idr = [0u32; 6];
+        idr[5] = IDR5_OAS_48BIT | IDR5_GRAN64K | (0b10 << 10);
+        let backend = HostInfoBackend::new(idr, false);
+        let mut smmuv3 = smmuv3_with_host_info(&backend);
+
+        smmuv3.initialize(UNBOUNDED_QUEUE_SIZE).unwrap();
+
+        assert_eq!(smmuv3.idr5 & IDR5_VAX_MASK, IDR5_VAX_52BIT);
+    }
+
+    #[test]
+    fn test_set_host_id_regs_without_vax() {
+        for h5 in [
+            IDR5_OAS_48BIT | IDR5_GRAN64K,
+            IDR5_OAS_48BIT | IDR5_GRAN4K | IDR5_GRAN16K | IDR5_VAX_52BIT,
+        ] {
+            let mut idr = [0u32; 6];
+            idr[5] = h5;
+            let backend = HostInfoBackend::new(idr, false);
+            let mut smmuv3 = smmuv3_with_host_info(&backend);
+
+            smmuv3.initialize(UNBOUNDED_QUEUE_SIZE).unwrap();
+
+            assert_eq!(smmuv3.idr5 & IDR5_VAX_MASK, 0);
+        }
     }
 
     #[test]
@@ -1455,7 +1695,7 @@ mod tests {
         let backend = HostInfoBackend::new(idr, false);
         let mut smmuv3 = smmuv3_with_host_info(&backend);
 
-        smmuv3.initialize().unwrap();
+        smmuv3.initialize(UNBOUNDED_QUEUE_SIZE).unwrap();
 
         assert_eq!(smmuv3.idr0 & IDR0_HOST_FEATURES_MASK, 0);
         assert_eq!(smmuv3.idr0, IDR0_MODEL_FEATURES);
@@ -1479,5 +1719,78 @@ mod tests {
 
         smmuv3.write_reg(CMDQ_BASE, 0xffff_0000_1111, 8).unwrap();
         assert_eq!(smmuv3.read_reg(CMDQ_BASE, 8).unwrap(), 0xffff_0000_1111);
+    }
+
+    #[derive(Default)]
+    struct BlockingRecorder {
+        blocked: Mutex<Vec<u32>>,
+    }
+
+    impl PhysicalIommu for BlockingRecorder {
+        fn hw_info(&self) -> Result<HwInfo, IommuError> {
+            Ok(HwInfo::Smmuv3 {
+                idr: [0; 6],
+                ats_supported: false,
+            })
+        }
+
+        fn install_table_entry(
+            &self,
+            _device_id: u32,
+            _entry: TableEntry,
+        ) -> Result<(), IommuError> {
+            Ok(())
+        }
+
+        fn set_passthrough(&self, _device_id: u32) -> Result<(), IommuError> {
+            Ok(())
+        }
+
+        fn set_blocking(&self, device_id: u32) -> Result<(), IommuError> {
+            self.blocked.lock().unwrap().push(device_id);
+            Ok(())
+        }
+
+        fn invalidate(&self, _invalidation: Invalidation) -> Result<(), IommuError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_unfetchable_ste_blocks_the_stream() {
+        let backend = Arc::new(BlockingRecorder::default());
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
+        let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
+        let mut smmuv3 = Smmuv3::new(
+            "smmuv3".to_string(),
+            mem,
+            Smmuv3Interrupts {
+                event: group(),
+                gerror: group(),
+                sync: group(),
+                cmdqv_error: None,
+            },
+            Arc::clone(&backend) as Arc<dyn PhysicalIommu>,
+            None,
+            None,
+        );
+        smmuv3.write_reg(STRTAB_BASE, 0x10_0000, 8).unwrap();
+        smmuv3.write_reg(STRTAB_BASE_CFG, 4, 4).unwrap();
+        smmuv3.write_reg(CR0, u64::from(CR0_SMMUEN), 4).unwrap();
+
+        assert!(matches!(
+            smmuv3.handle_cfgi_ste(1),
+            Err(Error::SteFetch(1, _))
+        ));
+        assert_eq!(*backend.blocked.lock().unwrap(), [1]);
+
+        smmuv3.stream_ids.insert(2);
+        smmuv3.write_reg(CR0, 0, 4).unwrap();
+        backend.blocked.lock().unwrap().clear();
+        assert!(matches!(
+            smmuv3.write_reg(CR0, u64::from(CR0_SMMUEN), 4),
+            Err(Error::SteFetch(1, _))
+        ));
+        assert_eq!(*backend.blocked.lock().unwrap(), [1, 2]);
     }
 }

@@ -19,8 +19,10 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_F_GUEST_TSO6, VIRTIO_NET_F_GUEST_UFO, VIRTIO_NET_OK,
 };
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{ByteValued, Bytes, GuestMemoryBackend, GuestMemoryError};
-use vm_virtio::{AccessPlatform, AccessType, Translatable};
+use vm_memory::{Bytes, GuestMemoryBackend, GuestMemoryError};
+use vm_virtio::checked_descriptor::{CheckedDescriptorError, DescriptorChainExt};
+use vm_virtio::{AccessPlatform, AccessType};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
 use super::virtio_features_to_tap_offload;
 use crate::{Tap, associate_taps};
@@ -36,9 +38,12 @@ pub enum Error {
     /// Read queue failed.
     #[error("Read queue failed")]
     GuestMemory(#[source] GuestMemoryError),
-    /// Descriptor has the wrong direction or is too short
-    #[error("Descriptor has the wrong direction or is too short")]
-    InvalidDescriptor,
+    /// Invalid descriptor
+    #[error("Invalid descriptor")]
+    InvalidDescriptor(#[source] CheckedDescriptorError),
+    /// Descriptor is shorter than the expected payload
+    #[error("Descriptor is shorter than the expected payload")]
+    DescriptorTooShort,
     /// No control header descriptor
     #[error("No control header descriptor")]
     NoControlHeaderDescriptor,
@@ -51,9 +56,6 @@ pub enum Error {
     /// Failed adding used index
     #[error("Failed adding used index")]
     QueueAddUsed(#[source] virtio_queue::Error),
-    /// Failed creating an iterator over the queue
-    #[error("Failed creating an iterator over the queue")]
-    QueueIterator(#[source] virtio_queue::Error),
     /// Failed enabling notification for the queue
     #[error("Failed enabling notification for the queue")]
     QueueEnableNotification(#[source] virtio_queue::Error),
@@ -62,14 +64,11 @@ pub enum Error {
 type Result<T> = result::Result<T, Error>;
 
 #[repr(C, packed)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, FromBytes, Immutable, IntoBytes)]
 struct ControlHeader {
     pub class: u8,
     pub cmd: u8,
 }
-
-// SAFETY: ControlHeader only contains a series of integers
-unsafe impl ByteValued for ControlHeader {}
 
 fn is_tolerated_ctrl_command(ctrl_hdr: ControlHeader) -> bool {
     match u32::from(ctrl_hdr.class) {
@@ -122,38 +121,38 @@ impl CtrlQueue {
         access_platform: Option<&dyn AccessPlatform>,
     ) -> Result<()> {
         while let Some(mut desc_chain) = queue.pop_descriptor_chain(mem) {
-            let ctrl_desc = desc_chain.next().ok_or(Error::NoControlHeaderDescriptor)?;
-            if ctrl_desc.is_write_only() || (ctrl_desc.len() as usize) < size_of::<ControlHeader>()
-            {
-                return Err(Error::InvalidDescriptor);
+            let ctrl_desc = desc_chain
+                .next_checked(access_platform, AccessType::Read)
+                .map_err(Error::InvalidDescriptor)?
+                .ok_or(Error::NoControlHeaderDescriptor)?;
+            if (ctrl_desc.len() as usize) < size_of::<ControlHeader>() {
+                return Err(Error::DescriptorTooShort);
             }
 
-            let ctrl_hdr: ControlHeader = desc_chain
+            let mut ctrl_hdr = ControlHeader::new_zeroed();
+            desc_chain
                 .memory()
-                .read_obj(
-                    ctrl_desc
-                        .addr()
-                        .translate_gva(access_platform, ctrl_desc.len() as usize, AccessType::Read)
-                        .map_err(|e| Error::GuestMemory(GuestMemoryError::IOError(e)))?,
-                )
+                .read_slice(ctrl_hdr.as_mut_bytes(), ctrl_desc.addr())
                 .map_err(Error::GuestMemory)?;
 
             let (ok, status_desc) = match u32::from(ctrl_hdr.class) {
                 VIRTIO_NET_CTRL_MQ => {
-                    let data_desc = desc_chain.next().ok_or(Error::NoDataDescriptor)?;
-                    if data_desc.is_write_only() || (data_desc.len() as usize) < size_of::<u16>() {
-                        return Err(Error::InvalidDescriptor);
+                    let data_desc = desc_chain
+                        .next_checked(access_platform, AccessType::Read)
+                        .map_err(Error::InvalidDescriptor)?
+                        .ok_or(Error::NoDataDescriptor)?;
+                    if (data_desc.len() as usize) < size_of::<u16>() {
+                        return Err(Error::DescriptorTooShort);
                     }
-                    let data_desc_addr = data_desc
-                        .addr()
-                        .translate_gva(access_platform, data_desc.len() as usize, AccessType::Read)
-                        .map_err(|e| Error::GuestMemory(GuestMemoryError::IOError(e)))?;
 
-                    let status_desc = desc_chain.next().ok_or(Error::NoStatusDescriptor)?;
+                    let status_desc = desc_chain
+                        .next_checked(access_platform, AccessType::Write)
+                        .map_err(Error::InvalidDescriptor)?
+                        .ok_or(Error::NoStatusDescriptor)?;
 
                     let queue_pairs = desc_chain
                         .memory()
-                        .read_obj::<u16>(data_desc_addr)
+                        .read_obj::<u16>(data_desc.addr())
                         .map_err(Error::GuestMemory)?;
                     let ok = if u32::from(ctrl_hdr.cmd) != VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET {
                         warn!("Unsupported command: {}", ctrl_hdr.cmd);
@@ -171,27 +170,29 @@ impl CtrlQueue {
                                 self.curr_queue_pairs.store(queue_pairs, Ordering::Release);
                             })
                             .inspect_err(|e| {
-                                error!("Error setting the number of tap queues: {e:?}");
+                                error!("Error setting the number of tap queues: {e}");
                             })
                             .is_ok()
                     };
                     (ok, status_desc)
                 }
                 VIRTIO_NET_CTRL_GUEST_OFFLOADS => {
-                    let data_desc = desc_chain.next().ok_or(Error::NoDataDescriptor)?;
-                    if data_desc.is_write_only() || (data_desc.len() as usize) < size_of::<u64>() {
-                        return Err(Error::InvalidDescriptor);
+                    let data_desc = desc_chain
+                        .next_checked(access_platform, AccessType::Read)
+                        .map_err(Error::InvalidDescriptor)?
+                        .ok_or(Error::NoDataDescriptor)?;
+                    if (data_desc.len() as usize) < size_of::<u64>() {
+                        return Err(Error::DescriptorTooShort);
                     }
-                    let data_desc_addr = data_desc
-                        .addr()
-                        .translate_gva(access_platform, data_desc.len() as usize, AccessType::Read)
-                        .map_err(|e| Error::GuestMemory(GuestMemoryError::IOError(e)))?;
 
-                    let status_desc = desc_chain.next().ok_or(Error::NoStatusDescriptor)?;
+                    let status_desc = desc_chain
+                        .next_checked(access_platform, AccessType::Write)
+                        .map_err(Error::InvalidDescriptor)?
+                        .ok_or(Error::NoStatusDescriptor)?;
 
                     let features = desc_chain
                         .memory()
-                        .read_obj::<u64>(data_desc_addr)
+                        .read_obj::<u64>(data_desc.addr())
                         .map_err(Error::GuestMemory)?;
                     let guest_offloads = features & GUEST_OFFLOAD_FEATURES;
                     let acked_guest_offloads = guest_offloads & self.acked_features;
@@ -222,7 +223,7 @@ impl CtrlQueue {
                             info!("Reprogramming tap offload with features: {features}");
                             tap.set_offload(virtio_features_to_tap_offload(features))
                                 .map_err(|e| {
-                                    error!("Error programming tap offload: {e:?}");
+                                    error!("Error programming tap offload: {e}");
                                     ok = false;
                                 })
                                 .ok();
@@ -232,7 +233,10 @@ impl CtrlQueue {
                     (ok, status_desc)
                 }
                 VIRTIO_NET_CTRL_ANNOUNCE => {
-                    let status_desc = desc_chain.next().ok_or(Error::NoStatusDescriptor)?;
+                    let status_desc = desc_chain
+                        .next_checked(access_platform, AccessType::Write)
+                        .map_err(Error::InvalidDescriptor)?
+                        .ok_or(Error::NoStatusDescriptor)?;
                     let ok = if u32::from(ctrl_hdr.cmd) == VIRTIO_NET_CTRL_ANNOUNCE_ACK {
                         self.announce_pending.store(false, Ordering::Release);
                         true
@@ -244,7 +248,10 @@ impl CtrlQueue {
                 }
                 _ => {
                     let _data_desc = desc_chain.next().ok_or(Error::NoDataDescriptor)?;
-                    let status_desc = desc_chain.next().ok_or(Error::NoStatusDescriptor)?;
+                    let status_desc = desc_chain
+                        .next_checked(access_platform, AccessType::Write)
+                        .map_err(Error::InvalidDescriptor)?
+                        .ok_or(Error::NoStatusDescriptor)?;
                     let ok = if is_tolerated_ctrl_command(ctrl_hdr) {
                         debug!("Ignoring unsupported but tolerated control command {ctrl_hdr:?}");
                         true
@@ -256,22 +263,11 @@ impl CtrlQueue {
                 }
             };
 
-            if !status_desc.is_write_only() || status_desc.len() == 0 {
-                return Err(Error::InvalidDescriptor);
-            }
-
             desc_chain
                 .memory()
-                .write_obj(
-                    if ok { VIRTIO_NET_OK } else { VIRTIO_NET_ERR } as u8,
-                    status_desc
-                        .addr()
-                        .translate_gva(
-                            access_platform,
-                            status_desc.len() as usize,
-                            AccessType::Write,
-                        )
-                        .map_err(|e| Error::GuestMemory(GuestMemoryError::IOError(e)))?,
+                .write_slice(
+                    (if ok { VIRTIO_NET_OK } else { VIRTIO_NET_ERR } as u8).as_bytes(),
+                    status_desc.addr(),
                 )
                 .map_err(Error::GuestMemory)?;
             // Per the virtio spec the used length is bytes the device wrote
@@ -294,6 +290,7 @@ impl CtrlQueue {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::mem::size_of;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -306,53 +303,53 @@ mod tests {
     use super::*;
     use crate::GuestMemoryMmap;
 
-    #[test]
-    fn test_process_announce_ack_without_data_descriptor() {
-        // Build a minimal control virtqueue with one available request.
-        //
-        // The descriptor chain models the Linux ANNOUNCE_ACK layout:
-        // 1. readable control header descriptor
-        // 2. writable status descriptor
-        //
-        // There is intentionally no command-specific data descriptor between
-        // them. The parser must still accept the request, clear the pending
-        // flag, and write VIRTIO_NET_OK to the status byte.
-        const MEM_SIZE: usize = 0x20_0000;
-        const QSIZE: u16 = 2;
-        const QUEUE_ADDR: u64 = 0x0010_0000;
-        const HEADER_ADDR: u64 = 0x0011_0000;
-        const STATUS_ADDR: u64 = 0x0011_1000;
+    const TEST_MEM_SIZE: usize = 0x20_0000;
+    const TEST_QUEUE_ADDR: u64 = 0x0010_0000;
+    const TEST_HEADER_ADDR: u64 = 0x0011_0000;
+    const TEST_DATA_ADDR: u64 = 0x0011_1000;
+    const TEST_STATUS_ADDR: u64 = 0x0011_2000;
+    const DESC_WRITE: u16 = VRING_DESC_F_WRITE as u16;
 
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEM_SIZE)]).unwrap();
-        let guest_q = GuestQ::new(GuestAddress(QUEUE_ADDR), &mem, QSIZE);
-        let mut queue = guest_q.create_queue();
-
-        // Descriptor 0 points at the control header and continues to the
-        // trailing status descriptor.
-        guest_q.dtable[0].set(
-            HEADER_ADDR,
-            size_of::<ControlHeader>() as u32,
-            VRING_DESC_F_NEXT.try_into().unwrap(),
-            1,
-        );
-        // Descriptor 1 is the writable ack/status byte produced by the device.
-        guest_q.dtable[1].set(STATUS_ADDR, 1, VRING_DESC_F_WRITE.try_into().unwrap(), 0);
-        // Publish the descriptor chain by placing head descriptor 0 into the
-        // avail ring and advancing idx to one entry.
+    fn setup_ctrl_queue(descs: &[(u64, u32, u16)]) -> (GuestMemoryMmap, Queue) {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), TEST_MEM_SIZE)]).unwrap();
+        let qsize = (descs.len() as u16).next_power_of_two();
+        let guest_q = GuestQ::new(GuestAddress(TEST_QUEUE_ADDR), &mem, qsize);
+        let last = descs.len() - 1;
+        let next = u16::try_from(VRING_DESC_F_NEXT).unwrap();
+        for (i, &(addr, len, flags)) in descs.iter().enumerate() {
+            let (flags, next_idx) = if i < last {
+                (flags | next, (i + 1) as u16)
+            } else {
+                (flags, 0)
+            };
+            guest_q.dtable[i].set(addr, len, flags, next_idx);
+        }
         guest_q.avail.ring[0].set(0);
         guest_q.avail.idx.set(1);
+        let queue = guest_q.create_queue();
+        (mem, queue)
+    }
 
-        // Seed guest memory with the ANNOUNCE_ACK control header and a sentinel
-        // status byte so the test can verify the device overwrites it.
-        mem.write_obj(
-            ControlHeader {
+    #[test]
+    fn test_process_announce_ack_without_data_descriptor() {
+        // ANNOUNCE_ACK carries only a readable header and writable status
+        // descriptor, with no data descriptor between them.
+        let (mem, mut queue) = setup_ctrl_queue(&[
+            (TEST_HEADER_ADDR, size_of::<ControlHeader>() as u32, 0),
+            (TEST_STATUS_ADDR, 1, DESC_WRITE),
+        ]);
+
+        mem.write_slice(
+            (ControlHeader {
                 class: VIRTIO_NET_CTRL_ANNOUNCE as u8,
                 cmd: VIRTIO_NET_CTRL_ANNOUNCE_ACK as u8,
-            },
-            GuestAddress(HEADER_ADDR),
+            })
+            .as_bytes(),
+            GuestAddress(TEST_HEADER_ADDR),
         )
         .unwrap();
-        mem.write_obj(0xff_u8, GuestAddress(STATUS_ADDR)).unwrap();
+        mem.write_slice(0xff_u8.as_bytes(), GuestAddress(TEST_STATUS_ADDR))
+            .unwrap();
 
         let announce_pending = Arc::new(AtomicBool::new(true));
         let mut ctrl_q = CtrlQueue::new(
@@ -367,7 +364,7 @@ mod tests {
 
         assert!(!announce_pending.load(Ordering::Acquire));
         assert_eq!(
-            mem.read_obj::<u8>(GuestAddress(STATUS_ADDR)).unwrap(),
+            mem.read_obj::<u8>(GuestAddress(TEST_STATUS_ADDR)).unwrap(),
             VIRTIO_NET_OK as u8
         );
     }
@@ -376,43 +373,25 @@ mod tests {
     /// (readable header, readable le16 payload, writable status) and return the
     /// status byte the device wrote.
     fn run_mq_vq_pairs_set(requested: u16, max_virtqueue_pairs: u16) -> (u8, u16) {
-        const MEM_SIZE: usize = 0x20_0000;
-        const QSIZE: u16 = 4;
-        const QUEUE_ADDR: u64 = 0x0014_0000;
-        const HEADER_ADDR: u64 = 0x0015_0000;
-        const DATA_ADDR: u64 = 0x0015_1000;
-        const STATUS_ADDR: u64 = 0x0015_2000;
+        let (mem, mut queue) = setup_ctrl_queue(&[
+            (TEST_HEADER_ADDR, size_of::<ControlHeader>() as u32, 0),
+            (TEST_DATA_ADDR, size_of::<u16>() as u32, 0),
+            (TEST_STATUS_ADDR, 1, DESC_WRITE),
+        ]);
 
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEM_SIZE)]).unwrap();
-        let guest_q = GuestQ::new(GuestAddress(QUEUE_ADDR), &mem, QSIZE);
-        let mut queue = guest_q.create_queue();
-
-        guest_q.dtable[0].set(
-            HEADER_ADDR,
-            size_of::<ControlHeader>() as u32,
-            VRING_DESC_F_NEXT.try_into().unwrap(),
-            1,
-        );
-        guest_q.dtable[1].set(
-            DATA_ADDR,
-            size_of::<u16>() as u32,
-            VRING_DESC_F_NEXT.try_into().unwrap(),
-            2,
-        );
-        guest_q.dtable[2].set(STATUS_ADDR, 1, VRING_DESC_F_WRITE.try_into().unwrap(), 0);
-        guest_q.avail.ring[0].set(0);
-        guest_q.avail.idx.set(1);
-
-        mem.write_obj(
-            ControlHeader {
+        mem.write_slice(
+            (ControlHeader {
                 class: VIRTIO_NET_CTRL_MQ as u8,
                 cmd: VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET as u8,
-            },
-            GuestAddress(HEADER_ADDR),
+            })
+            .as_bytes(),
+            GuestAddress(TEST_HEADER_ADDR),
         )
         .unwrap();
-        mem.write_obj(requested, GuestAddress(DATA_ADDR)).unwrap();
-        mem.write_obj(0xff_u8, GuestAddress(STATUS_ADDR)).unwrap();
+        mem.write_slice(requested.as_bytes(), GuestAddress(TEST_DATA_ADDR))
+            .unwrap();
+        mem.write_slice(0xff_u8.as_bytes(), GuestAddress(TEST_STATUS_ADDR))
+            .unwrap();
 
         let curr_queue_pairs = Arc::new(AtomicU16::new(1));
         let mut ctrl_q = CtrlQueue::new(
@@ -425,7 +404,7 @@ mod tests {
         ctrl_q.process(&mem, &mut queue, None).unwrap();
 
         (
-            mem.read_obj::<u8>(GuestAddress(STATUS_ADDR)).unwrap(),
+            mem.read_obj::<u8>(GuestAddress(TEST_STATUS_ADDR)).unwrap(),
             curr_queue_pairs.load(Ordering::Acquire),
         )
     }
@@ -449,32 +428,18 @@ mod tests {
 
     #[test]
     fn test_process_guest_offloads_without_data_descriptor_fails() {
-        // Build a malformed control virtqueue request for a data-bearing
-        // command. The chain contains only the readable control header and no
-        // command-specific payload descriptor.
-        //
-        // GUEST_OFFLOADS_SET requires a data descriptor, so process() must
-        // reject this header-only request with NoDataDescriptor.
-        const MEM_SIZE: usize = 0x20_0000;
-        const QSIZE: u16 = 1;
-        const QUEUE_ADDR: u64 = 0x0012_0000;
-        const HEADER_ADDR: u64 = 0x0013_0000;
+        // GUEST_OFFLOADS_SET requires a data descriptor, so a header-only
+        // chain must fail with NoDataDescriptor.
+        let (mem, mut queue) =
+            setup_ctrl_queue(&[(TEST_HEADER_ADDR, size_of::<ControlHeader>() as u32, 0)]);
 
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEM_SIZE)]).unwrap();
-        let guest_q = GuestQ::new(GuestAddress(QUEUE_ADDR), &mem, QSIZE);
-        let mut queue = guest_q.create_queue();
-
-        // Publish a single descriptor that contains only the control header.
-        guest_q.dtable[0].set(HEADER_ADDR, size_of::<ControlHeader>() as u32, 0, 0);
-        guest_q.avail.ring[0].set(0);
-        guest_q.avail.idx.set(1);
-
-        mem.write_obj(
-            ControlHeader {
+        mem.write_slice(
+            (ControlHeader {
                 class: VIRTIO_NET_CTRL_GUEST_OFFLOADS as u8,
                 cmd: VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET as u8,
-            },
-            GuestAddress(HEADER_ADDR),
+            })
+            .as_bytes(),
+            GuestAddress(TEST_HEADER_ADDR),
         )
         .unwrap();
 
@@ -486,15 +451,15 @@ mod tests {
             0,
         );
 
-        assert!(matches!(
+        assert_matches!(
             ctrl_q.process(&mem, &mut queue, None),
             Err(Error::NoDataDescriptor)
-        ));
+        );
     }
 
     /// Build a control chain whose data and status descriptors have the given
     /// lengths and flags, process it, and return the result and status byte.
-    fn run_ctrl_chain<T: ByteValued>(
+    fn run_ctrl_chain<T: FromBytes + IntoBytes + Immutable + Copy + Send + Sync>(
         ctrl_hdr: ControlHeader,
         data: T,
         acked_features: u64,
@@ -503,36 +468,18 @@ mod tests {
         status_len: u32,
         status_flags: u16,
     ) -> (Result<()>, u8) {
-        const MEM_SIZE: usize = 0x20_0000;
-        const QSIZE: u16 = 4;
-        const QUEUE_ADDR: u64 = 0x0016_0000;
-        const HEADER_ADDR: u64 = 0x0017_0000;
-        const DATA_ADDR: u64 = 0x0017_1000;
-        const STATUS_ADDR: u64 = 0x0017_2000;
+        let (mem, mut queue) = setup_ctrl_queue(&[
+            (TEST_HEADER_ADDR, size_of::<ControlHeader>() as u32, 0),
+            (TEST_DATA_ADDR, data_len, data_flags),
+            (TEST_STATUS_ADDR, status_len, status_flags),
+        ]);
 
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEM_SIZE)]).unwrap();
-        let guest_q = GuestQ::new(GuestAddress(QUEUE_ADDR), &mem, QSIZE);
-        let mut queue = guest_q.create_queue();
-
-        guest_q.dtable[0].set(
-            HEADER_ADDR,
-            size_of::<ControlHeader>() as u32,
-            VRING_DESC_F_NEXT.try_into().unwrap(),
-            1,
-        );
-        guest_q.dtable[1].set(
-            DATA_ADDR,
-            data_len,
-            data_flags | u16::try_from(VRING_DESC_F_NEXT).unwrap(),
-            2,
-        );
-        guest_q.dtable[2].set(STATUS_ADDR, status_len, status_flags, 0);
-        guest_q.avail.ring[0].set(0);
-        guest_q.avail.idx.set(1);
-
-        mem.write_obj(ctrl_hdr, GuestAddress(HEADER_ADDR)).unwrap();
-        mem.write_obj(data, GuestAddress(DATA_ADDR)).unwrap();
-        mem.write_obj(0xff_u8, GuestAddress(STATUS_ADDR)).unwrap();
+        mem.write_slice(ctrl_hdr.as_bytes(), GuestAddress(TEST_HEADER_ADDR))
+            .unwrap();
+        mem.write_slice(data.as_bytes(), GuestAddress(TEST_DATA_ADDR))
+            .unwrap();
+        mem.write_slice(0xff_u8.as_bytes(), GuestAddress(TEST_STATUS_ADDR))
+            .unwrap();
 
         let mut ctrl_q = CtrlQueue::new(
             Vec::new(),
@@ -545,7 +492,7 @@ mod tests {
 
         (
             result,
-            mem.read_obj::<u8>(GuestAddress(STATUS_ADDR)).unwrap(),
+            mem.read_obj::<u8>(GuestAddress(TEST_STATUS_ADDR)).unwrap(),
         )
     }
 
@@ -607,12 +554,23 @@ mod tests {
         // offer it as device-writable with room for one byte. A driver-only
         // descriptor and an empty one must both be refused before any write.
         let write = u16::try_from(VRING_DESC_F_WRITE).unwrap();
-        for (status_len, status_flags) in [(1, 0), (0, write)] {
-            let (result, status) =
-                run_mq_chain(size_of::<u16>() as u32, 0, status_len, status_flags);
-            assert!(matches!(result, Err(Error::InvalidDescriptor)));
-            assert_eq!(status, 0xff);
-        }
+        let (result, status) = run_mq_chain(size_of::<u16>() as u32, 0, 1, 0);
+        assert_matches!(
+            result,
+            Err(Error::InvalidDescriptor(
+                CheckedDescriptorError::WrongDirection(_)
+            ))
+        );
+        assert_eq!(status, 0xff);
+
+        let (result, status) = run_mq_chain(size_of::<u16>() as u32, 0, 0, write);
+        assert_matches!(
+            result,
+            Err(Error::InvalidDescriptor(
+                CheckedDescriptorError::ZeroLength(_)
+            ))
+        );
+        assert_eq!(status, 0xff);
     }
 
     #[test]
@@ -620,10 +578,113 @@ mod tests {
         // The le16 queue-pair count is read from the data descriptor, which
         // must be driver-readable and at least two bytes long.
         let write = u16::try_from(VRING_DESC_F_WRITE).unwrap();
-        for (data_len, data_flags) in [(1, 0), (size_of::<u16>() as u32, write)] {
-            let (result, status) = run_mq_chain(data_len, data_flags, 1, write);
-            assert!(matches!(result, Err(Error::InvalidDescriptor)));
-            assert_eq!(status, 0xff);
+        let (result, status) = run_mq_chain(1, 0, 1, write);
+        assert_matches!(result, Err(Error::DescriptorTooShort));
+        assert_eq!(status, 0xff);
+
+        let (result, status) = run_mq_chain(size_of::<u16>() as u32, write, 1, write);
+        assert_matches!(
+            result,
+            Err(Error::InvalidDescriptor(
+                CheckedDescriptorError::WrongDirection(_)
+            ))
+        );
+        assert_eq!(status, 0xff);
+    }
+
+    #[test]
+    fn test_process_rejects_out_of_range_status_before_side_effects() {
+        const OOB_STATUS_ADDR: u64 = TEST_MEM_SIZE as u64;
+
+        let (mem, mut queue) = setup_ctrl_queue(&[
+            (TEST_HEADER_ADDR, size_of::<ControlHeader>() as u32, 0),
+            (OOB_STATUS_ADDR, 1, DESC_WRITE),
+        ]);
+        mem.write_slice(
+            (ControlHeader {
+                class: VIRTIO_NET_CTRL_ANNOUNCE as u8,
+                cmd: VIRTIO_NET_CTRL_ANNOUNCE_ACK as u8,
+            })
+            .as_bytes(),
+            GuestAddress(TEST_HEADER_ADDR),
+        )
+        .unwrap();
+
+        let announce_pending = Arc::new(AtomicBool::new(true));
+        let mut ctrl_q = CtrlQueue::new(
+            Vec::new(),
+            Arc::clone(&announce_pending),
+            1,
+            Arc::new(AtomicU16::new(1)),
+            0,
+        );
+
+        assert_matches!(
+            ctrl_q.process(&mem, &mut queue, None),
+            Err(Error::InvalidDescriptor(
+                CheckedDescriptorError::InvalidAddress(GuestAddress(OOB_STATUS_ADDR))
+            ))
+        );
+        assert!(announce_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_process_unsupported_command_skips_data_descriptor_translation() {
+        use std::io;
+        use std::sync::atomic::AtomicUsize;
+
+        const GVA_OFFSET: u64 = 0x8000_0000;
+
+        #[derive(Debug, Default)]
+        struct CountingOffset {
+            translations: AtomicUsize,
         }
+        impl AccessPlatform for CountingOffset {
+            fn translate_gva(&self, base: u64, _: u64, _: AccessType) -> io::Result<u64> {
+                self.translations.fetch_add(1, Ordering::Relaxed);
+                base.checked_sub(GVA_OFFSET)
+                    .ok_or_else(|| io::Error::other("unmapped"))
+            }
+            fn translate_gpa(&self, base: u64, _: u64) -> io::Result<u64> {
+                Ok(base + GVA_OFFSET)
+            }
+        }
+
+        let (mem, mut queue) = setup_ctrl_queue(&[
+            (
+                TEST_HEADER_ADDR + GVA_OFFSET,
+                size_of::<ControlHeader>() as u32,
+                0,
+            ),
+            // The data descriptor is deliberately unmapped.
+            (0x3000, 64, DESC_WRITE),
+            (TEST_STATUS_ADDR + GVA_OFFSET, 1, DESC_WRITE),
+        ]);
+        mem.write_slice(
+            (ControlHeader {
+                class: 0xff,
+                cmd: 0,
+            })
+            .as_bytes(),
+            GuestAddress(TEST_HEADER_ADDR),
+        )
+        .unwrap();
+        mem.write_obj(0xffu8, GuestAddress(TEST_STATUS_ADDR))
+            .unwrap();
+
+        let platform = CountingOffset::default();
+        let mut ctrl_q = CtrlQueue::new(
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
+            1,
+            Arc::new(AtomicU16::new(1)),
+            0,
+        );
+
+        ctrl_q.process(&mem, &mut queue, Some(&platform)).unwrap();
+        // Only the header and status descriptors need translation.
+        assert_eq!(platform.translations.load(Ordering::Relaxed), 2);
+        let status: u8 = mem.read_obj(GuestAddress(TEST_STATUS_ADDR)).unwrap();
+        assert_eq!(status, VIRTIO_NET_ERR as u8);
     }
 }

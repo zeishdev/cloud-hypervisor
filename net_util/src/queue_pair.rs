@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 use std::io;
+use std::mem::offset_of;
 use std::num::Wrapping;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::Arc;
@@ -21,7 +22,8 @@ use virtio_bindings::virtio_net::{
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::bitmap::Bitmap;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend};
-use vm_virtio::{AccessPlatform, AccessType, Translatable};
+use vm_virtio::checked_descriptor::{CheckedDescriptorError, DescriptorChainExt};
+use vm_virtio::{AccessPlatform, AccessType};
 
 use super::{Tap, register_listener, unregister_listener, vnet_hdr_len};
 
@@ -134,8 +136,6 @@ impl TxVirtio {
                 break;
             }
 
-            let mut next_desc = desc_chain.next();
-
             let mut header = [0u8; size_of::<virtio_net_hdr_v1>()];
             let mut header_len = 0;
             // Parse the descriptor chain into iovecs. On error, the offending
@@ -144,25 +144,9 @@ impl TxVirtio {
             let parse_result: Result<Iovecs, NetQueuePairError> = (|| {
                 let mut guest_ranges: SmallVec<[(GuestAddress, usize); CHAIN_INLINE_DESCS]> =
                     SmallVec::new();
-                while let Some(desc) = next_desc {
-                    let desc_addr = desc
-                        .addr()
-                        .translate_gva(access_platform, desc.len() as usize, AccessType::Read)
-                        .map_err(|e| {
-                            NetQueuePairError::GuestMemory(vm_memory::GuestMemoryError::IOError(e))
-                        })?;
-                    if !desc.is_write_only() && desc.len() > 0 {
-                        guest_ranges.push((desc_addr, desc.len() as usize));
-                    } else {
-                        error!(
-                            "Invalid descriptor chain: address = 0x{:x} length = {} write_only = {}",
-                            desc_addr.0,
-                            desc.len(),
-                            desc.is_write_only()
-                        );
-                        return Err(NetQueuePairError::DescriptorChainInvalid);
-                    }
-                    next_desc = desc_chain.next();
+                for desc in desc_chain.checked_iter(access_platform, AccessType::Read) {
+                    let desc = desc.map_err(NetQueuePairError::InvalidDescriptor)?;
+                    guest_ranges.push((desc.addr(), desc.len() as usize));
                 }
                 // Copy the header out of the guest ranges because the guest
                 // can modify its buffers between validation and the TAP write.
@@ -324,58 +308,23 @@ impl RxVirtio {
             // Parse the descriptor chain into iovecs. On error, the offending
             // head descriptor is still added to the used ring with len 0
             // below, so the guest does not see a descriptor leak.
-            let parse_result: Result<(GuestAddress, Iovecs), NetQueuePairError> = (|| {
-                let desc = desc_chain
-                    .next()
-                    .ok_or(NetQueuePairError::DescriptorChainTooShort)?;
+            let parse_result: Result<Iovecs, NetQueuePairError> = (|| {
+                for desc in desc_chain.checked_iter(access_platform, AccessType::Write) {
+                    let desc = desc.map_err(NetQueuePairError::InvalidDescriptor)?;
+                    guest_ranges.push((desc.addr(), desc.len() as usize));
+                }
+                if guest_ranges.is_empty() {
+                    return Err(NetQueuePairError::DescriptorChainTooShort);
+                }
 
-                // num_buffers is written into the head descriptor, so it must
-                // hold the whole virtio-net header.
-                if (desc.len() as usize) < vnet_hdr_len() {
+                if guest_ranges.iter().map(|(_, len)| *len).sum::<usize>() < vnet_hdr_len() {
                     return Err(NetQueuePairError::DescriptorInvalidHeader);
                 }
 
-                let num_buffers_addr = desc_chain
-                    .memory()
-                    .checked_offset(
-                        desc.addr()
-                            .translate_gva(access_platform, vnet_hdr_len(), AccessType::Write)
-                            .map_err(|e| {
-                                NetQueuePairError::GuestMemory(
-                                    vm_memory::GuestMemoryError::IOError(e),
-                                )
-                            })?,
-                        10,
-                    )
-                    .ok_or(NetQueuePairError::DescriptorInvalidHeader)?;
-                let mut next_desc = Some(desc);
-
-                while let Some(desc) = next_desc {
-                    let desc_addr = desc
-                        .addr()
-                        .translate_gva(access_platform, desc.len() as usize, AccessType::Write)
-                        .map_err(|e| {
-                            NetQueuePairError::GuestMemory(vm_memory::GuestMemoryError::IOError(e))
-                        })?;
-                    if desc.is_write_only() && desc.len() > 0 {
-                        guest_ranges.push((desc_addr, desc.len() as usize));
-                    } else {
-                        error!(
-                            "Invalid descriptor chain: address = 0x{:x} length = {} write_only = {}",
-                            desc_addr.0,
-                            desc.len(),
-                            desc.is_write_only()
-                        );
-                        return Err(NetQueuePairError::DescriptorChainInvalid);
-                    }
-                    next_desc = desc_chain.next();
-                }
-
-                let iovecs = guest_ranges_to_iovecs(&guest_ranges, desc_chain.memory())?;
-                Ok((num_buffers_addr, iovecs))
+                guest_ranges_to_iovecs(&guest_ranges, desc_chain.memory())
             })();
 
-            let (num_buffers_addr, iovecs) = match parse_result {
+            let iovecs = match parse_result {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     queue
@@ -408,10 +357,6 @@ impl RxVirtio {
 
                     if e.raw_os_error() == Some(libc::EINVAL) {
                         error!("net: rx: dropping undersized buffer: {e}");
-                        desc_chain
-                            .memory()
-                            .write_obj(0u16, num_buffers_addr)
-                            .map_err(NetQueuePairError::GuestMemory)?;
                         0
                     } else {
                         queue.go_to_previous_position();
@@ -423,10 +368,6 @@ impl RxVirtio {
                         "net: rx: buffer too short for virtio_net_hdr ({result} < {})",
                         vnet_hdr_len()
                     );
-                    desc_chain
-                        .memory()
-                        .write_obj(0u16, num_buffers_addr)
-                        .map_err(NetQueuePairError::GuestMemory)?;
                     0
                 } else {
                     // readv() bypasses dirty bitmap. Update the touched pages manually
@@ -445,23 +386,41 @@ impl RxVirtio {
                         remaining -= n;
                     }
 
-                    // Write num_buffers to guest memory. Always 1 because the
-                    // frame is never spread over more than one descriptor chain.
-                    if let Err(e) = desc_chain.memory().write_obj(1u16, num_buffers_addr) {
-                        // Surface the bad descriptor to the guest with len 0 so
-                        // the used ring stays consistent before bailing.
-                        queue
-                            .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
-                            .map_err(NetQueuePairError::QueueAddUsed)?;
-                        return Err(NetQueuePairError::GuestMemory(e));
-                    }
-
-                    self.counter_bytes += Wrapping(result as u64 - vnet_hdr_len() as u64);
-                    self.counter_frames += Wrapping(1);
-
                     result as u32
                 }
             };
+
+            // num_buffers can straddle descriptors. A received frame uses
+            // one chain even when its header is split across several buffers.
+            let num_buffers = u16::from(len != 0).to_le_bytes();
+            let mut remaining = num_buffers.as_slice();
+            let mut offset = offset_of!(virtio_net_hdr_v1, num_buffers);
+            for (addr, range_len) in &guest_ranges {
+                if offset >= *range_len {
+                    offset -= *range_len;
+                    continue;
+                }
+                let copied = remaining.len().min(*range_len - offset);
+                if let Err(e) = desc_chain
+                    .memory()
+                    .write_slice(&remaining[..copied], GuestAddress(addr.0 + offset as u64))
+                {
+                    queue
+                        .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                        .map_err(NetQueuePairError::QueueAddUsed)?;
+                    return Err(NetQueuePairError::GuestMemory(e));
+                }
+                remaining = &remaining[copied..];
+                if remaining.is_empty() {
+                    break;
+                }
+                offset = 0;
+            }
+
+            if len != 0 {
+                self.counter_bytes += Wrapping(u64::from(len) - vnet_hdr_len() as u64);
+                self.counter_frames += Wrapping(1);
+            }
 
             // For the sake of simplicity (keeping the handling of RX_QUEUE_EVENT and
             // RX_TAP_EVENT totally asynchronous), we always let the 'last' descriptor
@@ -510,8 +469,8 @@ pub enum NetQueuePairError {
     QueueIteratorFailed(#[source] virtio_queue::Error),
     #[error("Descriptor chain is too short")]
     DescriptorChainTooShort,
-    #[error("Descriptor chain does not contain valid descriptors")]
-    DescriptorChainInvalid,
+    #[error("Invalid descriptor")]
+    InvalidDescriptor(#[source] CheckedDescriptorError),
     #[error("Failed to determine if queue needed notification")]
     QueueNeedsNotification(#[source] virtio_queue::Error),
     #[error("Failed to enable notification on the queue")]
@@ -642,6 +601,7 @@ impl NetQueuePair {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::fs::File;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixDatagram;
@@ -658,6 +618,41 @@ mod tests {
     use super::*;
 
     const CSUM: u64 = 1 << VIRTIO_NET_F_CSUM;
+    const TEST_MEM_SIZE: usize = 0x10_0000;
+
+    fn test_mem(size: usize) -> GuestMemoryMmap<AtomicBitmap> {
+        GuestMemoryMmap::<AtomicBitmap>::from_ranges(&[(GuestAddress(0), size)]).unwrap()
+    }
+
+    fn test_tap() -> (Tap, UnixDatagram) {
+        let (peer, tap_end) = UnixDatagram::pair().unwrap();
+        tap_end.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        (
+            Tap::new_for_fuzzing(File::from(OwnedFd::from(tap_end)), "test"),
+            peer,
+        )
+    }
+
+    fn setup_chain_queue(mem: &GuestMemoryMmap<AtomicBitmap>, descs: &[(u64, u32, u16)]) -> Queue {
+        let vq = MockSplitQueue::new(mem, 16);
+        let last = descs.len() - 1;
+        let next = VRING_DESC_F_NEXT as u16;
+        let raw: Vec<_> = descs
+            .iter()
+            .enumerate()
+            .map(|(i, &(addr, len, flags))| {
+                let (flags, next_idx) = if i < last {
+                    (flags | next, (i + 1) as u16)
+                } else {
+                    (flags, 0)
+                };
+                RawDescriptor::from(Descriptor::new(addr, len, flags, next_idx))
+            })
+            .collect();
+        vq.add_desc_chains(&raw, 0).unwrap();
+        vq.create_queue().unwrap()
+    }
 
     #[test]
     fn tx_header_must_be_complete() {
@@ -724,8 +719,7 @@ mod tests {
         const DATA1: u64 = 0x40000;
         const SMALL_FRAME: usize = 64;
 
-        let mem =
-            GuestMemoryMmap::<AtomicBitmap>::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mem = test_mem(TEST_MEM_SIZE);
         // Two TX chains: a frame larger than the socket send buffer, then a
         // small one
         let vq = MockSplitQueue::new(&mem, 16);
@@ -794,39 +788,19 @@ mod tests {
         let page_size = get_page_size();
         let buf0 = 16 * page_size;
         let buf1 = 32 * page_size;
-        let mem = GuestMemoryMmap::<AtomicBitmap>::from_ranges(&[(
-            GuestAddress(0),
-            256 * page_size as usize,
-        )])
-        .unwrap();
+        let mem = test_mem(256 * page_size as usize);
+        let write = VRING_DESC_F_WRITE as u16;
         // One RX chain: one page at buf0, two pages at buf1
-        let vq = MockSplitQueue::new(&mem, 16);
-        vq.add_desc_chains(
+        let mut queue = setup_chain_queue(
+            &mem,
             &[
-                RawDescriptor::from(Descriptor::new(
-                    buf0,
-                    page_size as u32,
-                    (VRING_DESC_F_WRITE | VRING_DESC_F_NEXT) as u16,
-                    1,
-                )),
-                RawDescriptor::from(Descriptor::new(
-                    buf1,
-                    2 * page_size as u32,
-                    VRING_DESC_F_WRITE as u16,
-                    0,
-                )),
+                (buf0, page_size as u32, write),
+                (buf1, 2 * page_size as u32, write),
             ],
-            0,
-        )
-        .unwrap();
-        let mut queue: Queue = vq.create_queue().unwrap();
+        );
         // A frame that spills from the first buffer into the second one
-        let tap = {
-            let (tx, rx) = UnixDatagram::pair().unwrap();
-            rx.set_nonblocking(true).unwrap();
-            tx.send(&vec![FILL; page_size as usize + SPILL]).unwrap();
-            Tap::new_for_fuzzing(File::from(OwnedFd::from(rx)), "test")
-        };
+        let (tap, peer) = test_tap();
+        peer.send(&vec![FILL; page_size as usize + SPILL]).unwrap();
 
         // readv() writes into guest memory through raw pointers, which the
         // vm-memory dirty bitmap cannot see. The device must mark those bytes
@@ -845,46 +819,170 @@ mod tests {
     }
 
     #[test]
-    fn rx_rejects_head_shorter_than_header() {
+    fn rx_receives_split_header_across_wrapped_chain() {
+        const BUFS: [u64; 3] = [0x10000, 0x20000, 0x30000];
+        const SLOTS: [u16; 3] = [15, 0, 1];
+        const CANARY: u8 = 0xcd;
+
+        for (first, second) in [(5, 9), (11, 1), (1, 1)] {
+            for packet_len in [100, 5] {
+                let mem = test_mem(TEST_MEM_SIZE);
+                let vq = MockSplitQueue::new(&mem, 16);
+                let lens = [first, second, 100 - first - second];
+                for i in 0..3 {
+                    mem.write_slice(&[CANARY; 101], GuestAddress(BUFS[i]))
+                        .unwrap();
+                    vq.desc_table()
+                        .store(
+                            SLOTS[i],
+                            RawDescriptor::from(Descriptor::new(
+                                BUFS[i],
+                                lens[i],
+                                (VRING_DESC_F_WRITE | if i < 2 { VRING_DESC_F_NEXT } else { 0 })
+                                    as u16,
+                                if i < 2 { SLOTS[i + 1] } else { 0 },
+                            )),
+                        )
+                        .unwrap();
+                }
+                vq.avail().ring().ref_at(15).unwrap().store(15);
+                vq.avail().idx().store(16);
+                let mut queue: Queue = vq.create_queue().unwrap();
+                queue.set_next_avail(15);
+                queue.set_next_used(15);
+                vq.used().idx().store(15);
+                let (tap, peer) = test_tap();
+                peer.send(&vec![0xab; packet_len]).unwrap();
+                let mut rx = RxVirtio::new();
+                rx.process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+                    .unwrap();
+
+                let mut expected = [CANARY; 100];
+                expected[..packet_len].fill(0xab);
+                let valid = packet_len >= vnet_hdr_len();
+                expected[10..12].copy_from_slice(&u16::from(valid).to_le_bytes());
+                let mut received = Vec::new();
+                for (addr, len) in BUFS.iter().zip(lens) {
+                    let mut buf = vec![0; len as usize];
+                    mem.read_slice(&mut buf, GuestAddress(*addr)).unwrap();
+                    received.extend_from_slice(&buf);
+                    assert_eq!(
+                        mem.read_obj::<u8>(GuestAddress(*addr + u64::from(len)))
+                            .unwrap(),
+                        CANARY
+                    );
+                }
+                assert_eq!(received, expected);
+                assert_eq!(u16::from_le(vq.used().idx().load()), 16);
+                let used = vq.used().ring().ref_at(15).unwrap().load();
+                assert_eq!(
+                    (used.id(), used.len()),
+                    (15, if valid { packet_len as u32 } else { 0 })
+                );
+                assert_eq!(rx.counter_frames.0, u64::from(valid));
+                assert_eq!(
+                    rx.counter_bytes.0,
+                    if valid {
+                        (packet_len - vnet_hdr_len()) as u64
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rx_rejects_chain_shorter_than_header() {
         const BUF0: u64 = 0x10000;
         const BUF1: u64 = 0x20000;
         const CANARY: u8 = 0xcd;
 
-        let mem =
-            GuestMemoryMmap::<AtomicBitmap>::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mem = test_mem(TEST_MEM_SIZE);
         mem.write_slice(&[CANARY; 16], GuestAddress(BUF0)).unwrap();
-        // One RX chain whose head holds a single byte, followed by a page
-        let vq = MockSplitQueue::new(&mem, 16);
-        vq.add_desc_chains(
-            &[
-                RawDescriptor::from(Descriptor::new(
-                    BUF0,
-                    1,
-                    (VRING_DESC_F_WRITE | VRING_DESC_F_NEXT) as u16,
-                    1,
-                )),
-                RawDescriptor::from(Descriptor::new(BUF1, 0x1000, VRING_DESC_F_WRITE as u16, 0)),
-            ],
-            0,
-        )
-        .unwrap();
-        let mut queue: Queue = vq.create_queue().unwrap();
-        let tap = {
-            let (tx, rx) = UnixDatagram::pair().unwrap();
-            rx.set_nonblocking(true).unwrap();
-            tx.send(&[0xab; 100]).unwrap();
-            Tap::new_for_fuzzing(File::from(OwnedFd::from(rx)), "test")
-        };
+        let write = VRING_DESC_F_WRITE as u16;
+        // One RX chain with only eleven bytes in total.
+        let mut queue = setup_chain_queue(&mem, &[(BUF0, 1, write), (BUF1, 10, write)]);
+        let (tap, peer) = test_tap();
+        peer.send(&[0xab; 100]).unwrap();
 
         let result = RxVirtio::new().process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
 
-        assert!(matches!(
-            result,
-            Err(NetQueuePairError::DescriptorInvalidHeader)
-        ));
+        assert_matches!(result, Err(NetQueuePairError::DescriptorInvalidHeader));
         // The device must not write num_buffers past the one byte it was given
         let mut buf = [0u8; 16];
         mem.read_slice(&mut buf, GuestAddress(BUF0)).unwrap();
         assert_eq!(buf, [CANARY; 16]);
+    }
+
+    #[derive(Debug)]
+    struct RejectEmptyTranslation;
+
+    impl AccessPlatform for RejectEmptyTranslation {
+        fn translate_gva(&self, base: u64, size: u64, _access_type: AccessType) -> io::Result<u64> {
+            assert!(size > 0, "translate_gva called with zero size at {base:#x}");
+            Ok(base)
+        }
+
+        fn translate_gpa(&self, base: u64, _size: u64) -> io::Result<u64> {
+            Ok(base)
+        }
+    }
+
+    #[test]
+    fn tx_and_rx_skip_zero_length_translation() {
+        let mem = test_mem(TEST_MEM_SIZE);
+        let (tap, _peer) = test_tap();
+        let platform = RejectEmptyTranslation;
+        let write = VRING_DESC_F_WRITE as u16;
+
+        let mut queue = setup_chain_queue(&mem, &[(0, 0, 0)]);
+        let res =
+            TxVirtio::new(0).process_desc_chain(&mem, &tap, &mut queue, &mut None, Some(&platform));
+        assert_matches!(
+            res,
+            Err(NetQueuePairError::InvalidDescriptor(
+                CheckedDescriptorError::ZeroLength(_)
+            ))
+        );
+
+        let mut queue = setup_chain_queue(
+            &mem,
+            &[(0x10000, vnet_hdr_len() as u32, write), (0, 0, write)],
+        );
+        let res =
+            RxVirtio::new().process_desc_chain(&mem, &tap, &mut queue, &mut None, Some(&platform));
+        assert_matches!(
+            res,
+            Err(NetQueuePairError::InvalidDescriptor(
+                CheckedDescriptorError::ZeroLength(_)
+            ))
+        );
+    }
+
+    #[test]
+    fn tx_and_rx_reject_out_of_range_descriptors() {
+        const OOB_ADDR: u64 = TEST_MEM_SIZE as u64;
+
+        let mem = test_mem(TEST_MEM_SIZE);
+        let (tap, _peer) = test_tap();
+
+        let mut queue = setup_chain_queue(&mem, &[(OOB_ADDR, vnet_hdr_len() as u32, 0)]);
+        let res = TxVirtio::new(0).process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
+        assert_matches!(
+            res,
+            Err(NetQueuePairError::InvalidDescriptor(
+                CheckedDescriptorError::InvalidAddress(GuestAddress(OOB_ADDR))
+            ))
+        );
+
+        let mut queue = setup_chain_queue(&mem, &[(OOB_ADDR, 4, VRING_DESC_F_WRITE as u16)]);
+        let res = RxVirtio::new().process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
+        assert_matches!(
+            res,
+            Err(NetQueuePairError::InvalidDescriptor(
+                CheckedDescriptorError::InvalidAddress(GuestAddress(OOB_ADDR))
+            ))
+        );
     }
 }

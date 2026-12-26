@@ -53,13 +53,13 @@ pub enum VhdxHeaderError {
     InvalidVHDXSign,
     #[error("No valid header found")]
     NoValidHeader,
-    #[error("Failed to read File Type Identifier {0}")]
+    #[error("Failed to read File Type Identifier")]
     ReadFileTypeIdentifier(#[source] io::Error),
-    #[error("Failed to read headers {0}")]
+    #[error("Failed to read headers")]
     ReadHeader(#[source] io::Error),
-    #[error("Failed to read region table entries {0}")]
+    #[error("Failed to read region table entries")]
     ReadRegionTableEntries(#[source] io::Error),
-    #[error("Failed to read region table header {0}")]
+    #[error("Failed to read region table header")]
     ReadRegionTableHeader(#[source] io::Error),
     #[error("Failed to read region entries")]
     RegionEntryCollectionFailed,
@@ -73,7 +73,7 @@ pub enum VhdxHeaderError {
     SequenceNumberOverflow,
     #[error("We do not recognize this entry")]
     UnrecognizedRegionEntry,
-    #[error("Failed to write header {0}")]
+    #[error("Failed to write header")]
     WriteHeader(#[source] io::Error),
 }
 
@@ -232,6 +232,7 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
+#[derive(Debug)]
 pub(super) struct RegionInfo {
     pub bat_entry: RegionTableEntry,
     pub mdr_entry: RegionTableEntry,
@@ -419,6 +420,8 @@ fn calculate_checksum(buffer: &mut [u8], csum_offset: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use zerocopy::{FromBytes, IntoBytes};
 
     use super::{
@@ -510,8 +513,9 @@ mod tests {
             ],
         );
         let res = RegionInfo::new(&af, region_start, 2);
-        assert!(
-            matches!(res, Err(VhdxHeaderError::RegionOverlap)),
+        assert_matches!(
+            res,
+            Err(VhdxHeaderError::RegionOverlap),
             "expected RegionOverlap for an overlapping region table"
         );
     }
@@ -529,8 +533,9 @@ mod tests {
             &[region_entry(BAT_GUID, u64::MAX, 0x1000)],
         );
         let res = RegionInfo::new(&af, region_start, 1);
-        assert!(
-            matches!(res, Err(VhdxHeaderError::RegionEntryOverflow(..))),
+        assert_matches!(
+            res,
+            Err(VhdxHeaderError::RegionEntryOverflow(..)),
             "expected RegionEntryOverflow for a wrapping region entry"
         );
     }

@@ -40,9 +40,11 @@ use serde::{Deserialize, Serialize};
 pub use sparse::{BLKDISCARD, BLKZEROOUT};
 use thiserror::Error;
 use virtio_bindings::virtio_blk::*;
-use vm_memory::{ByteValued, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryError};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryError};
+use vm_virtio::checked_descriptor::CheckedDescriptorError;
 use vmm_sys_util::fallocate::{FallocateMode, fallocate};
 use vmm_sys_util::{aio, ioctl_io_nr, ioctl_ior_nr};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::async_io::AsyncIoError;
 use crate::error::{BlockError, BlockErrorKind, BlockResult, ErrorOp};
@@ -55,14 +57,14 @@ pub enum Error {
     GuestMemory(#[source] GuestMemoryError),
     #[error("Guest address {0:?} with sector offset {1} would overflow a usize")]
     CheckedOffset(GuestAddress, usize /* sector offset */),
-    #[error("Guest gave us a write only descriptor that protocol says to read from")]
-    UnexpectedWriteOnlyDescriptor,
-    #[error("Guest gave us a read only descriptor that protocol says to write to")]
-    UnexpectedReadOnlyDescriptor,
+    #[error("Invalid descriptor")]
+    InvalidDescriptor(#[source] CheckedDescriptorError),
     #[error("Guest gave us too few descriptors in a descriptor chain")]
     DescriptorChainTooShort,
     #[error("Guest gave us a descriptor that was too short to use")]
     DescriptorLengthTooSmall,
+    #[error("GET_ID buffer of {len} bytes is smaller than the {needed}-byte serial")]
+    GetIdBufferTooSmall { len: u32, needed: usize },
     #[error("Getting a block's metadata failed")]
     GetFileMetadata(#[source] io::Error),
     #[error("The requested operation would cause a seek beyond disk end")]
@@ -196,7 +198,18 @@ fn sector<M: GuestMemoryBackend>(mem: &M, desc_addr: GuestAddress) -> result::Re
     mem.read_obj(addr).map_err(Error::GuestMemory)
 }
 
-#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    FromBytes,
+    Immutable,
+    IntoBytes,
+    KnownLayout,
+)]
 #[repr(C, packed)]
 pub struct VirtioBlockConfig {
     pub capacity: u64,
@@ -219,18 +232,13 @@ pub struct VirtioBlockConfig {
     pub write_zeroes_may_unmap: u8,
     pub unused1: [u8; 3],
 }
-#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 pub struct VirtioBlockGeometry {
     pub cylinders: u16,
     pub heads: u8,
     pub sectors: u8,
 }
-
-// SAFETY: data structure only contain a series of integers
-unsafe impl ByteValued for VirtioBlockConfig {}
-// SAFETY: data structure only contain a series of integers
-unsafe impl ByteValued for VirtioBlockGeometry {}
 
 /// Check if aio can be used on the current system.
 pub fn block_aio_is_supported() -> bool {
@@ -470,6 +478,21 @@ pub enum ImageType {
     Unknown,
 }
 
+impl ImageType {
+    pub fn selectable() -> impl Iterator<Item = Self> {
+        // Unknown is left out: it stands for an unset image_type and cannot
+        // be selected by name.
+        [
+            ImageType::Raw,
+            ImageType::Qcow2,
+            ImageType::FixedVhd,
+            ImageType::Vhdx,
+            ImageType::FlatVmdk,
+        ]
+        .into_iter()
+    }
+}
+
 impl fmt::Display for ImageType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -483,7 +506,12 @@ impl fmt::Display for ImageType {
     }
 }
 
+#[derive(Debug, Error)]
 pub enum ImageTypeParseError {
+    #[error(
+        "Invalid image type {0:?}, expected one of {names}",
+        names = ImageType::selectable().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")
+    )]
     InvalidValue(String),
 }
 
@@ -491,14 +519,10 @@ impl FromStr for ImageType {
     type Err = ImageTypeParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "vmdk" => Ok(ImageType::FlatVmdk),
-            "vhd" => Ok(ImageType::FixedVhd),
-            "qcow2" => Ok(ImageType::Qcow2),
-            "raw" => Ok(ImageType::Raw),
-            "vhdx" => Ok(ImageType::Vhdx),
-            _ => Err(ImageTypeParseError::InvalidValue(s.to_string())),
-        }
+        let name = s.to_lowercase();
+        ImageType::selectable()
+            .find(|t| t.to_string() == name)
+            .ok_or_else(|| ImageTypeParseError::InvalidValue(s.to_string()))
     }
 }
 
@@ -537,11 +561,11 @@ pub fn validate_image_type(f: &mut File, image_type: ImageType) -> BlockResult<b
     }
 
     match image_type {
-        ImageType::Qcow2 => Ok(u32::from_be_bytes(block[0..4].try_into().unwrap()) == QCOW_MAGIC),
+        ImageType::Qcow2 => Ok(u32::from_be_bytes(*block[0..4].as_array().unwrap()) == QCOW_MAGIC),
         ImageType::FixedVhd => formats::vhd::is_fixed_vhd(f).map_err(|e| {
             BlockError::new(BlockErrorKind::Io, e).with_op(ErrorOp::ValidateImageType)
         }),
-        ImageType::Vhdx => Ok(u64::from_le_bytes(block[0..8].try_into().unwrap()) == VHDX_SIGN),
+        ImageType::Vhdx => Ok(u64::from_le_bytes(*block[0..8].as_array().unwrap()) == VHDX_SIGN),
         ImageType::FlatVmdk => {
             if formats::vmdk::has_descriptor_header(&block) {
                 formats::vmdk::is_flat_vmdk(f).map_err(|e| {

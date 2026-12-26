@@ -33,7 +33,6 @@
 pub mod dbus;
 pub mod http;
 
-use std::collections::HashSet;
 use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::fd::RawFd;
@@ -57,7 +56,8 @@ pub use self::http::{start_http_fd_thread, start_http_path_thread};
 use crate::Error as VmmError;
 use crate::config::{
     Error as ConfigError, RestoreConfig, RestoredVfioConfig, Result as ConfigResult,
-    VmMemoryZoneUpdateData, take_inherited_fd, validate_inherited_fds,
+    ValidationError, VmMemoryZoneUpdateData, VmSnapshotConfig, take_inherited_fd,
+    validate_inherited_fds, validate_zone_updates,
 };
 use crate::device_tree::DeviceTree;
 use crate::external_fds::{ExternalFds, Target};
@@ -237,7 +237,7 @@ pub struct VmmPingResponse {
     pub build_version: String,
     pub version: String,
     pub pid: i64,
-    pub features: Vec<String>,
+    pub features: Box<[String]>,
 }
 
 #[serde_with::skip_serializing_none]
@@ -269,12 +269,6 @@ pub struct VmRemoveDeviceData {
 }
 
 #[derive(Clone, Deserialize, Serialize, Default, Debug)]
-pub struct VmSnapshotConfig {
-    /// The snapshot destination URL
-    pub destination_url: String,
-}
-
-#[derive(Clone, Deserialize, Serialize, Default, Debug)]
 pub struct VmCoredumpData {
     /// The coredump destination file
     pub destination_url: String,
@@ -292,10 +286,9 @@ pub enum MigrationMode {
     #[default]
     Precopy,
     /// Resume the destination first and fault guest pages in on demand.
-    /// This is an experimental mode. It uses a single connection even
-    /// when parallel connections are configured. Pages are served on
-    /// demand, but a background faulting mechanism also pulls in the
-    /// remaining pages to speed up completion.
+    /// This is an experimental mode. Pages are served on demand, but a
+    /// background faulting mechanism also pulls in the remaining pages to
+    /// speed up completion.
     Postcopy,
 }
 
@@ -317,6 +310,8 @@ impl FromStr for MigrationMode {
 pub struct VmReceiveMigrationData {
     /// URL for the reception of migration state
     pub receiver_url: String,
+    #[serde(default)]
+    pub clock_restore_mode: hypervisor::SnapshotClockMode,
     /// Directory containing the TLS server certificate (`server-cert.pem`),
     /// the TLS server key (`server-key.pem`), and the server's TLS root CA
     /// certificate (`ca-cert.pem`).
@@ -327,15 +322,16 @@ pub struct VmReceiveMigrationData {
     /// Optional VFIO device id to cdev FD pairs, used to substitute each
     /// device's saved path or stale FD in the received VmConfig.
     /// Deprecated: use `external_fds` with VFIO targets instead.
+    // Optional on purpose: unlike a missing list, an empty one reserves the iommufd slot.
     #[serde(default)]
-    pub vfio_fds: Option<Vec<RestoredVfioConfig>>,
+    pub vfio_fds: Option<Box<[RestoredVfioConfig]>>,
     /// Deprecated: use `external_fds` with an IOMMU target instead.
     // Deserialized FDs are discarded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iommufd_fd: ExternalFd,
     /// Optional memory zone update data
     #[serde(default)]
-    pub zone_updates: Vec<VmMemoryZoneUpdateData>,
+    pub zone_updates: Box<[VmMemoryZoneUpdateData]>,
     /// Enable the background thread for faulting all remaining pages.
     #[serde(default = "default_receive_migration_background_fetch_pages")]
     pub background_fetch_pages: bool,
@@ -364,7 +360,7 @@ pub enum VmReceiveMigrationConfigError {
     #[error("Error parsing receive migration parameters")]
     ParseError(#[source] OptionParserError),
     /// Variant returned of validation of `receiver_url` failed.
-    #[error("Expected receiver_url in the form of either `tcp:<host>:<port>` or `unix:<path>:`")]
+    #[error("Expected receiver_url in the form of either `tcp:<host>:<port>` or `unix:<path>`")]
     MalformedReceiverUrl(#[source] TcpAddressParseError),
     /// TLS encryption cannot be used for UNIX sockets. It is therefore
     /// forbidden to use TLS encryption with UNIX sockets.
@@ -372,17 +368,14 @@ pub enum VmReceiveMigrationConfigError {
     TlsEncryptionUsedForUnixSocket,
     /// The `receiver_url` does not contain one of the supported
     /// prefixes. Supported prefixes are "tcp" and "unix".
-    #[error("Expected receiver_url to either use `tcp` or `unix` prefix")]
-    InvalidSocketPrefix,
+    #[error("Invalid receiver_url {0:?}, expected `tcp:<host>:<port>` or `unix:<path>`")]
+    InvalidSocketPrefix(String),
     /// The TLS configuration is invalid.
     #[error("Invalid TLS configuration for receive-migration")]
     InvalidTlsConfiguration(#[source] TlsConfigError),
-    /// Multiple updates for the same memory zone were defined.
-    #[error("More than one update was defined for at least one memory zone")]
-    MultipleMemoryZoneUpdates,
-    /// An update with an empty memory zone ID was specified.
-    #[error("One or more memory zone updates contained an empty ID")]
-    MemoryZoneUpdatesEmptyId,
+    /// The memory zone updates are invalid.
+    #[error("Invalid memory zone updates for receive-migration")]
+    InvalidZoneUpdates(#[source] ValidationError),
     /// A new console output is invalid.
     #[error("Invalid console output for receive-migration")]
     InvalidConsoleOutput(#[source] ConfigError),
@@ -393,8 +386,9 @@ impl VmReceiveMigrationData {
         \"<receiver_url>\" or \"receiver_url=<url>[,tls_dir=<path>]\
         [,external_fds=[net(<id>)@[<fd>,...],vfio(<id>)@[<fd>],iommu@[<fd>]]]\
         [,zone_updates=[<id@host_numa_node>]][,background_fetch_pages=on|off]\
-        [,serial_file=<path>|serial_socket=<path>|serial_tcp=<ip>:<port>]\
-        [,console_file=<path>|console_socket=<path>|console_tcp=<ip>:<port>]\"\
+        [,clock_restore_mode=advance|preserve]\
+        [,serial_file=<path>|serial_socket=<path>|serial_tcp=<ip>:<port>|serial_tee=[<output>,file=<path>]]\
+        [,console_file=<path>|console_socket=<path>|console_tcp=<ip>:<port>|console_tee=[<output>,file=<path>]]\"\
         \n`vfio_fds=<list_of_vfio_ids_with_their_associated_fd>` and \
         `iommufd_fd=<fd>` are deprecated; use `external_fds` instead. \
         Do not combine the two formats.";
@@ -406,14 +400,15 @@ impl VmReceiveMigrationData {
         validate_inherited_fds([migration])?;
         let mut parser = OptionParser::new();
         parser
+            .add("background_fetch_pages")
+            .add("clock_restore_mode")
+            .add("external_fds")
+            .add("iommufd_fd")
             .add("receiver_url")
             .add("tls_dir")
             .add("vfio_fds")
-            .add("iommufd_fd")
             .add("zone_updates")
-            .add("background_fetch_pages")
-            .add_all(ConsoleOutput::UPDATE_OPTIONS)
-            .add("external_fds");
+            .add_all(ConsoleOutput::UPDATE_OPTIONS);
         parser
             .parse(migration)
             .map_err(VmReceiveMigrationConfigError::ParseError)?;
@@ -445,7 +440,7 @@ impl VmReceiveMigrationData {
                             fd: unsafe { take_inherited_fd(fd) }?,
                         })
                     })
-                    .collect::<ConfigResult<Vec<_>>>()
+                    .collect::<ConfigResult<Box<[_]>>>()
             })
             .transpose()?;
         let mut iommufd_fd = parser
@@ -456,16 +451,16 @@ impl VmReceiveMigrationData {
             .transpose()?
             .unwrap_or_default();
 
-        let zone_updates: Vec<VmMemoryZoneUpdateData> = parser
+        let zone_updates: Box<[VmMemoryZoneUpdateData]> = parser
             .convert::<TupleList<String, u32>>("zone_updates")
             .map_err(VmReceiveMigrationConfigError::ParseError)?
-            .map_or(Vec::new(), |v| {
+            .map_or(Box::default(), |v| {
                 v.0.into_iter()
                     .map(|Tuple(id, host_numa_node)| VmMemoryZoneUpdateData { id, host_numa_node })
                     .collect()
             });
         let mut external_fds: ExternalFds = parser
-            .convert::<TupleList<Target, Vec<u64>>>("external_fds")
+            .convert::<TupleList<Target, Box<[u64]>>>("external_fds")
             .map_err(VmReceiveMigrationConfigError::ParseError)?
             .map(|v| {
                 // SAFETY: The caller transfers ownership of the inherited CLI descriptors.
@@ -492,6 +487,10 @@ impl VmReceiveMigrationData {
 
         let data = Self {
             receiver_url,
+            clock_restore_mode: parser
+                .convert("clock_restore_mode")
+                .map_err(VmReceiveMigrationConfigError::ParseError)?
+                .unwrap_or_default(),
             tls_dir,
             vfio_fds,
             iommufd_fd,
@@ -520,7 +519,9 @@ impl VmReceiveMigrationData {
                 return Err(VmReceiveMigrationConfigError::TlsEncryptionUsedForUnixSocket);
             }
         } else {
-            return Err(VmReceiveMigrationConfigError::InvalidSocketPrefix);
+            return Err(VmReceiveMigrationConfigError::InvalidSocketPrefix(
+                self.receiver_url.clone(),
+            ));
         }
 
         if let Some(tls_dir) = &self.tls_dir {
@@ -528,19 +529,8 @@ impl VmReceiveMigrationData {
                 .map_err(VmReceiveMigrationConfigError::InvalidTlsConfiguration)?;
         }
 
-        let unique_zones = self
-            .zone_updates
-            .iter()
-            .map(|update| update.id.as_str())
-            .collect::<HashSet<_>>();
-        if self.zone_updates.len() != unique_zones.len() {
-            return Err(VmReceiveMigrationConfigError::MultipleMemoryZoneUpdates);
-        }
-        if unique_zones.contains("") {
-            return Err(VmReceiveMigrationConfigError::MemoryZoneUpdatesEmptyId);
-        }
-
-        Ok(())
+        validate_zone_updates(&self.zone_updates)
+            .map_err(VmReceiveMigrationConfigError::InvalidZoneUpdates)
     }
 }
 
@@ -577,6 +567,9 @@ pub enum VmSendMigrationConfigError {
         "Error validating send migration parameters: destination_url must use tcp:<host>:<port> or unix:<path>."
     )]
     InvalidDestinationUrl(#[source] TcpAddressParseError),
+
+    #[error("Invalid TLS configuration for send-migration")]
+    InvalidTlsConfiguration(#[source] TlsConfigError),
 
     #[error("Error validating send migration parameters: {0}")]
     ValidationError(String),
@@ -637,7 +630,7 @@ impl VmSendMigrationData {
 
     // Same as QEMU.
     pub const DEFAULT_DOWNTIME: Duration = Duration::from_millis(300);
-    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60 * 60 /* one hour */);
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_hours(1);
 
     fn default_downtime_ms() -> NonZeroU64 {
         let ms_u64 = u64::try_from(Self::DEFAULT_DOWNTIME.as_millis()).unwrap();
@@ -822,24 +815,14 @@ impl VmSendMigrationData {
         }
 
         if let Some(tls_dir) = &self.tls_dir {
-            validate_tls_dir(tls_dir, TlsEndpoint::Client).map_err(|e| {
-                VmSendMigrationConfigError::ValidationError(format!(
-                    "invalid TLS configuration for send-migration: {e}"
-                ))
-            })?;
+            validate_tls_dir(tls_dir, TlsEndpoint::Client)
+                .map_err(VmSendMigrationConfigError::InvalidTlsConfiguration)?;
         }
 
         #[expect(deprecated)]
         if self.local && matches!(self.memory_mode, MigrationMode::Postcopy) {
             return Err(VmSendMigrationConfigError::ValidationError(
                 "memory_mode=postcopy and the deprecated local option are mutually exclusive."
-                    .to_string(),
-            ));
-        }
-
-        if matches!(self.memory_mode, MigrationMode::Postcopy) && self.connections.get() > 1 {
-            return Err(VmSendMigrationConfigError::ValidationError(
-                "memory_mode=postcopy currently requires a single connection (connections=1)."
                     .to_string(),
             ));
         }
@@ -877,7 +860,7 @@ pub trait RequestHandler {
 
     fn vm_resume(&mut self) -> Result<(), VmError>;
 
-    fn vm_snapshot(&mut self, destination_url: &str) -> Result<(), VmError>;
+    fn vm_snapshot(&mut self, config: &VmSnapshotConfig) -> Result<(), VmError>;
 
     fn vm_restore(&mut self, restore_cfg: RestoreConfig) -> Result<(), VmError>;
 
@@ -2072,7 +2055,7 @@ impl ApiAction for VmSnapshot {
             info!("API request event: VmSnapshot {config:?}");
 
             let response = vmm
-                .vm_snapshot(&config.destination_url)
+                .vm_snapshot(&config)
                 .map_err(ApiError::VmSnapshot)
                 .map(|_| ApiResponsePayload::Empty);
 
@@ -2198,7 +2181,7 @@ impl ApiAction for VmNmi {
 mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use std::{env, fs, process};
+    use std::{assert_matches, env, fs, process};
 
     use super::*;
     use crate::external_fds::tests::vfio_target;
@@ -2307,10 +2290,10 @@ mod tests {
             let result = unsafe {
                 VmReceiveMigrationData::parse(&format!("receiver_url=tcp:127.0.0.1:1234,{options}"))
             };
-            assert!(matches!(
+            assert_matches!(
                 result,
                 Err(VmReceiveMigrationConfigError::InvalidConsoleOutput(_))
-            ));
+            );
         }
     }
 
@@ -2323,10 +2306,11 @@ mod tests {
             data,
             VmReceiveMigrationData {
                 receiver_url: "tcp:192.168.1.1:8080".to_string(),
+                clock_restore_mode: hypervisor::SnapshotClockMode::Advance,
                 tls_dir: None,
                 vfio_fds: None,
                 iommufd_fd: Default::default(),
-                zone_updates: vec![],
+                zone_updates: Box::new([]),
                 background_fetch_pages: true,
                 serial: None,
                 console: None,
@@ -2357,7 +2341,7 @@ mod tests {
         // SAFETY: This test input contains no inherited descriptors.
         let data = unsafe {
             VmReceiveMigrationData::parse(&format!(
-                "receiver_url=tcp:192.168.1.1:8080,tls_dir={},serial_tcp=1.2.3.4:6789,console_file=/tmp/c",
+                "receiver_url=tcp:192.168.1.1:8080,tls_dir={},clock_restore_mode=preserve,serial_tcp=1.2.3.4:6789,console_file=/tmp/c",
                 tls_dir_path.display()
             ))
         }
@@ -2366,10 +2350,11 @@ mod tests {
             data,
             VmReceiveMigrationData {
                 receiver_url: "tcp:192.168.1.1:8080".to_string(),
+                clock_restore_mode: hypervisor::SnapshotClockMode::Preserve,
                 tls_dir: Some(tls_dir_path),
                 vfio_fds: None,
                 iommufd_fd: Default::default(),
-                zone_updates: vec![],
+                zone_updates: Box::new([]),
                 background_fetch_pages: true,
                 serial: Some(ConsoleOutput::Tcp {
                     tcp: TcpConsoleConfig {
@@ -2382,6 +2367,39 @@ mod tests {
                 }),
                 external_fds: Default::default(),
             }
+        );
+
+        let data =
+            // SAFETY: This test input contains no inherited descriptors.
+            unsafe {
+                VmReceiveMigrationData::parse(
+                    "receiver_url=tcp:192.168.1.1:8080,serial_tee=[socket=/tmp/s.sock,file=/tmp/s.log],console_tee=[pty,file=/tmp/c.log]",
+                )
+            }
+            .unwrap();
+        assert_eq!(
+            data.serial,
+            Some(ConsoleOutput::Tee {
+                tee: Box::new([
+                    ConsoleOutput::Socket {
+                        socket: PathBuf::from("/tmp/s.sock"),
+                    },
+                    ConsoleOutput::File {
+                        file: PathBuf::from("/tmp/s.log"),
+                    },
+                ]),
+            })
+        );
+        assert_eq!(
+            data.console,
+            Some(ConsoleOutput::Tee {
+                tee: Box::new([
+                    ConsoleOutput::Pty { file: None },
+                    ConsoleOutput::File {
+                        file: PathBuf::from("/tmp/c.log"),
+                    },
+                ]),
+            })
         );
 
         let tls_dir = TestDir::new("receive-empty-tls");
@@ -2397,50 +2415,42 @@ mod tests {
         // SAFETY: This test input contains no inherited descriptors.
         let e = unsafe { VmReceiveMigrationData::parse("receiver_url=file:///tmp/migration") }
             .unwrap_err();
-        assert!(
-            matches!(e, VmReceiveMigrationConfigError::InvalidSocketPrefix),
-            "Expected \"{:?}\"; got \"{e:?}\"",
-            VmReceiveMigrationConfigError::InvalidSocketPrefix,
+        assert_matches!(
+            e,
+            VmReceiveMigrationConfigError::InvalidSocketPrefix(url)
+                if url == "file:///tmp/migration"
         );
         let e =
             // SAFETY: This test input contains no inherited descriptors.
             unsafe { VmReceiveMigrationData::parse("receiver_url=tcp:192.168.1.1") }.unwrap_err();
-        assert!(
-            matches!(
-                e,
-                VmReceiveMigrationConfigError::MalformedReceiverUrl(
-                    TcpAddressParseError::MissingPort
-                )
-            ),
-            "Expected \"{:?}\"; got \"{e:?}\"",
+        assert_matches!(
+            e,
             VmReceiveMigrationConfigError::MalformedReceiverUrl(TcpAddressParseError::MissingPort),
+            "Expected \"{:?}\"; got \"{e:?}\"",
+            VmReceiveMigrationConfigError::MalformedReceiverUrl(TcpAddressParseError::MissingPort)
         );
         let e =
             // SAFETY: This test input contains no inherited descriptors.
             unsafe { VmReceiveMigrationData::parse("receiver_url=tcp:[2001:db8::1]") }.unwrap_err();
-        assert!(
-            matches!(
-                e,
-                VmReceiveMigrationConfigError::MalformedReceiverUrl(
-                    TcpAddressParseError::MissingPortSeparatorAfterBracketedHost
-                )
+        assert_matches!(
+            e,
+            VmReceiveMigrationConfigError::MalformedReceiverUrl(
+                TcpAddressParseError::MissingPortSeparatorAfterBracketedHost
             ),
             "Expected \"{:?}\"; got \"{e:?}\"",
             VmReceiveMigrationConfigError::MalformedReceiverUrl(
                 TcpAddressParseError::MissingPortSeparatorAfterBracketedHost
-            ),
+            )
         );
         let e =
             // SAFETY: This test input contains no inherited descriptors.
             unsafe { VmReceiveMigrationData::parse("receiver_url=unix:/tmp/sock,tls_dir=/tmp") }
                 .unwrap_err();
-        assert!(
-            matches!(
-                e,
-                VmReceiveMigrationConfigError::TlsEncryptionUsedForUnixSocket
-            ),
-            "Expected \"{:?}\"; got \"{e:?}\"",
+        assert_matches!(
+            e,
             VmReceiveMigrationConfigError::TlsEncryptionUsedForUnixSocket,
+            "Expected \"{:?}\"; got \"{e:?}\"",
+            VmReceiveMigrationConfigError::TlsEncryptionUsedForUnixSocket
         );
 
         // SAFETY: This test input contains no inherited descriptors.
@@ -2452,9 +2462,10 @@ mod tests {
         // Missing receiver_url in keyed form must fail.
         // SAFETY: This test input contains no inherited descriptors.
         let e = unsafe { VmReceiveMigrationData::parse("tls_dir=/tmp/certs") }.unwrap_err();
-        assert!(
-            matches!(e, VmReceiveMigrationConfigError::ParseError(_)),
-            "Expected \"ParseError\"; got \"{e:?}\"",
+        assert_matches!(
+            e,
+            VmReceiveMigrationConfigError::ParseError(_),
+            "Expected \"ParseError\"; got \"{e:?}\""
         );
 
         use std::os::fd::{AsRawFd, IntoRawFd};
@@ -2513,18 +2524,20 @@ mod tests {
             // SAFETY: This test input contains no inherited descriptors.
             unsafe { VmReceiveMigrationData::parse("receiver_url=unix:/tmp/sock,zone_updates=[]") }
                 .unwrap_err();
-        assert!(
-            matches!(e, VmReceiveMigrationConfigError::ParseError(_)),
-            "Expected \"ParseError\"; got \"{e:?}\"",
+        assert_matches!(
+            e,
+            VmReceiveMigrationConfigError::ParseError(_),
+            "Expected \"ParseError\"; got \"{e:?}\""
         );
         // SAFETY: This test input contains no inherited descriptors.
         let e = unsafe {
             VmReceiveMigrationData::parse("receiver_url=unix:/tmp/sock,zone_updates=[zone1 3]")
         }
         .unwrap_err();
-        assert!(
-            matches!(e, VmReceiveMigrationConfigError::ParseError(_)),
-            "Expected \"ParseError\"; got \"{e:?}\"",
+        assert_matches!(
+            e,
+            VmReceiveMigrationConfigError::ParseError(_),
+            "Expected \"ParseError\"; got \"{e:?}\""
         );
         // SAFETY: This test input contains no inherited descriptors.
         let e = unsafe {
@@ -2533,10 +2546,12 @@ mod tests {
             )
         }
         .unwrap_err();
-        assert!(
-            matches!(e, VmReceiveMigrationConfigError::MultipleMemoryZoneUpdates),
-            "Expected \"{:?}\"; got \"{e:?}\"",
-            VmReceiveMigrationConfigError::MultipleMemoryZoneUpdates,
+        assert_matches!(
+            &e,
+            VmReceiveMigrationConfigError::InvalidZoneUpdates(
+                ValidationError::MultipleMemoryZoneUpdates(id)
+            ) if id == "zone1",
+            "{e:?}"
         );
         //Mind the space before the second zone. If the whitespace isn't trimmed, we end up with two
         //different ID and the error does not trigger
@@ -2547,10 +2562,12 @@ mod tests {
             )
         }
         .unwrap_err();
-        assert!(
-            matches!(e, VmReceiveMigrationConfigError::MultipleMemoryZoneUpdates),
-            "Expected \"{:?}\"; got \"{e:?}\"",
-            VmReceiveMigrationConfigError::MultipleMemoryZoneUpdates,
+        assert_matches!(
+            &e,
+            VmReceiveMigrationConfigError::InvalidZoneUpdates(
+                ValidationError::MultipleMemoryZoneUpdates(id)
+            ) if id == "zone1",
+            "{e:?}"
         );
     }
 
@@ -2624,16 +2641,16 @@ mod tests {
 
         // Invalid destination URL scheme is rejected
         VmSendMigrationData::parse("destination_url=file:///tmp/migration").unwrap_err();
-        assert!(matches!(
+        assert_matches!(
             VmSendMigrationData::parse("destination_url=tcp:192.168.1.1").unwrap_err(),
             VmSendMigrationConfigError::InvalidDestinationUrl(TcpAddressParseError::MissingPort)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             VmSendMigrationData::parse("destination_url=tcp:[2001:db8::1]").unwrap_err(),
             VmSendMigrationConfigError::InvalidDestinationUrl(
                 TcpAddressParseError::MissingPortSeparatorAfterBracketedHost
             )
-        ));
+        );
 
         // Local migration requires a UNIX socket destination
         VmSendMigrationData::parse("destination_url=tcp:192.168.1.1:8080,local=yes").unwrap_err();
@@ -2683,7 +2700,7 @@ mod tests {
             }
         );
 
-        // Postcopy happy path (TCP only, single connection).
+        // Postcopy happy path (TCP only).
         let data =
             VmSendMigrationData::parse("destination_url=tcp:192.168.1.1:8080,memory_mode=postcopy")
                 .unwrap();
@@ -2693,11 +2710,11 @@ mod tests {
         VmSendMigrationData::parse("destination_url=unix:/tmp/sock,local=on,memory_mode=postcopy")
             .unwrap_err();
 
-        // memory_mode=postcopy + multi-connection must be rejected.
+        // memory_mode=postcopy + multi-connection is accepted.
         VmSendMigrationData::parse(
             "destination_url=tcp:192.168.1.1:8080,memory_mode=postcopy,connections=4",
         )
-        .unwrap_err();
+        .unwrap();
 
         // preserve_source is accepted together with local (offload snapshot).
         let data = VmSendMigrationData::parse(

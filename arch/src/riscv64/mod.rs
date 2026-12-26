@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use hypervisor::arch::riscv64::aia::Vaia;
 use log::{Level, log_enabled};
 use thiserror::Error;
-use vm_memory::{Address, GuestAddress, GuestMemoryAtomic, GuestMemoryBackend};
+use vm_memory::{Address, GuestAddress, GuestMemoryBackend};
 
 pub use self::fdt::DeviceInfoForFdt;
 use crate::{DeviceType, GuestMemory, PciSpaceInfo, RegionType};
@@ -36,7 +36,7 @@ pub const _NSIG: i32 = 65;
 pub enum Error {
     /// Failed to create a FDT.
     #[error("Failed to create a FDT")]
-    SetupFdt,
+    SetupFdt(#[source] vm_fdt::Error),
 
     /// Failed to write FDT to memory.
     #[error("Failed to write FDT to memory")]
@@ -45,10 +45,6 @@ pub enum Error {
     /// Failed to create a AIA.
     #[error("Failed to create a AIA")]
     SetupAia,
-
-    /// Failed to compute the initramfs address.
-    #[error("Failed to compute the initramfs address")]
-    InitramfsAddress,
 
     /// Error configuring the general purpose registers
     #[error("Error configuring the general purpose registers")]
@@ -83,7 +79,7 @@ pub struct EntryPoint {
 pub fn configure_vcpu(
     vcpu: &dyn hypervisor::Vcpu,
     id: u32,
-    boot_setup: Option<(EntryPoint, &GuestMemoryAtomic<GuestMemory>)>,
+    boot_setup: Option<(EntryPoint, &GuestMemory)>,
 ) -> super::Result<()> {
     if let Some((kernel_entry_point, _guest_memory)) = boot_setup {
         vcpu.setup_regs(
@@ -160,8 +156,12 @@ fn isa_string_from_host() -> Result<String, Error> {
 }
 
 /// Configures the system and should be called once per vm before starting vcpu threads.
-pub fn configure_system<T: DeviceInfoForFdt + Clone + Debug, S: ::std::hash::BuildHasher>(
-    guest_mem: &GuestMemory,
+pub fn configure_system<
+    T: DeviceInfoForFdt + Clone + Debug,
+    S: ::std::hash::BuildHasher,
+    M: GuestMemoryBackend,
+>(
+    guest_mem: &M,
     cmdline: &str,
     num_vcpu: u32,
     device_info: &HashMap<(DeviceType, String), T, S>,
@@ -182,7 +182,7 @@ pub fn configure_system<T: DeviceInfoForFdt + Clone + Debug, S: ::std::hash::Bui
         pci_space_info,
         timebase_frequency,
     )
-    .map_err(|_| Error::SetupFdt)?;
+    .map_err(Error::SetupFdt)?;
 
     if log_enabled!(Level::Debug) {
         fdt::print_fdt(&fdt_final);
@@ -194,7 +194,10 @@ pub fn configure_system<T: DeviceInfoForFdt + Clone + Debug, S: ::std::hash::Bui
 }
 
 /// Returns the memory address where the initramfs could be loaded.
-pub fn initramfs_load_addr(guest_mem: &GuestMemory, initramfs_size: usize) -> super::Result<u64> {
+pub fn initramfs_load_addr<M: GuestMemoryBackend>(
+    guest_mem: &M,
+    initramfs_size: usize,
+) -> super::Result<u64> {
     let round_to_pagesize = |size| (size + (super::PAGE_SIZE - 1)) & !(super::PAGE_SIZE - 1);
     match guest_mem
         .last_addr()
@@ -204,10 +207,14 @@ pub fn initramfs_load_addr(guest_mem: &GuestMemory, initramfs_size: usize) -> su
             if guest_mem.address_in_range(offset) {
                 Ok(offset.raw_value())
             } else {
-                Err(super::Error::PlatformSpecific(Error::InitramfsAddress))
+                Err(super::Error::InitramfsAddress {
+                    size: initramfs_size,
+                })
             }
         }
-        None => Err(super::Error::PlatformSpecific(Error::InitramfsAddress)),
+        None => Err(super::Error::InitramfsAddress {
+            size: initramfs_size,
+        }),
     }
 }
 

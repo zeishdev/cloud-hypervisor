@@ -4,7 +4,7 @@
 
 use std::net::IpAddr;
 use std::path::Path;
-use std::{fs, io, num, result};
+use std::result;
 
 use log::warn;
 use thiserror::Error;
@@ -13,53 +13,50 @@ use super::{MacAddr, Tap, TapError, vnet_hdr_len};
 
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("Failed to convert an hexadecimal string into an integer")]
-    ConvertHexStringToInt(#[source] num::ParseIntError),
-    #[error("Error related to the multiqueue support (no support TAP side)")]
-    MultiQueueNoTapSupport,
-    #[error("Error related to the multiqueue support (no support device side)")]
-    MultiQueueNoDeviceSupport,
-    #[error("Failed to read the TAP flags from sysfs")]
-    ReadSysfsTunFlags(#[source] io::Error),
-    #[error("Open tap device failed")]
-    TapOpen(#[source] TapError),
-    #[error("Setting tap IP and/or netmask failed")]
-    TapSetIpNetmask(#[source] TapError),
-    #[error("Setting MAC address failed")]
-    TapSetMac(#[source] TapError),
-    #[error("Setting vnet header size failed")]
-    TapSetVnetHdrSize(#[source] TapError),
-    #[error("Setting MTU failed")]
-    TapSetMtu(#[source] TapError),
-    #[error("Enabling tap interface failed")]
-    TapEnable(#[source] TapError),
+    #[error("Creating a new tap device failed")]
+    TapCreate(#[source] TapError),
+    #[error("Opening tap device {if_name} failed")]
+    TapOpen {
+        if_name: String,
+        #[source]
+        source: TapError,
+    },
+    #[error("Setting IP address {ip} on tap {if_name} failed")]
+    TapSetIpNetmask {
+        if_name: String,
+        ip: IpAddr,
+        #[source]
+        source: TapError,
+    },
+    #[error("Setting MAC address {mac} on tap {if_name} failed")]
+    TapSetMac {
+        if_name: String,
+        mac: MacAddr,
+        #[source]
+        source: TapError,
+    },
+    #[error("Setting vnet header size on tap {if_name} failed")]
+    TapSetVnetHdrSize {
+        if_name: String,
+        #[source]
+        source: TapError,
+    },
+    #[error("Setting MTU {mtu} on tap {if_name} failed")]
+    TapSetMtu {
+        if_name: String,
+        mtu: u16,
+        #[source]
+        source: TapError,
+    },
+    #[error("Enabling tap {if_name} failed")]
+    TapEnable {
+        if_name: String,
+        #[source]
+        source: TapError,
+    },
 }
 
 type Result<T> = result::Result<T, Error>;
-
-fn check_mq_support(if_name: &Option<&str>, queue_pairs: usize) -> Result<()> {
-    if let Some(tap_name) = if_name {
-        let mq = queue_pairs > 1;
-        let path = format!("/sys/class/net/{tap_name}/tun_flags");
-        // interface does not exist, check is not required
-        if !Path::new(&path).exists() {
-            return Ok(());
-        }
-        // TUNSETIFF refuses a mismatch too, so a denied read is not fatal.
-        let tun_flags_str = match fs::read_to_string(path) {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
-            r => r.map_err(Error::ReadSysfsTunFlags)?,
-        };
-        let tun_flags = i32::from_str_radix(tun_flags_str.trim().trim_start_matches("0x"), 16)
-            .map_err(Error::ConvertHexStringToInt)?;
-        if (tun_flags & libc::IFF_MULTI_QUEUE != 0) && !mq {
-            return Err(Error::MultiQueueNoDeviceSupport);
-        } else if (tun_flags & libc::IFF_MULTI_QUEUE == 0) && mq {
-            return Err(Error::MultiQueueNoTapSupport);
-        }
-    }
-    Ok(())
-}
 
 /// Opens a Tap device and configures it.
 ///
@@ -77,10 +74,14 @@ fn open_tap_rx_q_0(
     let tap_exists = if_name.is_some_and(|n| Path::new(&format!("/sys/class/net/{n}")).exists());
 
     let tap = match if_name {
-        Some(name) => Tap::open_named(name, num_rx_q, flags).map_err(Error::TapOpen)?,
+        Some(name) => Tap::open_named(name, num_rx_q, flags).map_err(|e| Error::TapOpen {
+            if_name: name.to_owned(),
+            source: e,
+        })?,
         // Create a new Tap device in Linux, if none was specified.
-        None => Tap::new(num_rx_q).map_err(Error::TapOpen)?,
+        None => Tap::new(num_rx_q).map_err(Error::TapCreate)?,
     };
+    let tap_name = tap.if_name_as_str();
     // Don't overwrite ip configuration of existing interfaces:
     if tap_exists && ip_addr.is_some() {
         warn!(
@@ -89,18 +90,36 @@ fn open_tap_rx_q_0(
         );
     } else if let Some(ip) = ip_addr {
         tap.set_ip_addr(ip, netmask)
-            .map_err(Error::TapSetIpNetmask)?;
+            .map_err(|e| Error::TapSetIpNetmask {
+                if_name: tap_name.to_owned(),
+                ip,
+                source: e,
+            })?;
     }
     if let Some(mac) = host_mac {
-        tap.set_mac_addr(mac).map_err(Error::TapSetMac)?;
+        tap.set_mac_addr(mac).map_err(|e| Error::TapSetMac {
+            if_name: tap_name.to_owned(),
+            mac,
+            source: e,
+        })?;
     }
     if let Some(mtu) = mtu {
-        tap.set_mtu(mtu as i32).map_err(Error::TapSetMtu)?;
+        tap.set_mtu(mtu as i32).map_err(|e| Error::TapSetMtu {
+            if_name: tap_name.to_owned(),
+            mtu,
+            source: e,
+        })?;
     }
-    tap.enable().map_err(Error::TapEnable)?;
+    tap.enable().map_err(|e| Error::TapEnable {
+        if_name: tap_name.to_owned(),
+        source: e,
+    })?;
 
     tap.set_vnet_hdr_size(vnet_hdr_len() as i32)
-        .map_err(Error::TapSetVnetHdrSize)?;
+        .map_err(|e| Error::TapSetVnetHdrSize {
+            if_name: tap_name.to_owned(),
+            source: e,
+        })?;
 
     Ok(tap)
 }
@@ -119,13 +138,6 @@ pub fn open_tap(
     let mut taps: Vec<Tap> = Vec::new();
     let mut ifname: String = String::new();
 
-    // In case the tap interface already exists, check if the number of
-    // queues is appropriate. The tap might not support multiqueue while
-    // the number of queues indicates the user expects multiple queues, or
-    // on the contrary, the tap might support multiqueue while the number
-    // of queues indicates the user doesn't expect multiple queues.
-    check_mq_support(&if_name, num_rx_q)?;
-
     for i in 0..num_rx_q {
         let tap: Tap;
         if i == 0 {
@@ -136,12 +148,35 @@ pub fn open_tap(
             // Set the name of the tap device we open in subsequent iterations.
             ifname = tap.if_name_as_str().to_string();
         } else {
-            tap = Tap::open_named(ifname.as_str(), num_rx_q, flags).map_err(Error::TapOpen)?;
+            tap =
+                Tap::open_named(ifname.as_str(), num_rx_q, flags).map_err(|e| Error::TapOpen {
+                    if_name: ifname.clone(),
+                    source: e,
+                })?;
 
             tap.set_vnet_hdr_size(vnet_hdr_len() as i32)
-                .map_err(Error::TapSetVnetHdrSize)?;
+                .map_err(|e| Error::TapSetVnetHdrSize {
+                    if_name: ifname.clone(),
+                    source: e,
+                })?;
         }
         taps.push(tap);
     }
     Ok(taps)
+}
+
+#[cfg(all(test, devcli_testenv))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_open_multiqueue_tap_with_single_queue_pair() {
+        let tap = Tap::new(2).unwrap();
+        let if_name = tap.if_name_as_str().to_string();
+
+        let taps = open_tap(Some(&if_name), None, None, None, None, 1, None).unwrap();
+
+        assert_eq!(taps.len(), 1);
+        assert_eq!(taps[0].if_name_as_str(), if_name);
+    }
 }

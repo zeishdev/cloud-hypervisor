@@ -15,11 +15,11 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex, Weak};
 use std::{io, result};
 
-use anyhow::anyhow;
 use event_monitor::event;
 use log::{error, info, warn};
 use seccompiler::SeccompAction;
@@ -28,17 +28,18 @@ use thiserror::Error;
 use virtio_queue::{DescriptorChain, Queue, QueueT};
 use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
 use vm_memory::{
-    Address, ByteValued, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic,
-    GuestMemoryBackend, GuestMemoryError, GuestMemoryLoadGuard, GuestMemoryRegion,
+    Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryError,
+    GuestMemoryRegion,
 };
 use vm_migration::protocol::MemoryRangeTable;
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
 use super::{
     ActivateError, ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError,
-    EpollHelperHandler, Error as DeviceError, VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice,
-    VirtioDeviceType,
+    EpollHelperHandler, Error as DeviceError, FeatureResult, VIRTIO_F_VERSION_1, VirtioCommon,
+    VirtioDevice, VirtioDeviceType,
 };
 use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
@@ -48,9 +49,18 @@ use crate::{GuestMemory, GuestRegion, VirtioInterrupt, VirtioInterruptType};
 const QUEUE_SIZE: u16 = 128;
 const QUEUE_SIZES: &[u16] = &[QUEUE_SIZE];
 
-// 128MiB is the standard memory block size in Linux. A virtio-mem region must
-// be aligned on this size, and the region size must be a multiple of it.
-pub const VIRTIO_MEM_ALIGN_SIZE: u64 = 128 << 20;
+// A virtio-mem region must be aligned to the Linux memory block size defined in
+// memory_block_size_bytes() (see linux/drivers/virtio/virtio_mem.c).
+// We align the virtio-mem region at the maximum architecturally possible Linux
+// memory block size.
+pub const VIRTIO_MEM_ALIGNMENT: u64 = if cfg!(target_arch = "aarch64") {
+    512 << 20
+} else if cfg!(target_arch = "x86_64") {
+    2 << 30
+} else {
+    128 << 20
+};
+
 // Use 2 MiB alignment so transparent hugepages can be used by KVM.
 const VIRTIO_MEM_DEFAULT_BLOCK_SIZE: u64 = 2 << 20;
 
@@ -114,12 +124,34 @@ pub enum Error {
     BufferLengthTooSmall,
     #[error("Guest sent us invalid request")]
     InvalidRequest,
-    #[error("Resize invalid argument")]
-    ResizeError(#[source] anyhow::Error),
-    #[error("Invalid configuration")]
-    ValidateError(#[source] anyhow::Error),
-    #[error("Failed discarding memory range")]
-    DiscardMemoryRange(#[source] io::Error),
+    #[error("New size {size:#x} is identical to the requested size")]
+    ResizeUnchanged { size: u64 },
+    #[error("New size {size:#x} exceeds the region size {region_size:#x}")]
+    ResizeTooBig { size: u64, region_size: u64 },
+    #[error("New size {size:#x} is not aligned to the block size {block_size:#x}")]
+    ResizeUnaligned { size: u64, block_size: u64 },
+    #[error("Failed to signal guest about resize")]
+    SignalGuestResize(#[source] io::Error),
+    #[error("Config field {field} {value:#x} is not aligned to the block size {block_size:#x}")]
+    UnalignedConfig {
+        field: &'static str,
+        value: u64,
+        block_size: u64,
+    },
+    #[error("Fallocate failed at region offset {offset:#x} with size {size:#x}")]
+    FallocateFail {
+        offset: u64,
+        size: u64,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Madvise failed at region offset {offset:#x} with size {size:#x}")]
+    MadviseFail {
+        offset: u64,
+        size: u64,
+        #[source]
+        source: io::Error,
+    },
     #[error("Failed DMA mapping")]
     DmaMap(#[source] ExternalDmaMappingError),
     #[error("Failed DMA unmapping")]
@@ -128,10 +160,14 @@ pub enum Error {
     InvalidDmaMappingHandler,
     #[error("Failed adding used index")]
     QueueAddUsed(#[source] virtio_queue::Error),
+    #[error("Failed to get queue event")]
+    ReadQueueEvent(#[source] io::Error),
+    #[error("Failed to signal used queue")]
+    SignalUsedQueue(#[source] DeviceError),
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 struct VirtioMemReq {
     req_type: u16,
     padding: [u16; 3],
@@ -140,22 +176,16 @@ struct VirtioMemReq {
     padding_1: [u16; 3],
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioMemReq {}
-
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 struct VirtioMemResp {
     resp_type: u16,
     padding: [u16; 3],
     state: u16,
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioMemResp {}
-
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, FromBytes, Immutable, IntoBytes)]
 pub struct VirtioMemConfig {
     // Block size and alignment. Cannot change.
     block_size: u64,
@@ -177,45 +207,22 @@ pub struct VirtioMemConfig {
     requested_size: u64,
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioMemConfig {}
-
 impl VirtioMemConfig {
     fn validate(&self) -> result::Result<(), Error> {
-        if !self.addr.is_multiple_of(self.block_size) {
-            return Err(Error::ValidateError(anyhow!(
-                "addr 0x{:x} is not aligned on block_size 0x{:x}",
-                self.addr,
-                self.block_size
-            )));
-        }
-        if !self.region_size.is_multiple_of(self.block_size) {
-            return Err(Error::ValidateError(anyhow!(
-                "region_size 0x{:x} is not aligned on block_size 0x{:x}",
-                self.region_size,
-                self.block_size
-            )));
-        }
-        if !self.usable_region_size.is_multiple_of(self.block_size) {
-            return Err(Error::ValidateError(anyhow!(
-                "usable_region_size 0x{:x} is not aligned on block_size 0x{:x}",
-                self.usable_region_size,
-                self.block_size
-            )));
-        }
-        if !self.plugged_size.is_multiple_of(self.block_size) {
-            return Err(Error::ValidateError(anyhow!(
-                "plugged_size 0x{:x} is not aligned on block_size 0x{:x}",
-                self.plugged_size,
-                self.block_size
-            )));
-        }
-        if !self.requested_size.is_multiple_of(self.block_size) {
-            return Err(Error::ValidateError(anyhow!(
-                "requested_size 0x{:x} is not aligned on block_size 0x{:x}",
-                self.requested_size,
-                self.block_size
-            )));
+        for (field, value) in [
+            ("addr", self.addr),
+            ("region_size", self.region_size),
+            ("usable_region_size", self.usable_region_size),
+            ("plugged_size", self.plugged_size),
+            ("requested_size", self.requested_size),
+        ] {
+            if !value.is_multiple_of(self.block_size) {
+                return Err(Error::UnalignedConfig {
+                    field,
+                    value,
+                    block_size: self.block_size,
+                });
+            }
         }
 
         Ok(())
@@ -223,21 +230,17 @@ impl VirtioMemConfig {
 
     fn resize(&mut self, size: u64) -> result::Result<(), Error> {
         if self.requested_size == size {
-            return Err(Error::ResizeError(anyhow!(
-                "new size 0x{size:x} and requested_size are identical"
-            )));
+            return Err(Error::ResizeUnchanged { size });
         } else if size > self.region_size {
-            return Err(Error::ResizeError(anyhow!(
-                "new size 0x{:x} is bigger than region_size 0x{:x}",
+            return Err(Error::ResizeTooBig {
                 size,
-                self.region_size
-            )));
+                region_size: self.region_size,
+            });
         } else if !size.is_multiple_of(self.block_size) {
-            return Err(Error::ResizeError(anyhow!(
-                "new size 0x{:x} is not aligned on block_size 0x{:x}",
+            return Err(Error::ResizeUnaligned {
                 size,
-                self.block_size
-            )));
+                block_size: self.block_size,
+            });
         }
 
         self.requested_size = size;
@@ -272,9 +275,11 @@ struct Request {
 }
 
 impl Request {
-    fn parse(
-        desc_chain: &mut DescriptorChain<GuestMemoryLoadGuard<GuestMemory>>,
-    ) -> result::Result<Request, Error> {
+    fn parse<M>(desc_chain: &mut DescriptorChain<M>) -> result::Result<Request, Error>
+    where
+        M: Deref,
+        M::Target: GuestMemoryBackend,
+    {
         let desc = desc_chain.next().ok_or(Error::DescriptorChainTooShort)?;
         // The descriptor contains the request type which MUST be readable.
         if desc.is_write_only() {
@@ -291,9 +296,10 @@ impl Request {
                 desc.addr(),
             )));
         }
-        let req: VirtioMemReq = desc_chain
+        let mut req = VirtioMemReq::new_zeroed();
+        desc_chain
             .memory()
-            .read_obj(desc.addr())
+            .read_slice(req.as_mut_bytes(), desc.addr())
             .map_err(Error::GuestMemory)?;
 
         let status_desc = desc_chain.next().ok_or(Error::DescriptorChainTooShort)?;
@@ -322,13 +328,18 @@ impl Request {
         })
     }
 
-    fn send_response(&self, mem: &GuestMemory, resp_type: u16, state: u16) -> Result<u32, Error> {
+    fn send_response<M: GuestMemoryBackend>(
+        &self,
+        mem: &M,
+        resp_type: u16,
+        state: u16,
+    ) -> Result<u32, Error> {
         let resp = VirtioMemResp {
             resp_type,
             state,
             ..Default::default()
         };
-        mem.write_obj(resp, self.status_addr)
+        mem.write_slice(resp.as_bytes(), self.status_addr)
             .map_err(Error::GuestMemory)?;
         Ok(size_of::<VirtioMemResp>() as u32)
     }
@@ -394,7 +405,7 @@ impl BlocksState {
 }
 
 struct MemEpollHandler {
-    mem: GuestMemoryAtomic<GuestMemory>,
+    mem: GuestMemory,
     region: Arc<GuestRegion>,
     host_fd: Option<RawFd>,
     blocks_state: Arc<Mutex<BlocksState>>,
@@ -460,9 +471,11 @@ impl MemEpollHandler {
                 )
             };
             if res != 0 {
-                let err = io::Error::last_os_error();
-                error!("Deallocating file space failed: {err}");
-                return Err(Error::DiscardMemoryRange(err));
+                return Err(Error::FallocateFail {
+                    offset,
+                    size,
+                    source: io::Error::last_os_error(),
+                });
             }
         }
 
@@ -481,9 +494,11 @@ impl MemEpollHandler {
                 )
             };
             if res != 0 {
-                let err = io::Error::last_os_error();
-                error!("Advising kernel about pages range failed: {err}");
-                return Err(Error::DiscardMemoryRange(err));
+                return Err(Error::MadviseFail {
+                    offset,
+                    size,
+                    source: io::Error::last_os_error(),
+                });
             }
         }
 
@@ -513,7 +528,7 @@ impl MemEpollHandler {
         }
 
         if !plug && let Err(e) = self.discard_memory_range(offset, size) {
-            error!("failed discarding memory range: {e:?}");
+            error!("failed discarding memory range: {e}");
             return VIRTIO_MEM_RESP_ERROR;
         }
 
@@ -535,8 +550,8 @@ impl MemEpollHandler {
                 for handler in &handlers {
                     if let Err(e) = handler.map(gpa, gpa, config.block_size) {
                         error!(
-                            "Failed DMA mapping addr 0x{:x} size 0x{:x}: {:?}",
-                            gpa, config.block_size, e
+                            "Failed DMA mapping addr 0x{gpa:x} size 0x{:x}: {e}",
+                            config.block_size
                         );
                         return VIRTIO_MEM_RESP_ERROR;
                     }
@@ -549,7 +564,7 @@ impl MemEpollHandler {
         } else {
             for handler in &handlers {
                 if let Err(e) = handler.unmap(addr, size) {
-                    error!("Failed DMA unmapping addr 0x{addr:x} size 0x{size:x}: {e:?}");
+                    error!("Failed DMA unmapping addr 0x{addr:x} size 0x{size:x}: {e}");
                     return VIRTIO_MEM_RESP_ERROR;
                 }
             }
@@ -563,7 +578,7 @@ impl MemEpollHandler {
     fn unplug_all(&mut self) -> u16 {
         let mut config = self.config.lock().unwrap();
         if let Err(e) = self.discard_memory_range(0, config.region_size) {
-            error!("failed discarding memory range: {e:?}");
+            error!("failed discarding memory range: {e}");
             return VIRTIO_MEM_RESP_ERROR;
         }
 
@@ -582,8 +597,8 @@ impl MemEpollHandler {
                     for handler in &handlers {
                         if let Err(e) = handler.unmap(gpa, config.block_size) {
                             error!(
-                                "Failed DMA unmapping addr 0x{:x} size 0x{:x}: {:?}",
-                                gpa, config.block_size, e
+                                "Failed DMA unmapping addr 0x{gpa:x} size 0x{:x}: {e}",
+                                config.block_size
                             );
                             return VIRTIO_MEM_RESP_ERROR;
                         }
@@ -628,7 +643,7 @@ impl MemEpollHandler {
 
     fn signal(&self, int_type: VirtioInterruptType) -> result::Result<(), DeviceError> {
         self.interrupt_cb.trigger(int_type).map_err(|e| {
-            error!("Failed to signal used queue: {e:?}");
+            error!("Failed to signal used queue: {e}");
             DeviceError::FailedSignalingUsedQueue(e)
         })
     }
@@ -692,23 +707,22 @@ impl EpollHelperHandler for MemEpollHandler {
         let ev_type = event.data as u16;
         match ev_type {
             QUEUE_AVAIL_EVENT => {
-                self.queue_evt.read().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to get queue event: {e:?}"))
-                })?;
+                self.queue_evt
+                    .read()
+                    .map_err(Error::ReadQueueEvent)
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
 
-                let needs_notification = self.process_queue().map_err(|e| {
-                    EpollHelperError::HandleEvent(anyhow!("Failed to process queue : {e:?}"))
-                })?;
+                let needs_notification = self
+                    .process_queue()
+                    .map_err(|e| EpollHelperError::ProcessQueue(e.into()))?;
                 if needs_notification {
-                    self.signal(VirtioInterruptType::Queue(0)).map_err(|e| {
-                        EpollHelperError::HandleEvent(anyhow!("Failed to signal used queue: {e:?}"))
-                    })?;
+                    self.signal(VirtioInterruptType::Queue(0))
+                        .map_err(Error::SignalUsedQueue)
+                        .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                 }
             }
             _ => {
-                return Err(EpollHelperError::HandleEvent(anyhow!(
-                    "Unexpected event: {ev_type}"
-                )));
+                return Err(EpollHelperError::UnexpectedEvent(ev_type));
             }
         }
         Ok(())
@@ -757,11 +771,14 @@ impl Mem {
         blocks_state: Arc<Mutex<BlocksState>>,
         state: Option<MemState>,
     ) -> io::Result<Mem> {
+        const VIRTIO_MEM_SIZE_MULTIPLE: u64 = 128 << 20;
+
         let region_len = region.len();
 
-        if region_len != region_len / VIRTIO_MEM_ALIGN_SIZE * VIRTIO_MEM_ALIGN_SIZE {
+        if !region_len.is_multiple_of(VIRTIO_MEM_SIZE_MULTIPLE) {
             return Err(io::Error::other(format!(
-                "Virtio-mem size is not aligned with {VIRTIO_MEM_ALIGN_SIZE}"
+                "Virtio-mem hotplug size must be a multiple of {} MiB",
+                VIRTIO_MEM_SIZE_MULTIPLE / (1 << 20),
             )));
         }
 
@@ -788,11 +805,7 @@ impl Mem {
             };
 
             if initial_size != 0 {
-                config.resize(initial_size).map_err(|e| {
-                    io::Error::other(format!(
-                        "Failed to resize virtio-mem configuration to {initial_size}: {e:?}"
-                    ))
-                })?;
+                config.resize(initial_size).map_err(io::Error::other)?;
             }
 
             if let Some(node_id) = numa_node_id {
@@ -802,9 +815,7 @@ impl Mem {
 
             // Make sure the virtio-mem configuration complies with the
             // specification.
-            config.validate().map_err(|e| {
-                io::Error::other(format!("Invalid virtio-mem configuration: {e:?}"))
-            })?;
+            config.validate().map_err(io::Error::other)?;
 
             (avail_features, 0, config, false)
         };
@@ -840,15 +851,11 @@ impl Mem {
 
     pub fn resize(&mut self, size: u64) -> result::Result<(), Error> {
         let mut config = self.config.lock().unwrap();
-        config.resize(size).map_err(|e| {
-            Error::ResizeError(anyhow!("Failed to update virtio configuration: {e:?}"))
-        })?;
+        config.resize(size)?;
 
         self.common
             .trigger_interrupt(VirtioInterruptType::Config)
-            .map_err(|e| {
-                Error::ResizeError(anyhow!("Failed to signal the guest about resize: {e:?}"))
-            })
+            .map_err(Error::SignalGuestResize)
     }
 
     /// Register a weak reference and map any already plugged blocks.
@@ -941,8 +948,12 @@ impl VirtioDevice for Mem {
         self.common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.common.check_features()
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        self.read_config_from_slice(self.config.lock().unwrap().as_slice(), offset, data);
+        self.read_config_from_slice(self.config.lock().unwrap().as_bytes(), offset, data);
     }
 
     fn activate(&mut self, context: ActivationContext) -> ActivateResult {
@@ -951,6 +962,7 @@ impl VirtioDevice for Mem {
             interrupt_cb,
             mut queues,
             device_status,
+            ..
         } = context;
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
         let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
@@ -978,10 +990,9 @@ impl VirtioDevice for Mem {
                 .discard_memory_range(range.gpa, range.length)
                 .map_err(|e| {
                     error!(
-                        "failed discarding memory range [0x{:x}-0x{:x}]: {:?}",
+                        "failed discarding memory range [0x{:x}-0x{:x}]: {e}",
                         range.gpa,
                         range.gpa + range.length - 1,
-                        e
                     );
                     ActivateError::BadActivate
                 })?;
@@ -1058,16 +1069,13 @@ mod tests {
 
     #[test]
     fn dma_registration_does_not_retain_handler() {
+        let region_size = 2 << 30;
         let region = Arc::new(
-            vm_memory::GuestRegionMmap::from_range(
-                GuestAddress(0),
-                VIRTIO_MEM_ALIGN_SIZE as usize,
-                None,
-            )
-            .unwrap()
-            .into(),
+            vm_memory::GuestRegionMmap::from_range(GuestAddress(0), region_size as usize, None)
+                .unwrap()
+                .into(),
         );
-        let blocks_state = Arc::new(Mutex::new(BlocksState::new(VIRTIO_MEM_ALIGN_SIZE)));
+        let blocks_state = Arc::new(Mutex::new(BlocksState::new(region_size)));
         let mut mem = Mem::new(
             "mem".to_owned(),
             &region,

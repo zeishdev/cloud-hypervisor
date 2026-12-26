@@ -9,6 +9,8 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 //
 
+use std::array;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex};
 
 use acpi_tables::{Aml, aml};
@@ -18,11 +20,11 @@ use pci::{DeviceRelocation, PciBdf, PciBus, PciConfigMmio, PciRoot};
 #[cfg(target_arch = "x86_64")]
 use pci::{PCI_CONFIG_IO_PORT, PCI_CONFIG_IO_PORT_SIZE, PciConfigIo, PciConfigIoState};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
-use vm_allocator::AddressAllocator;
 use vm_device::BusDeviceSync;
 
-use crate::device_manager::{AddressManager, DeviceManagerError, DeviceManagerResult};
+use crate::device_manager::{
+    AddressManager, DeviceManagerError, DeviceManagerResult, PciBarManager,
+};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct PciSegmentState {
@@ -44,18 +46,40 @@ pub(crate) struct PciSegment {
     pub(crate) pci_devices_up: u32,
     // Bitmap of PCI devices to hotunplug.
     pub(crate) pci_devices_down: u32,
+    pub(crate) slots: [PciDevSlot; 32],
     // List of allocated IRQs for each PCI slot.
     pub(crate) pci_irq_slots: [u8; 32],
 
-    // Device memory covered by this segment
     pub(crate) start_of_mem32_area: u64,
     pub(crate) end_of_mem32_area: u64,
 
     pub(crate) start_of_mem64_area: u64,
     pub(crate) end_of_mem64_area: u64,
+    reserved_ranges: Vec<Range<u64>>,
+}
 
-    pub(crate) mem32_allocator: Arc<Mutex<AddressAllocator>>,
-    pub(crate) mem64_allocator: Arc<Mutex<AddressAllocator>>,
+/// Return the ranges of the inclusive `range` available around the
+/// reserved ranges, which are sorted by start.
+fn available_ranges(
+    range: RangeInclusive<u64>,
+    reserved: &[Range<u64>],
+) -> Vec<RangeInclusive<u64>> {
+    let (mut start, end) = range.into_inner();
+    let mut ranges = Vec::new();
+    for reserved_range in reserved {
+        if reserved_range.end <= start || reserved_range.start > end {
+            continue;
+        }
+        if reserved_range.start > start {
+            ranges.push(start..=reserved_range.start - 1);
+        }
+        if reserved_range.end > end {
+            return ranges;
+        }
+        start = reserved_range.end;
+    }
+    ranges.push(start..=end);
+    ranges
 }
 
 impl PciSegment {
@@ -66,12 +90,15 @@ impl PciSegment {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         id: u16,
         numa_node: u32,
         address_manager: &Arc<AddressManager>,
-        mem32_allocator: Arc<Mutex<AddressAllocator>>,
-        mem64_allocator: Arc<Mutex<AddressAllocator>>,
+        pci_bar_manager: &Arc<PciBarManager>,
+        mem32_range: RangeInclusive<u64>,
+        mem64_range: RangeInclusive<u64>,
+        reserved_ranges: &[Range<u64>],
         pci_irq_slots: &[u8; 32],
         state: Option<PciSegmentState>,
     ) -> DeviceManagerResult<PciSegment> {
@@ -79,7 +106,9 @@ impl PciSegment {
         let pci_root = (id == 0).then(|| PciRoot::new(None));
         let pci_bus = Arc::new(Mutex::new(PciBus::new(
             pci_root,
-            Arc::clone(address_manager) as Arc<dyn DeviceRelocation>,
+            Arc::clone(pci_bar_manager) as Arc<dyn DeviceRelocation>,
+            Arc::clone(&address_manager.io_bus),
+            Arc::clone(&address_manager.mmio_bus),
         )));
 
         let pci_config_mmio = Arc::new(Mutex::new(PciConfigMmio::new(Arc::clone(&pci_bus))));
@@ -95,15 +124,11 @@ impl PciSegment {
             )
             .map_err(DeviceManagerError::BusError)?;
 
-        let (start_of_mem32_area, end_of_mem32_area) = {
-            let allocator = mem32_allocator.lock().unwrap();
-            (allocator.base().0, allocator.end().0)
-        };
-
-        let (start_of_mem64_area, end_of_mem64_area) = {
-            let allocator = mem64_allocator.lock().unwrap();
-            (allocator.base().0, allocator.end().0)
-        };
+        let (start_of_mem32_area, end_of_mem32_area) = mem32_range.into_inner();
+        let (start_of_mem64_area, end_of_mem64_area) = mem64_range.into_inner();
+        if available_ranges(start_of_mem64_area..=end_of_mem64_area, reserved_ranges).is_empty() {
+            return Err(DeviceManagerError::PciSegmentMmioAperture(id));
+        }
 
         let segment = PciSegment {
             id,
@@ -115,12 +140,15 @@ impl PciSegment {
             pci_devices_down: state.pci_devices_down,
             #[cfg(target_arch = "x86_64")]
             pci_config_io: None,
-            mem32_allocator,
-            mem64_allocator,
             start_of_mem32_area,
             end_of_mem32_area,
             start_of_mem64_area,
             end_of_mem64_area,
+            reserved_ranges: reserved_ranges.to_vec(),
+            slots: array::from_fn(|device_id| PciDevSlot {
+                device_id: device_id as u8,
+                ejectable: true,
+            }),
             pci_irq_slots: *pci_irq_slots,
         };
 
@@ -137,10 +165,13 @@ impl PciSegment {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new_default_segment(
         address_manager: &Arc<AddressManager>,
-        mem32_allocator: Arc<Mutex<AddressAllocator>>,
-        mem64_allocator: Arc<Mutex<AddressAllocator>>,
+        pci_bar_manager: &Arc<PciBarManager>,
+        mem32_range: RangeInclusive<u64>,
+        mem64_range: RangeInclusive<u64>,
+        reserved_ranges: &[Range<u64>],
         pci_irq_slots: &[u8; 32],
         pci_config_io_state: Option<PciConfigIoState>,
         state: Option<PciSegmentState>,
@@ -149,8 +180,10 @@ impl PciSegment {
             0,
             0,
             address_manager,
-            mem32_allocator,
-            mem64_allocator,
+            pci_bar_manager,
+            mem32_range,
+            mem64_range,
+            reserved_ranges,
             pci_irq_slots,
             state,
         )?;
@@ -176,8 +209,10 @@ impl PciSegment {
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     pub(crate) fn new_default_segment(
         address_manager: &Arc<AddressManager>,
-        mem32_allocator: Arc<Mutex<AddressAllocator>>,
-        mem64_allocator: Arc<Mutex<AddressAllocator>>,
+        pci_bar_manager: &Arc<PciBarManager>,
+        mem32_range: RangeInclusive<u64>,
+        mem64_range: RangeInclusive<u64>,
+        reserved_ranges: &[Range<u64>],
         pci_irq_slots: &[u8; 32],
         state: Option<PciSegmentState>,
     ) -> DeviceManagerResult<PciSegment> {
@@ -185,8 +220,10 @@ impl PciSegment {
             0,
             0,
             address_manager,
-            mem32_allocator,
-            mem64_allocator,
+            pci_bar_manager,
+            mem32_range,
+            mem64_range,
+            reserved_ranges,
             pci_irq_slots,
             state,
         )
@@ -251,35 +288,37 @@ impl PciSegment {
 
     #[cfg(test)]
     /// Creates a PciSegment without the need for an [`AddressManager`]
-    /// for testing purpose.
+    /// or a [`PciBarManager`] for testing purpose.
     ///
-    /// An [`AddressManager`] would otherwise be required to create
+    /// A [`PciBarManager`] would otherwise be required to create
     /// [`PciBus`] instances. Instead, we use any struct that implements
     /// [`DeviceRelocation`] to instantiate a [`PciBus`].
     fn new_without_address_manager(
         id: u16,
         numa_node: u32,
-        mem32_allocator: Arc<Mutex<AddressAllocator>>,
-        mem64_allocator: Arc<Mutex<AddressAllocator>>,
+        mem32_range: RangeInclusive<u64>,
+        mem64_range: RangeInclusive<u64>,
+        reserved_ranges: &[Range<u64>],
         pci_irq_slots: &[u8; 32],
         device_reloc: &Arc<dyn DeviceRelocation>,
     ) -> DeviceManagerResult<Self> {
         let pci_root = (id == 0).then(|| PciRoot::new(None));
-        let pci_bus = Arc::new(Mutex::new(PciBus::new(pci_root, Arc::clone(device_reloc))));
+        let pci_bus = Arc::new(Mutex::new(PciBus::new(
+            pci_root,
+            Arc::clone(device_reloc),
+            Arc::new(vm_device::Bus::new()),
+            Arc::new(vm_device::Bus::new()),
+        )));
 
         let pci_config_mmio = Arc::new(Mutex::new(PciConfigMmio::new(Arc::clone(&pci_bus))));
         let mmio_config_address =
             layout::PCI_MMCONFIG_START.0 + layout::PCI_MMIO_CONFIG_SIZE_PER_SEGMENT * id as u64;
 
-        let (start_of_mem32_area, end_of_mem32_area) = {
-            let allocator = mem32_allocator.lock().unwrap();
-            (allocator.base().0, allocator.end().0)
-        };
-
-        let (start_of_mem64_area, end_of_mem64_area) = {
-            let allocator = mem64_allocator.lock().unwrap();
-            (allocator.base().0, allocator.end().0)
-        };
+        let (start_of_mem32_area, end_of_mem32_area) = mem32_range.into_inner();
+        let (start_of_mem64_area, end_of_mem64_area) = mem64_range.into_inner();
+        if available_ranges(start_of_mem64_area..=end_of_mem64_area, reserved_ranges).is_empty() {
+            return Err(DeviceManagerError::PciSegmentMmioAperture(id));
+        }
 
         let segment = PciSegment {
             id,
@@ -291,12 +330,15 @@ impl PciSegment {
             pci_devices_down: 0,
             #[cfg(target_arch = "x86_64")]
             pci_config_io: None,
-            mem32_allocator,
-            mem64_allocator,
             start_of_mem32_area,
             end_of_mem32_area,
             start_of_mem64_area,
             end_of_mem64_area,
+            reserved_ranges: reserved_ranges.to_vec(),
+            slots: array::from_fn(|device_id| PciDevSlot {
+                device_id: device_id as u8,
+                ejectable: true,
+            }),
             pci_irq_slots: *pci_irq_slots,
         };
 
@@ -313,31 +355,43 @@ impl PciSegment {
     }
 }
 
-struct PciDevSlot {
-    device_id: u8,
+pub(crate) struct PciDevSlot {
+    pub(crate) device_id: u8,
+    pub(crate) ejectable: bool,
 }
 
 impl Aml for PciDevSlot {
     fn to_aml_bytes(&self, sink: &mut dyn acpi_tables::AmlSink) {
         let sun = self.device_id;
         let adr: u32 = (self.device_id as u32) << 16;
-        aml::Device::new(
-            format!("S{:03}", self.device_id).as_str().into(),
-            vec![
-                &aml::Name::new("_SUN".into(), &sun),
-                &aml::Name::new("_ADR".into(), &adr),
-                &aml::Method::new(
-                    "_EJ0".into(),
-                    1,
-                    true,
-                    vec![&aml::MethodCall::new(
-                        "\\_SB_.PHPR.PCEJ".into(),
-                        vec![&aml::Path::new("_SUN"), &aml::Path::new("_SEG")],
-                    )],
-                ),
-            ],
-        )
-        .to_aml_bytes(sink);
+        if self.ejectable {
+            aml::Device::new(
+                format!("S{:03}", self.device_id).as_str().into(),
+                vec![
+                    &aml::Name::new("_SUN".into(), &sun),
+                    &aml::Name::new("_ADR".into(), &adr),
+                    &aml::Method::new(
+                        "_EJ0".into(),
+                        1,
+                        true,
+                        vec![&aml::MethodCall::new(
+                            "\\_SB_.PHPR.PCEJ".into(),
+                            vec![&aml::Path::new("_SUN"), &aml::Path::new("_SEG")],
+                        )],
+                    ),
+                ],
+            )
+            .to_aml_bytes(sink);
+        } else {
+            aml::Device::new(
+                format!("S{:03}", self.device_id).as_str().into(),
+                vec![
+                    &aml::Name::new("_SUN".into(), &sun),
+                    &aml::Name::new("_ADR".into(), &adr),
+                ],
+            )
+            .to_aml_bytes(sink);
+        }
     }
 }
 
@@ -395,69 +449,6 @@ impl Aml for PciDevSlotMethods {
     }
 }
 
-struct PciDsmMethod {}
-
-impl Aml for PciDsmMethod {
-    fn to_aml_bytes(&self, sink: &mut dyn acpi_tables::AmlSink) {
-        // Refer to ACPI spec v6.3 Ch 9.1.1 and PCI Firmware spec v3.3 Ch 4.6.1
-        // _DSM (Device Specific Method), the following is the implementation in ASL.
-        /*
-        Method (_DSM, 4, NotSerialized)  // _DSM: Device-Specific Method
-        {
-              If ((Arg0 == ToUUID ("e5c937d0-3553-4d7a-9117-ea4d19c3434d") /* Device Labeling Interface */))
-              {
-                  If ((Arg2 == Zero))
-                  {
-                      Return (Buffer (One) { 0x21 })
-                  }
-                  If ((Arg2 == 0x05))
-                  {
-                      Return (Zero)
-                  }
-              }
-
-              Return (Buffer (One) { 0x00 })
-        }
-         */
-        /*
-         * As per ACPI v6.3 Ch 19.6.142, the UUID is required to be in mixed endian:
-         * Among the fields of a UUID:
-         *   {d1 (8 digits)} - {d2 (4 digits)} - {d3 (4 digits)} - {d4 (16 digits)}
-         * d1 ~ d3 need to be little endian, d4 be big endian.
-         * See https://en.wikipedia.org/wiki/Universally_unique_identifier#Encoding .
-         */
-        let uuid = Uuid::parse_str("E5C937D0-3553-4D7A-9117-EA4D19C3434D").unwrap();
-        let (uuid_d1, uuid_d2, uuid_d3, uuid_d4) = uuid.as_fields();
-        let mut uuid_buf = vec![];
-        uuid_buf.extend(uuid_d1.to_le_bytes());
-        uuid_buf.extend(uuid_d2.to_le_bytes());
-        uuid_buf.extend(uuid_d3.to_le_bytes());
-        uuid_buf.extend(uuid_d4);
-        aml::Method::new(
-            "_DSM".into(),
-            4,
-            false,
-            vec![
-                &aml::If::new(
-                    &aml::Equal::new(&aml::Arg(0), &aml::BufferData::new(uuid_buf)),
-                    vec![
-                        &aml::If::new(
-                            &aml::Equal::new(&aml::Arg(2), &aml::ZERO),
-                            vec![&aml::Return::new(&aml::BufferData::new(vec![0x21]))],
-                        ),
-                        &aml::If::new(
-                            &aml::Equal::new(&aml::Arg(2), &0x05u8),
-                            vec![&aml::Return::new(&aml::ZERO)],
-                        ),
-                    ],
-                ),
-                &aml::Return::new(&aml::BufferData::new(vec![0])),
-            ],
-        )
-        .to_aml_bytes(sink);
-    }
-}
-
 impl Aml for PciSegment {
     fn to_aml_bytes(&self, sink: &mut dyn acpi_tables::AmlSink) {
         let mut pci_dsdt_inner_data: Vec<&dyn Aml> = Vec::new();
@@ -481,86 +472,60 @@ impl Aml for PciSegment {
         let pxm = aml::Method::new("_PXM".into(), 0, false, vec![&pxm_return]);
         pci_dsdt_inner_data.push(&pxm);
 
-        let pci_dsm = PciDsmMethod {};
-        pci_dsdt_inner_data.push(&pci_dsm);
+        let bus_numbers = aml::AddressSpace::new_bus_number(0x0u16, 0x0u16);
+        #[cfg(target_arch = "x86_64")]
+        let pci_config_io = aml::IO::new(0xcf8, 0xcf8, 1, 0x8);
+        let mmio_config = aml::Memory32Fixed::new(
+            true,
+            self.mmio_config_address as u32,
+            layout::PCI_MMIO_CONFIG_SIZE_PER_SEGMENT as u32,
+        );
+        let mem32 = aml::AddressSpace::new_memory(
+            aml::AddressSpaceCacheable::NotCacheable,
+            true,
+            self.start_of_mem32_area,
+            self.end_of_mem32_area,
+            None,
+        );
+        let mem64: Vec<_> = available_ranges(
+            self.start_of_mem64_area..=self.end_of_mem64_area,
+            &self.reserved_ranges,
+        )
+        .into_iter()
+        .map(|range| {
+            aml::AddressSpace::new_memory(
+                aml::AddressSpaceCacheable::NotCacheable,
+                true,
+                *range.start(),
+                *range.end(),
+                None,
+            )
+        })
+        .collect();
+        #[cfg(target_arch = "x86_64")]
+        let io_range = aml::AddressSpace::new_io(
+            *layout::PCI_IO_RANGE.start(),
+            *layout::PCI_IO_RANGE.end(),
+            None,
+        );
 
-        #[allow(clippy::if_same_then_else)]
-        let crs = if self.id == 0 {
-            aml::Name::new(
-                "_CRS".into(),
-                &aml::ResourceTemplate::new(vec![
-                    &aml::AddressSpace::new_bus_number(0x0u16, 0x0u16),
-                    #[cfg(target_arch = "x86_64")]
-                    &aml::IO::new(0xcf8, 0xcf8, 1, 0x8),
-                    &aml::Memory32Fixed::new(
-                        true,
-                        self.mmio_config_address as u32,
-                        layout::PCI_MMIO_CONFIG_SIZE_PER_SEGMENT as u32,
-                    ),
-                    &aml::AddressSpace::new_memory(
-                        aml::AddressSpaceCacheable::NotCacheable,
-                        true,
-                        self.start_of_mem32_area,
-                        self.end_of_mem32_area,
-                        None,
-                    ),
-                    &aml::AddressSpace::new_memory(
-                        aml::AddressSpaceCacheable::NotCacheable,
-                        true,
-                        self.start_of_mem64_area,
-                        self.end_of_mem64_area,
-                        None,
-                    ),
-                    // Split range up to serial port PIO
-                    #[cfg(target_arch = "x86_64")]
-                    &aml::AddressSpace::new_io(0u16, 0x03f7u16, None),
-                    // Split range up to fw_cfg PIO
-                    #[cfg(target_arch = "x86_64")]
-                    &aml::AddressSpace::new_io(0x0400u16, 0x050fu16, None),
-                    // Split range up to PCI config PIO
-                    #[cfg(target_arch = "x86_64")]
-                    &aml::AddressSpace::new_io(0x051cu16, 0x0cf7u16, None),
-                    // Remainder
-                    #[cfg(target_arch = "x86_64")]
-                    &aml::AddressSpace::new_io(0x0d00u16, 0xffffu16, None),
-                ]),
-            )
-        } else {
-            aml::Name::new(
-                "_CRS".into(),
-                &aml::ResourceTemplate::new(vec![
-                    &aml::AddressSpace::new_bus_number(0x0u16, 0x0u16),
-                    &aml::Memory32Fixed::new(
-                        true,
-                        self.mmio_config_address as u32,
-                        layout::PCI_MMIO_CONFIG_SIZE_PER_SEGMENT as u32,
-                    ),
-                    &aml::AddressSpace::new_memory(
-                        aml::AddressSpaceCacheable::NotCacheable,
-                        true,
-                        self.start_of_mem32_area,
-                        self.end_of_mem32_area,
-                        None,
-                    ),
-                    &aml::AddressSpace::new_memory(
-                        aml::AddressSpaceCacheable::NotCacheable,
-                        true,
-                        self.start_of_mem64_area,
-                        self.end_of_mem64_area,
-                        None,
-                    ),
-                ]),
-            )
-        };
+        let mut resources: Vec<&dyn Aml> = vec![&bus_numbers];
+        #[cfg(target_arch = "x86_64")]
+        if self.id == 0 {
+            resources.push(&pci_config_io);
+        }
+        resources.push(&mmio_config);
+        resources.push(&mem32);
+        resources.extend(mem64.iter().map(|range| range as &dyn Aml));
+        #[cfg(target_arch = "x86_64")]
+        if self.id == 0 {
+            resources.push(&io_range);
+        }
+        let crs = aml::Name::new("_CRS".into(), &aml::ResourceTemplate::new(resources));
         pci_dsdt_inner_data.push(&crs);
 
-        let mut pci_devices = Vec::new();
-        for device_id in 0..32 {
-            let pci_device = PciDevSlot { device_id };
-            pci_devices.push(pci_device);
-        }
-        for pci_device in pci_devices.iter() {
-            pci_dsdt_inner_data.push(pci_device);
+        for slot in &self.slots {
+            pci_dsdt_inner_data.push(slot);
         }
 
         let pci_device_methods = PciDevSlotMethods {};
@@ -594,10 +559,8 @@ impl Aml for PciSegment {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::result::Result;
-
-    use vm_memory::GuestAddress;
+    use std::{assert_matches, io};
 
     use super::*;
 
@@ -609,9 +572,7 @@ mod tests {
             _bar_idx: usize,
             _old_base: u64,
             _new_base: u64,
-            _len: u64,
             _pci_dev: &mut dyn pci::PciDevice,
-            _region_type: pci::PciBarRegionType,
         ) -> Result<(), io::Error> {
             Ok(())
         }
@@ -621,23 +582,34 @@ mod tests {
         setup_segment(0)
     }
 
+    #[test]
+    fn pci_slot_eject_method() {
+        for ejectable in [false, true] {
+            let slot = PciDevSlot {
+                device_id: 3,
+                ejectable,
+            };
+            let mut bytes = Vec::new();
+            slot.to_aml_bytes(&mut bytes);
+
+            assert!(bytes.array_windows().any(|w| w == b"S003"));
+            assert!(bytes.array_windows().any(|w| w == b"_SUN"));
+            assert!(bytes.array_windows().any(|w| w == b"_ADR"));
+            assert_eq!(bytes.array_windows().any(|w| w == b"_EJ0"), ejectable);
+            assert_eq!(bytes.array_windows().any(|w| w == b"PCEJ"), ejectable);
+        }
+    }
+
     fn setup_segment(id: u16) -> PciSegment {
-        let guest_addr = 0_u64;
-        let guest_size = 0x1000_usize;
-        let allocator_1 = Arc::new(Mutex::new(
-            AddressAllocator::new(GuestAddress(guest_addr), guest_size as u64).unwrap(),
-        ));
-        let allocator_2 = Arc::new(Mutex::new(
-            AddressAllocator::new(GuestAddress(guest_addr), guest_size as u64).unwrap(),
-        ));
         let mock_device_reloc: Arc<dyn DeviceRelocation> = Arc::new(MockDeviceRelocation {});
         let arr = [0_u8; 32];
 
         PciSegment::new_without_address_manager(
             id,
             0,
-            allocator_1,
-            allocator_2,
+            0..=0xfff,
+            0..=0xfff,
+            &[],
             &arr,
             &mock_device_reloc,
         )
@@ -688,20 +660,53 @@ mod tests {
         let overflow_device_id = 0xff_u8;
         let segment = setup();
         let bdf_res = segment.reserve_device_id(already_taken_device_id);
-        assert!(matches!(
+        assert_matches!(
             bdf_res,
             Err(DeviceManagerError::ReservePciDeviceId(e)) if matches!(
                 e,
                 pci::PciRootError::AlreadyInUsePciDeviceSlot(0x0)
             )
-        ));
+        );
         let bdf_res = segment.allocate_device_id(Some(overflow_device_id));
-        assert!(matches!(
+        assert_matches!(
             bdf_res,
             Err(DeviceManagerError::AllocatePciDeviceId(e)) if matches!(
                 e,
                 pci::PciRootError::InvalidPciDeviceSlot(0xff)
             )
-        ));
+        );
+    }
+
+    #[test]
+    fn test_available_ranges() {
+        const GIB: u64 = 1 << 30;
+        let hole = 1012 * GIB..1024 * GIB;
+        let reserved = [hole.clone()];
+
+        // Inside the range, which is split around it.
+        assert_eq!(
+            available_ranges(4 * GIB..=2048 * GIB - 1, &reserved),
+            [4 * GIB..=1012 * GIB - 1, 1024 * GIB..=2048 * GIB - 1]
+        );
+        // Straddling either end of the range.
+        assert_eq!(
+            available_ranges(4 * GIB..=1016 * GIB - 1, &reserved),
+            vec![4 * GIB..=1012 * GIB - 1]
+        );
+        assert_eq!(
+            available_ranges(1016 * GIB..=2048 * GIB - 1, &reserved),
+            vec![1024 * GIB..=2048 * GIB - 1]
+        );
+        // Clear of the range, or covering it entirely.
+        assert_eq!(
+            available_ranges(4 * GIB..=8 * GIB - 1, &reserved),
+            vec![4 * GIB..=8 * GIB - 1]
+        );
+        assert!(available_ranges(1013 * GIB..=1014 * GIB - 1, &reserved).is_empty());
+        // Several reserved ranges, including one below the range.
+        assert_eq!(
+            available_ranges(4 * GIB..=2048 * GIB - 1, &[3 * GIB..5 * GIB, hole]),
+            [5 * GIB..=1012 * GIB - 1, 1024 * GIB..=2048 * GIB - 1]
+        );
     }
 }

@@ -6,7 +6,8 @@
 pub mod emulator;
 pub mod socket;
 
-use anyhow::anyhow;
+use std::result;
+
 use thiserror::Error;
 
 pub const TPM_CRB_BUFFER_MAX: usize = 3968; // 0x1_000 - 0x80
@@ -39,14 +40,20 @@ pub enum Commands {
     CmdGetConfig,
     CmdSetDatafd,
     CmdSetBufferSize,
+    CmdGetInfo,
+    CmdLockStorage,
 }
 
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("Failed converting buf to PTM ")]
-    ConvertToPtm(#[source] anyhow::Error),
+    #[error("Incorrect PTM response length for {cmd}: got {got}, expected {expected}")]
+    InvalidResponseLength {
+        cmd: &'static str,
+        got: usize,
+        expected: usize,
+    },
 }
-type Result<T> = anyhow::Result<T, Error>;
+type Result<T> = result::Result<T, Error>;
 
 pub trait Ptm {
     // Convert PTM Request to bytes to be sent to tpm
@@ -78,12 +85,14 @@ impl Ptm for PtmResult {
         let expected_len = 4;
         let len = buf.len();
         if len != expected_len {
-            return Err(Error::ConvertToPtm(anyhow!(
-                "PtmRes buffer is of incorrect length. Got {len} expected {expected_len}."
-            )));
+            return Err(Error::InvalidResponseLength {
+                cmd: "PtmResult",
+                got: len,
+                expected: expected_len,
+            });
         }
 
-        *self = u32::from_be_bytes(buf[..].try_into().unwrap());
+        *self = u32::from_be_bytes(*buf[..].as_array().unwrap());
         Ok(())
     }
 
@@ -109,11 +118,13 @@ impl Ptm for PtmCap {
         let expected_len = 8;
         let len = buf.len();
         if len != expected_len {
-            return Err(Error::ConvertToPtm(anyhow!(
-                "Response for GetCapability cmd is of incorrect length. Got {len} expected {expected_len}."
-            )));
+            return Err(Error::InvalidResponseLength {
+                cmd: "GetCapability",
+                got: len,
+                expected: expected_len,
+            });
         }
-        *self = u64::from_be_bytes(buf[..].try_into().unwrap());
+        *self = u64::from_be_bytes(*buf[..].as_array().unwrap());
         Ok(())
     }
 
@@ -162,11 +173,13 @@ impl Ptm for PtmEst {
         let expected_len = 8;
         let len = buf.len();
         if len != expected_len {
-            return Err(Error::ConvertToPtm(anyhow!(
-                "Response for GetTpmEstablished cmd is of incorrect length. Got {len} expected {expected_len}."
-            )));
+            return Err(Error::InvalidResponseLength {
+                cmd: "GetTpmEstablished",
+                got: len,
+                expected: expected_len,
+            });
         }
-        self.set_result_code(u32::from_be_bytes(buf[..4].try_into().unwrap()));
+        self.set_result_code(u32::from_be_bytes(*buf[..4].as_array().unwrap()));
         self.resp.bit = buf[4];
         Ok(())
     }
@@ -216,11 +229,13 @@ impl Ptm for PtmInit {
         let expected_len = 4;
         let len = buf.len();
         if len != expected_len {
-            return Err(Error::ConvertToPtm(anyhow!(
-                "Response for Init cmd is of incorrect length. Got {len} expected {expected_len}."
-            )));
+            return Err(Error::InvalidResponseLength {
+                cmd: "Init",
+                got: len,
+                expected: expected_len,
+            });
         }
-        self.set_result_code(u32::from_be_bytes(buf[..].try_into().unwrap()));
+        self.set_result_code(u32::from_be_bytes(*buf[..].as_array().unwrap()));
         Ok(())
     }
 
@@ -294,20 +309,22 @@ impl Ptm for PtmSetBufferSize {
         let expected_len = 16;
         let len = buf.len();
         if len != expected_len {
-            return Err(Error::ConvertToPtm(anyhow!(
-                "Response for CmdSetBufferSize cmd is of incorrect length. Got {len} expected {expected_len}."
-            )));
+            return Err(Error::InvalidResponseLength {
+                cmd: "CmdSetBufferSize",
+                got: len,
+                expected: expected_len,
+            });
         }
-        self.set_result_code(u32::from_be_bytes(buf[0..4].try_into().unwrap()));
+        self.set_result_code(u32::from_be_bytes(*buf[0..4].as_array().unwrap()));
 
         let bufsize = &buf[4..8];
-        self.resp.bufsize = u32::from_be_bytes(bufsize.try_into().unwrap());
+        self.resp.bufsize = u32::from_be_bytes(*bufsize.as_array().unwrap());
 
         let minsize = &buf[8..12];
-        self.resp.minsize = u32::from_be_bytes(minsize.try_into().unwrap());
+        self.resp.minsize = u32::from_be_bytes(*minsize.as_array().unwrap());
 
         let maxsize = &buf[12..16];
-        self.resp.maxsize = u32::from_be_bytes(maxsize.try_into().unwrap());
+        self.resp.maxsize = u32::from_be_bytes(*maxsize.as_array().unwrap());
 
         Ok(())
     }

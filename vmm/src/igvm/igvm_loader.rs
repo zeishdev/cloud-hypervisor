@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 #[cfg(all(feature = "kvm", feature = "sev_snp"))]
 use std::iter;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::{ffi, io};
 
@@ -20,7 +21,7 @@ use hypervisor::kvm::kvm_bindings::{
 #[cfg(feature = "sev_snp")]
 use igvm::IgvmInitializationHeader;
 use igvm::snp_defs::SevVmsa;
-use igvm::{IgvmDirectiveHeader, IgvmFile, IgvmPlatformHeader};
+use igvm::{IgvmDirectiveHeader, IgvmFile, IgvmPlatformHeader, IsolationType};
 #[cfg(feature = "sev_snp")]
 use igvm_defs::{IGVM_VHS_MEMORY_MAP_ENTRY, MemoryMapEntryType};
 use igvm_defs::{
@@ -46,15 +47,13 @@ use zerocopy::IntoBytes;
 #[cfg(all(feature = "kvm", feature = "sev_snp"))]
 use zerocopy::{FromBytes, FromZeros};
 
-#[cfg(feature = "sev_snp")]
-use crate::GuestMemory;
 use crate::cpu;
 use crate::cpu::CpuManager;
+#[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
+use crate::cvm::sev_snp::{MeasuredBootInfo, SEV_HASH_BLOCK_ADDRESS, SEV_HASH_BLOCK_SIZE};
 use crate::igvm::loader::Loader;
 use crate::igvm::{BootPageAcceptance, HV_PAGE_SIZE, IgvmLoadedInfo, StartupMemoryType, loader};
 use crate::memory_manager::{Error as MemoryManagerError, MemoryManager};
-#[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
-use crate::sev::{MeasuredBootInfo, SEV_HASH_BLOCK_ADDRESS, SEV_HASH_BLOCK_SIZE};
 
 #[cfg(feature = "sev_snp")]
 const ISOLATED_PAGE_SHIFT: u32 = 12;
@@ -90,10 +89,18 @@ struct SnpCpuidInfo {
 pub enum Error {
     #[error("Command line is not a valid C string")]
     InvalidCommandLine(#[source] ffi::NulError),
-    #[error("Failed to read IGVM file")]
-    Igvm(#[source] io::Error),
+    #[error("Failed to read IGVM file {path:?}")]
+    Igvm {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("Invalid IGVM file")]
     InvalidIgvmFile(#[source] igvm::Error),
+    #[error("Unsupported IGVM isolation type {0:?}: IGVM requires --platform vm_type=sev_snp")]
+    UnsupportedIgvmIsolationType(IsolationType),
+    #[error("Missing IGVM platform header for {0:?}")]
+    MissingIgvmPlatformHeader(IgvmPlatformType),
     #[error("Multiple SNP ID blocks in IGVM file")]
     DuplicateSnpIdBlock,
     #[error("Invalid guest memory map")]
@@ -177,7 +184,9 @@ fn igvm_memmap_from_ram_range(ram_range: (u64, u64)) -> IGVM_VHS_MEMORY_MAP_ENTR
 }
 
 #[cfg(feature = "sev_snp")]
-fn generate_memory_map(guest_mem: &GuestMemory) -> Result<Vec<IGVM_VHS_MEMORY_MAP_ENTRY>, Error> {
+fn generate_memory_map<M: GuestMemoryBackend>(
+    guest_mem: &M,
+) -> Result<Vec<IGVM_VHS_MEMORY_MAP_ENTRY>, Error> {
     let mut memory_map = Vec::new();
 
     // Get usable physical memory ranges
@@ -231,19 +240,6 @@ pub(crate) fn extract_guest_policy(igvm_file: &IgvmFile) -> Option<igvm_defs::Sn
         }
     }
     None
-}
-
-/// Extract sev_features from the boot CPU (vp_index 0) VMSA.
-#[cfg(feature = "sev_snp")]
-pub(crate) fn extract_sev_features(igvm_file: &IgvmFile) -> u64 {
-    for header in igvm_file.directives() {
-        if let IgvmDirectiveHeader::SnpVpContext { vp_index, vmsa, .. } = header
-            && *vp_index == 0
-        {
-            return vmsa.sev_features.into();
-        }
-    }
-    0
 }
 
 /// Load the given IGVM file to guest memory.
@@ -460,7 +456,7 @@ pub(crate) fn load_igvm(
                          * Guest kernels will calculate EBX themselves using the 0xD
                          * subfunctions corresponding to the individual XSAVE areas, so only
                          * encode the base XSAVE size in the initial leaves, corresponding
-                         * to the initial XCR0=1 state. (https://tinyurl.com/qemu-cpuid)
+                         * to the initial XCR0=1 state.
                          */
                         if new_cp.entries[i].eax_in == 0xd
                             && (new_cp.entries[i].ecx_in == 0x0 || new_cp.entries[i].ecx_in == 0x1)

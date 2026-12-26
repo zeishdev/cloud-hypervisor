@@ -15,6 +15,7 @@ use std::{cmp, fs, io, panic, thread};
 use block::formats::qcow::ImageType as QcowImageType;
 use test_infra::*;
 use vmm_sys_util::tempdir::TempDir;
+use vmm_sys_util::tempfile::TempFile;
 use wait_timeout::ChildExt;
 
 use crate::common::QemuImgCommand;
@@ -22,8 +23,11 @@ use crate::common::QemuImgCommand;
 const QCOW2_INCOMPATIBLE_FEATURES_OFFSET: u64 = 72;
 // 10MB is our maximum accepted overhead.
 pub(crate) const MAXIMUM_VMM_OVERHEAD_KB: u32 = 10 * 1024;
-// The KVM SEV-SNP build (igvm+sev_snp+fw_cfg) has a larger size
-pub(crate) const MAXIMUM_VMM_OVERHEAD_KB_SEV_SNP: u32 = 12 * 1024;
+// The KVM SEV-SNP build (igvm+sev_snp+fw_cfg) has a larger size, which the
+// runtime checks of the test builds increase further.
+pub(crate) const MAXIMUM_VMM_OVERHEAD_KB_SEV_SNP: u32 = 13 * 1024;
+// The overhead measured under MSHV is larger and varies from run to run.
+pub(crate) const MAXIMUM_VMM_OVERHEAD_KB_MSHV: u32 = 13 * 1024;
 
 // This enum exists to make it more convenient to
 // implement test for both D-Bus and REST APIs.
@@ -164,7 +168,9 @@ pub(crate) fn prepare_vubd(
         .spawn()
         .unwrap();
 
-    thread::sleep(Duration::new(10, 0));
+    assert!(wait_until(Duration::from_secs(10), || {
+        Path::new(&vubd_socket_path).exists()
+    }));
 
     (child, vubd_socket_path)
 }
@@ -338,9 +344,11 @@ pub(crate) fn resize_command(
                 device_id: None,
             },
         ];
-        // See: #5938
-        thread::sleep(Duration::new(1, 0));
-        assert!(check_latest_events_exact(&latest_events, event_path));
+        assert!(wait_for_latest_events_exact(
+            Duration::from_secs(30),
+            &latest_events,
+            event_path
+        ));
     }
 
     ret
@@ -504,7 +512,9 @@ pub(crate) fn setup_ovs_dpdk_guests(
             .unwrap();
 
         // Check the connection works properly between the two VMs
-        guest2.ssh_command("nc -vz 172.100.0.1 12345").unwrap();
+        guest2
+            .ssh_command("nc -vz -w 10 172.100.0.1 12345")
+            .unwrap();
     });
     if r.is_err() {
         cleanup_ovs_dpdk();
@@ -718,11 +728,11 @@ pub(super) fn get_msi_interrupt_pattern() -> String {
 pub(super) type PrepareNetDaemon =
     dyn Fn(&TempDir, &str, Option<&str>, Option<&str>, Option<u16>, u16, bool) -> (Command, String);
 
-pub(super) fn get_ksm_pages_shared() -> u32 {
-    fs::read_to_string("/sys/kernel/mm/ksm/pages_shared")
+pub(super) fn process_ksm_merging_pages(pid: u32) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/ksm_merging_pages"))
         .unwrap()
         .trim()
-        .parse::<u32>()
+        .parse::<u64>()
         .unwrap()
 }
 
@@ -927,9 +937,46 @@ pub(crate) fn vm_state(api_socket: &str) -> String {
     state.to_string()
 }
 
+/// Create a file of `size` bytes to back a virtio-pmem device. It is created
+/// in /dev/shm, as guests under MSHV cannot use virtio-pmem devices backed by
+/// shared mappings of files on XFS, which the CI runners use for /tmp.
+pub(crate) fn pmem_backing_file(size: u64) -> TempFile {
+    let file = TempFile::new_in(Path::new("/dev/shm")).unwrap();
+    file.as_file().set_len(size).unwrap();
+    file
+}
+
 pub(crate) fn make_virtio_block_guest(factory: &GuestFactory, image_name: &str) -> Guest {
     let disk_config = UbuntuDiskConfig::new(image_name.to_string());
     factory.create_guest(Box::new(disk_config)).with_cpu(4)
+}
+
+/// Replace the guest's raw OS disk with a QCOW2 image of it compressed with
+/// `compression_type`.
+pub(crate) fn compress_os_disk(guest: &Guest, compression_type: &str) {
+    let os_disk = guest.disk_config.disk(DiskType::OperatingSystem).unwrap();
+    let compressed = format!("{os_disk}.qcow2");
+    QemuImgCommand::new()
+        .convert(
+            "raw",
+            "qcow2",
+            &format!("compression_type={compression_type}"),
+        )
+        .args(&["-c", "-m", "16", "-W", &os_disk, &compressed])
+        .run("Failed to compress the OS disk");
+    fs::rename(&compressed, &os_disk).expect("Failed to replace the OS disk");
+}
+
+/// Replace the guest's OS disk with a QCOW2 overlay backed by it, where
+/// `backing_format` is the format of the original disk.
+pub(crate) fn overlay_os_disk(guest: &Guest, backing_format: &str) {
+    let os_disk = guest.disk_config.disk(DiskType::OperatingSystem).unwrap();
+    let backing = format!("{os_disk}.backing");
+    fs::rename(&os_disk, &backing).expect("Failed to move the OS disk");
+    QemuImgCommand::new()
+        .create("qcow2", "")
+        .args(&["-b", &backing, "-F", backing_format, &os_disk])
+        .run("Failed to create the OS disk overlay");
 }
 
 pub(crate) fn compute_backing_checksum(

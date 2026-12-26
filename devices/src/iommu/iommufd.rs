@@ -3,35 +3,42 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use iommufd_bindings::iommufd::{
-    iommu_hw_info, iommu_hw_info_arm_smmuv3, iommu_hwpt_arm_smmuv3,
-    iommu_veventq_flag_IOMMU_VEVENTQ_FLAG_LOST_EVENTS, iommu_viommu_arm_smmuv3_invalidate,
+    iommu_hw_info, iommu_hw_info_arm_smmuv3, iommu_hw_info_tegra241_cmdqv, iommu_hwpt_arm_smmuv3,
+    iommu_veventq_flag_IOMMU_VEVENTQ_FLAG_LOST_EVENTS,
+    iommu_veventq_type_IOMMU_VEVENTQ_TYPE_TEGRA241_CMDQV, iommu_viommu_arm_smmuv3_invalidate,
     iommufd_hw_capabilities_IOMMU_HW_CAP_PCI_ATS_NOT_SUPPORTED,
     iommufd_hw_capabilities_IOMMU_HW_CAP_PCI_PASID_EXEC,
     iommufd_hw_capabilities_IOMMU_HW_CAP_PCI_PASID_PRIV,
 };
 use iommufd_ioctls::{
-    AttachHwpt, IommufdError, IommufdHwInfoData, IommufdHwptData, IommufdInvalidateData,
-    IommufdVDevice, IommufdVEvent, IommufdVEventData, IommufdVEventQ, IommufdVIommu,
-    IommufdViommuData,
+    AttachHwpt, IommufdError, IommufdHwInfoData, IommufdHwQueue, IommufdHwptData,
+    IommufdInvalidateData, IommufdVDevice, IommufdVEvent, IommufdVEventData, IommufdVEventQ,
+    IommufdVIommu, IommufdViommuData,
 };
 use log::{error, warn};
 use pci::{PasidCap, PciBdf};
 use thiserror::Error;
-use vm_allocator::GuestMemory;
-use vm_memory::GuestMemoryAtomic;
+use vm_allocator::{GuestMemory, GuestRegion, GuestRegionError, MemorySlotAllocator};
+use vm_memory::{FileOffset, GuestAddress};
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::iommu::{
-    Error as IommuError, HwInfo, Invalidation, PhysicalIommu, Smmuv3AcpiInfo, TableEntry,
+    Error as IommuError, HwInfo, HwQueueGuard, Invalidation, PhysicalIommu, Smmuv3AcpiInfo,
+    TableEntry,
 };
-use crate::smmuv3::{Error as Smmuv3Error, EventRecord, IDR0_COHACC, Smmuv3, Smmuv3Interrupts};
+use crate::smmuv3::{
+    Error as Smmuv3Error, EventRecord, HostEvent, IDR0_COHACC, SMMU_V3_CMDQV_OFFSET, Smmuv3,
+    Smmuv3Interrupts,
+};
+use crate::tegra241_cmdqv::{CMDQV_VER_1, HostCmdqvInfo, Tegra241Cmdqv, VINTF0_LVCMDQ_PAGE0};
 
 const VEVENTQ_DEPTH: u32 = 64;
 
@@ -58,6 +65,8 @@ fn nested_ste(words: &[u64; 8]) -> [u64; 2] {
 pub enum Error {
     #[error("Failed to query host IOMMU information")]
     QueryHwInfo(#[source] IommufdError),
+    #[error("Unexpected hardware information type")]
+    UnexpectedHwInfoType,
     #[error("Failed to create vDevice")]
     CreateVdevice(#[source] IommufdError),
     #[error("Failed to attach device to the bypass HWPT")]
@@ -76,6 +85,14 @@ pub enum Error {
     SpawnFaultForwarder(#[source] io::Error),
     #[error("Failed to initialize the emulated SMMUv3 from host information")]
     DeviceInit(#[source] Smmuv3Error),
+    #[error("Failed to duplicate the iommufd")]
+    DupIommufd(#[source] io::Error),
+    #[error("Failed to allocate a hardware queue")]
+    AllocateHwQueue(#[source] IommufdError),
+    #[error("Unsupported Tegra241 CMDQV version {0}")]
+    UnsupportedCmdqvVersion(u8),
+    #[error("Failed to map the VINTF page")]
+    MapVintfPage(#[source] GuestRegionError),
 }
 
 impl From<Error> for IommuError {
@@ -112,10 +129,21 @@ impl IommufdIommu {
         })
     }
 
-    pub fn allocate_veventq(&self) -> Result<IommufdVEventQ, Error> {
-        self.viommu
-            .allocate_veventq(VEVENTQ_DEPTH)
-            .map_err(Error::AllocateVeventq)
+    pub fn allocate_veventqs(&self, cmdqv: bool) -> Result<Vec<IommufdVEventQ>, Error> {
+        let mut veventqs = vec![
+            self.viommu
+                .allocate_veventq(VEVENTQ_DEPTH)
+                .map_err(Error::AllocateVeventq)?,
+        ];
+        if cmdqv {
+            veventqs.push(
+                self.viommu
+                    .allocate_cmdqv_veventq(VEVENTQ_DEPTH)
+                    .map_err(Error::AllocateVeventq)?,
+            );
+        }
+
+        Ok(veventqs)
     }
 
     pub fn register_endpoint(
@@ -202,12 +230,14 @@ impl IommufdIommu {
 
 impl PhysicalIommu for IommufdIommu {
     fn hw_info(&self) -> Result<HwInfo, IommuError> {
-        match self.hw_info_data {
-            #[cfg(target_arch = "aarch64")]
-            IommufdHwInfoData::Smmuv3(info) => Ok(HwInfo::Smmuv3 {
+        #[cfg(target_arch = "aarch64")]
+        if let IommufdHwInfoData::Smmuv3(info) = self.hw_info_data {
+            Ok(HwInfo::Smmuv3 {
                 idr: info.idr,
                 ats_supported: self.ats_supported,
-            }),
+            })
+        } else {
+            unreachable!("IommufdIommu only queries SMMUv3 hardware information")
         }
     }
 
@@ -256,7 +286,23 @@ impl PhysicalIommu for IommufdIommu {
 
         Ok(())
     }
+
+    fn allocate_hw_queue(
+        &self,
+        index: u32,
+        addr: u64,
+        size: u64,
+    ) -> Result<Box<dyn HwQueueGuard>, IommuError> {
+        let hw_queue = self
+            .viommu
+            .allocate_hw_queue(index, addr, size)
+            .map_err(Error::AllocateHwQueue)?;
+
+        Ok(Box::new(hw_queue))
+    }
 }
+
+impl HwQueueGuard for IommufdHwQueue {}
 
 /// Emulated SMMUv3 backed by iommufd.
 #[cfg(target_arch = "aarch64")]
@@ -265,43 +311,130 @@ pub struct Smmuv3Iommufd {
     backend: Arc<IommufdIommu>,
     acpi_info: Smmuv3AcpiInfo,
     _fault_forwarder: FaultForwarder,
+    vintf_page: Option<GuestRegion>,
 }
 
 #[cfg(target_arch = "aarch64")]
 impl Smmuv3Iommufd {
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         id: String,
-        mem: GuestMemoryAtomic<GuestMemory>,
+        mem: GuestMemory,
         interrupts: Smmuv3Interrupts,
         acpi_info: Smmuv3AcpiInfo,
         viommu: Arc<IommufdVIommu>,
         dev_id: u32,
+        host_page_size: u64,
+        vm: Arc<dyn hypervisor::Vm>,
+        memory_slot_allocator: Arc<MemorySlotAllocator>,
     ) -> Result<Self, Error> {
         let backend = Arc::new(IommufdIommu::new(viommu, dev_id)?);
-        let IommufdHwInfoData::Smmuv3(host_info) = backend.hw_info_data;
+        let host_info = match backend.hw_info_data {
+            IommufdHwInfoData::Smmuv3(info) => info,
+            _ => {
+                return Err(Error::UnexpectedHwInfoType);
+            }
+        };
         let acpi_info = Smmuv3AcpiInfo {
             coherent: host_info.idr[0] & IDR0_COHACC != 0,
             ats_supported: backend.ats_supported,
             ..acpi_info
         };
+        let (cmdqv, vintf_page) = match (backend.viommu.data(), interrupts.cmdqv_error.clone()) {
+            (
+                IommufdViommuData::Tegra241Cmdqv {
+                    mmap_offset,
+                    mmap_length,
+                },
+                Some(error_interrupt),
+            ) => (
+                Some(Tegra241Cmdqv::new(
+                    Arc::clone(&backend) as Arc<dyn PhysicalIommu>,
+                    error_interrupt,
+                    Self::host_cmdqv_info(&backend.viommu, dev_id)?,
+                )),
+                Some(Self::map_vintf_page(
+                    &backend.viommu,
+                    mmap_offset,
+                    mmap_length,
+                    acpi_info.base + SMMU_V3_CMDQV_OFFSET + VINTF0_LVCMDQ_PAGE0,
+                    vm,
+                    memory_slot_allocator,
+                )?),
+            ),
+            _ => (None, None),
+        };
+        let veventqs = backend.allocate_veventqs(cmdqv.is_some())?;
         let mut device = Smmuv3::new(
             id,
             mem,
             interrupts,
             Arc::clone(&backend) as Arc<dyn PhysicalIommu>,
             None,
+            cmdqv,
         );
-        device.initialize().map_err(Error::DeviceInit)?;
+        device
+            .initialize(host_page_size)
+            .map_err(Error::DeviceInit)?;
         let device = Arc::new(Mutex::new(device));
-        let fault_forwarder =
-            FaultForwarder::new(backend.allocate_veventq()?, Arc::clone(&device))?;
+        let fault_forwarder = FaultForwarder::new(veventqs, Arc::clone(&device))?;
 
         Ok(Self {
             device,
             backend,
             acpi_info,
             _fault_forwarder: fault_forwarder,
+            vintf_page,
         })
+    }
+
+    fn host_cmdqv_info(viommu: &IommufdVIommu, dev_id: u32) -> Result<HostCmdqvInfo, Error> {
+        let mut hw_info_data =
+            IommufdHwInfoData::Tegra241Cmdqv(iommu_hw_info_tegra241_cmdqv::default());
+        viommu
+            .iommufd()
+            .device_hw_info(dev_id, &mut hw_info_data)
+            .map_err(Error::QueryHwInfo)?;
+
+        let IommufdHwInfoData::Tegra241Cmdqv(hw_info) = hw_info_data else {
+            return Err(Error::UnexpectedHwInfoType);
+        };
+        if u32::from(hw_info.version) != CMDQV_VER_1 {
+            return Err(Error::UnsupportedCmdqvVersion(hw_info.version));
+        }
+
+        Ok(HostCmdqvInfo {
+            num_vcmdqs_log2: hw_info.log2vcmdqs,
+            num_sids_log2: hw_info.log2vsids,
+        })
+    }
+
+    fn map_vintf_page(
+        viommu: &IommufdVIommu,
+        offset: u64,
+        len: u64,
+        addr: u64,
+        vm: Arc<dyn hypervisor::Vm>,
+        memory_slot_allocator: Arc<MemorySlotAllocator>,
+    ) -> Result<GuestRegion, Error> {
+        // SAFETY: the vIOMMU keeps the iommufd open.
+        let fd = unsafe { BorrowedFd::borrow_raw(viommu.iommufd().as_raw_fd()) }
+            .try_clone_to_owned()
+            .map_err(Error::DupIommufd)?;
+
+        let region = GuestRegion::from_file(
+            FileOffset::new(File::from(fd), offset),
+            len as usize,
+            len as usize,
+            GuestAddress(addr),
+            libc::PROT_READ | libc::PROT_WRITE,
+            vm,
+            memory_slot_allocator,
+        )
+        .map_err(Error::MapVintfPage)?;
+        region.register().map_err(Error::MapVintfPage)?;
+
+        Ok(region)
     }
 
     /// Stream ID of a device encoded similarly to the ITS Device ID in the
@@ -327,6 +460,13 @@ impl Smmuv3Iommufd {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+impl Drop for Smmuv3Iommufd {
+    fn drop(&mut self) {
+        self.vintf_page.take();
+    }
+}
+
 /// Thread forwarding vEVENTQ records to the emulated SMMUv3.
 struct FaultForwarder {
     kill: EventFd,
@@ -334,13 +474,13 @@ struct FaultForwarder {
 }
 
 impl FaultForwarder {
-    fn new(mut veventq: IommufdVEventQ, device: Arc<Mutex<Smmuv3>>) -> Result<Self, Error> {
+    fn new(mut veventqs: Vec<IommufdVEventQ>, device: Arc<Mutex<Smmuv3>>) -> Result<Self, Error> {
         let kill = EventFd::new(EFD_NONBLOCK).map_err(Error::CreateEventFd)?;
         let kill_reader = kill.try_clone().map_err(Error::CreateEventFd)?;
 
         let handle = thread::Builder::new()
             .name("smmuv3_veventq".to_string())
-            .spawn(move || Self::epoll_event_queue(&mut veventq, &device, &kill_reader))
+            .spawn(move || Self::epoll_event_queue(&mut veventqs, &device, &kill_reader))
             .map_err(Error::SpawnFaultForwarder)?;
 
         Ok(FaultForwarder {
@@ -349,9 +489,9 @@ impl FaultForwarder {
         })
     }
 
-    fn epoll_event_queue(veventq: &mut IommufdVEventQ, device: &Mutex<Smmuv3>, kill: &EventFd) {
-        const VEVENTQ_TOKEN: u64 = 0;
-        const KILL_TOKEN: u64 = 1;
+    fn epoll_event_queue(veventqs: &mut [IommufdVEventQ], device: &Mutex<Smmuv3>, kill: &EventFd) {
+        // vEVENTQ i has token i.
+        const KILL_TOKEN: u64 = u64::MAX;
 
         let epoll = match Epoll::new() {
             Ok(epoll) => epoll,
@@ -360,10 +500,12 @@ impl FaultForwarder {
                 return;
             }
         };
-        for (fd, token) in [
-            (veventq.as_raw_fd(), VEVENTQ_TOKEN),
-            (kill.as_raw_fd(), KILL_TOKEN),
-        ] {
+        let fds = veventqs
+            .iter()
+            .enumerate()
+            .map(|(token, veventq)| (veventq.as_raw_fd(), token as u64))
+            .chain([(kill.as_raw_fd(), KILL_TOKEN)]);
+        for (fd, token) in fds {
             if let Err(e) = epoll.ctl(
                 ControlOperation::Add,
                 fd,
@@ -374,7 +516,7 @@ impl FaultForwarder {
             }
         }
 
-        let mut events = [EpollEvent::default(); 2];
+        let mut events = vec![EpollEvent::default(); veventqs.len() + 1];
         loop {
             let count = match epoll.wait(-1, &mut events) {
                 Ok(count) => count,
@@ -386,41 +528,37 @@ impl FaultForwarder {
             };
 
             for event in events.iter().take(count) {
-                match event.data() {
-                    KILL_TOKEN => return,
-                    VEVENTQ_TOKEN => match veventq.read_events() {
-                        Ok(records) => {
-                            let mut device = device.lock().unwrap();
-                            for record in records {
-                                Self::forward_record(&mut device, record);
-                            }
+                if event.data() == KILL_TOKEN {
+                    return;
+                }
+                let veventq = &mut veventqs[event.data() as usize];
+                let veventq_type = veventq.veventq_type();
+                match veventq.read_events() {
+                    Ok(records) => {
+                        let mut device = device.lock().unwrap();
+                        for record in records {
+                            Self::forward_record(&mut device, veventq_type, record);
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(e) => warn!("SMMUv3 vEVENTQ read failed: {e}"),
-                    },
-                    _ => unreachable!(),
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => warn!("SMMUv3 vEVENTQ read failed: {e}"),
                 }
             }
         }
     }
 
-    fn forward_record(device: &mut Smmuv3, record: IommufdVEvent) {
+    fn forward_record(device: &mut Smmuv3, veventq_type: u32, record: IommufdVEvent) {
         if record.lost > 0 {
             warn!(
                 "SMMUv3 vEVENTQ lost {} events before sequence {}",
                 record.lost, record.header.sequence
             );
-            device.set_event_overflow();
         }
-
-        match record.data {
-            Some(IommufdVEventData::Smmuv3(evt)) => {
-                if let Err(e) = device.push_event(&EventRecord(evt.evt)) {
-                    warn!("SMMUv3 failed to push a guest event: {e}");
-                }
-            }
-            Some(IommufdVEventData::Tegra241Cmdqv(_)) => {
-                warn!("SMMUv3 vEVENTQ yielded an unexpected CMDQV record");
+        let lost = record.lost > 0 || record.data.is_none();
+        let event = match record.data {
+            Some(IommufdVEventData::Smmuv3(evt)) => HostEvent::Smmuv3(Some(EventRecord(evt.evt))),
+            Some(IommufdVEventData::Tegra241Cmdqv(evt)) => {
+                HostEvent::Tegra241Cmdqv(Some(evt.lvcmdq_err_map.map(u64::from_le)))
             }
             // Header without a record.
             None => {
@@ -429,9 +567,14 @@ impl FaultForwarder {
                 } else {
                     warn!("SMMUv3 vEVENTQ lost events at the tail");
                 }
-                device.set_event_overflow();
+                if veventq_type == iommu_veventq_type_IOMMU_VEVENTQ_TYPE_TEGRA241_CMDQV {
+                    HostEvent::Tegra241Cmdqv(None)
+                } else {
+                    HostEvent::Smmuv3(None)
+                }
             }
-        }
+        };
+        device.report_host_event(lost, event);
     }
 }
 

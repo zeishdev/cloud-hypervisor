@@ -15,21 +15,24 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use log::{info, warn};
 use serde::Deserialize;
+use vm_allocator::GuestRegion;
 use vm_allocator::page_size::get_page_size;
 use vm_memory::bitmap::AtomicBitmap;
-use vm_memory::{GuestAddress, GuestMemoryBackend as _};
+use vm_memory::{GuestAddress, GuestMemoryBackend as _, GuestRegionCollection};
 use vm_migration::protocol::MemoryRangeTable;
 
-use crate::GuestMemory;
 use crate::cpu::Vcpu;
 use crate::uffd::{self, Uffd, UffdRange};
+
+// The regions as they are at the restore. Those that are added later do not count.
+type GuestMemory = GuestRegionCollection<GuestRegion>;
 
 pub(crate) const PAGE_LIST_FILENAME: &str = "memory-pages";
 
@@ -332,6 +335,7 @@ pub(crate) fn copy_packed_pages(
     directory: &Path,
     uffd: &Uffd,
     served: &[AtomicBitmap],
+    remaining: &AtomicU64,
 ) -> io::Result<u64> {
     let ranges = uffd.ranges();
     let file_bytes = ranges
@@ -381,7 +385,15 @@ pub(crate) fn copy_packed_pages(
                     source.as_ptr(),
                     piece.len,
                 )?;
-                served[piece.range].set_addr_range(piece.range_offset as usize, piece.len as usize);
+                // Holes of the memory file count as served already.
+                let (served, page_size) = (&served[piece.range], ranges[piece.range].page_size);
+                let pages =
+                    piece.range_offset / page_size..(piece.range_offset + piece.len) / page_size;
+                let new = pages
+                    .filter(|&page| !served.is_bit_set(page as usize))
+                    .count();
+                served.set_addr_range(piece.range_offset as usize, piece.len as usize);
+                remaining.fetch_sub(new as u64, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -589,6 +601,7 @@ mod tests {
     use std::os::fd::AsFd;
 
     use vm_memory::Bytes;
+    use vm_memory::GuestAddressSpace as _;
     use vm_migration::protocol::MemoryRange;
 
     use super::*;
@@ -609,10 +622,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("memory-ranges");
         fs::write(&path, vec![7u8; 8 * page as usize]).unwrap();
-        let gm = GuestMemory::from_ranges(&[(GuestAddress(1 << 30), 8 * page as usize)]).unwrap();
+        let gm =
+            vm_allocator::GuestMemory::from_ranges(&[(GuestAddress(1 << 30), 8 * page as usize)])
+                .unwrap()
+                .memory();
         // The file starts with the second half of the guest memory.
         let saved = regions(&[((1 << 30) + 4 * page, 4 * page), (1 << 30, 4 * page)]);
-        do_mmap_cow_saved_regions(&gm, &File::open(&path).unwrap(), &saved, false).unwrap();
+        do_mmap_cow_saved_regions(&*gm, &File::open(&path).unwrap(), &saved, false).unwrap();
 
         let list = format!(
             r#"{{"file_bytes":{},"ranges":[{{"offset":{},"length":{},"written":true}},{{"offset":0,"length":{page}}}]}}"#,
@@ -630,7 +646,9 @@ mod tests {
         let pagemap = PageMap::open().unwrap();
         let private: Vec<u64> = (0..8)
             .filter(|index| {
-                let ranges = pagemap.private_ranges(base + index * page, page).unwrap();
+                let ranges = pagemap
+                    .private_ranges(base + index * page, page, 0)
+                    .unwrap();
                 !ranges.is_empty()
             })
             .collect();
@@ -648,9 +666,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("memory-ranges");
         fs::write(&path, vec![7u8; 600 * page as usize]).unwrap();
-        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 600 * page as usize)]).unwrap();
+        let gm = vm_allocator::GuestMemory::from_ranges(&[(GuestAddress(0), 600 * page as usize)])
+            .unwrap()
+            .memory();
         let saved = regions(&[(0, 600 * page)]);
-        do_mmap_cow_saved_regions(&gm, &File::open(&path).unwrap(), &saved, true).unwrap();
+        do_mmap_cow_saved_regions(&*gm, &File::open(&path).unwrap(), &saved, true).unwrap();
 
         // Every second page, from the end, and one large range.
         let mut ranges: Vec<(u64, u64)> = (0..100).map(|i| (598 - 2 * i, 1)).collect();
@@ -694,7 +714,9 @@ mod tests {
             let last = GuestAddress((index + 1) * page - 1);
             assert_eq!(gm.read_obj::<u8>(last).unwrap(), expected[index as usize]);
             // A later snapshot has to see these pages as private ones.
-            let private = pagemap.private_ranges(base + index * page, page).unwrap();
+            let private = pagemap
+                .private_ranges(base + index * page, page, 0)
+                .unwrap();
             assert_eq!(private.is_empty(), expected[index as usize] == 7);
         }
 
@@ -705,7 +727,9 @@ mod tests {
     #[test]
     fn a_list_of_another_file_is_not_used() {
         let page = get_page_size();
-        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 2 * page as usize)]).unwrap();
+        let gm = vm_allocator::GuestMemory::from_ranges(&[(GuestAddress(0), 2 * page as usize)])
+            .unwrap()
+            .memory();
         let saved = regions(&[(0, 2 * page)]);
         let directory = tempfile::tempdir().unwrap();
         let load = || RestorePages::load(directory.path(), 2 * page, &gm, &saved);
@@ -737,7 +761,10 @@ mod tests {
             println!("SKIPPED: this host has no userfaultfd");
             return;
         };
-        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), (pages * page) as usize)]).unwrap();
+        let gm =
+            vm_allocator::GuestMemory::from_ranges(&[(GuestAddress(0), (pages * page) as usize)])
+                .unwrap()
+                .memory();
         let base = gm.get_host_address(GuestAddress(0)).unwrap() as u64;
         // The file has the second half of the memory first.
         let half = pages / 2 * page;
@@ -774,8 +801,9 @@ mod tests {
                 .map(|_| AtomicBitmap::new(half as usize, page_size))
                 .collect()
         };
+        let remaining = || AtomicU64::new(pages);
         assert_eq!(
-            copy_packed_pages(directory.path(), &uffd, &served()).unwrap(),
+            copy_packed_pages(directory.path(), &uffd, &served(), &remaining()).unwrap(),
             0
         );
         let write_list = |file_pages: u64| {
@@ -787,13 +815,21 @@ mod tests {
             fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
         };
         write_list(pages + 1);
-        copy_packed_pages(directory.path(), &uffd, &served()).unwrap_err();
+        copy_packed_pages(directory.path(), &uffd, &served(), &remaining()).unwrap_err();
 
         write_list(pages);
+        // A hole of the memory file that the list has too counts only once.
         let bitmaps = served();
+        let left = remaining();
+        bitmaps[0].set_bit(5);
+        left.fetch_sub(1, Ordering::Relaxed);
         assert_eq!(
-            copy_packed_pages(directory.path(), &uffd, &bitmaps).unwrap(),
+            copy_packed_pages(directory.path(), &uffd, &bitmaps, &left).unwrap(),
             packed.len() as u64
+        );
+        assert_eq!(
+            left.into_inner(),
+            pages - listed.iter().map(|(_, len)| len).sum::<u64>()
         );
         for file_page in 0..pages {
             let is_listed = listed

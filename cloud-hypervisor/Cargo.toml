@@ -8,7 +8,7 @@ homepage = "https://github.com/cloud-hypervisor/cloud-hypervisor"
 license = "Apache-2.0 AND BSD-3-Clause"
 name = "cloud-hypervisor"
 rust-version.workspace = true
-version = "55.0.0"
+version = "56.0.0"
 
 [dependencies]
 api_client = { path = "../api_client" }
@@ -35,6 +35,7 @@ seccompiler = { workspace = true }
 serde_json = { workspace = true }
 signal-hook = { workspace = true }
 thiserror = { workspace = true }
+util = { path = "../util" }
 vmm = { path = "../vmm" }
 vmm-sys-util = { workspace = true }
 zbus = { workspace = true, features = [
@@ -53,8 +54,8 @@ wait-timeout = { workspace = true }
 # feature list below
 [features]
 dbus_api = ["vmm/dbus_api", "zbus"]
-default = ["io_uring", "kvm"]
-dhat-heap = ["dhat", "vmm/dhat-heap"] # For heap profiling
+default = ["fw_cfg", "io_uring", "kvm"]
+dhat-heap = ["dhat", "vmm/dhat-heap"]   # For heap profiling
 fw_cfg = ["vmm/fw_cfg"]
 guest_debug = ["vmm/guest_debug"]
 igvm = ["vmm/igvm"]

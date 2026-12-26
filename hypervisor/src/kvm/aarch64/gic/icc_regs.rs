@@ -90,7 +90,11 @@ fn icc_attr_set(gic: &DeviceFd, offset: u64, typer: u64, val: u64) -> Result<()>
     };
 
     gic.set_device_attr(&gic_icc_attr).map_err(|e| {
-        Error::SetDeviceAttribute(HypervisorDeviceError::SetDeviceAttribute(e.into()))
+        Error::SetDeviceAttribute(HypervisorDeviceError::SetDeviceAttribute {
+            group: gic_icc_attr.group,
+            attr: gic_icc_attr.attr,
+            source: e.into(),
+        })
     })?;
 
     Ok(())
@@ -109,7 +113,11 @@ fn icc_attr_get(gic: &DeviceFd, offset: u64, typer: u64) -> Result<u64> {
     // SAFETY: gic_icc_attr.addr points to a writable u64, as required by
     // KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, and remains valid during the ioctl.
     unsafe { gic.get_device_attr(&mut gic_icc_attr) }.map_err(|e| {
-        Error::GetDeviceAttribute(HypervisorDeviceError::GetDeviceAttribute(e.into()))
+        Error::GetDeviceAttribute(HypervisorDeviceError::GetDeviceAttribute {
+            group: gic_icc_attr.group,
+            attr: gic_icc_attr.attr,
+            source: e.into(),
+        })
     })?;
 
     Ok(val)
@@ -128,8 +136,8 @@ pub(super) fn get_icc_regs(gic: &DeviceFd, gicr_typer: &[u64]) -> Result<Vec<u64
                 // calculate priority bits by reading the ctrl_el1 register.
                 let val = icc_attr_get(gic, *icc_offset, i)?;
                 // The priority bits are found in the ICC_CTLR_EL1 register (bits from  10:8).
-                // See page 194 from https://static.docs.arm.com/ihi0069/c/IHI0069C_gic_
-                // architecture_specification.pdf.
+                // See page 194 of the GIC architecture specification:
+                // https://developer.arm.com/documentation/ihi0069/c/?lang=en
                 // Citation:
                 // "Priority bits. Read-only and writes are ignored. The number of priority bits
                 // implemented, minus one."
@@ -137,9 +145,8 @@ pub(super) fn get_icc_regs(gic: &DeviceFd, gicr_typer: &[u64]) -> Result<Vec<u64
                     ((val & ICC_CTLR_EL1_PRIBITS_MASK) >> ICC_CTLR_EL1_PRIBITS_SHIFT) + 1;
                 state.push(val);
             }
-            // As per ARMv8 documentation: https://static.docs.arm.com/ihi0069/c/IHI0069C_
-            // gic_architecture_specification.pdf
-            // page 178,
+            // As per the GIC architecture specification, page 178:
+            // https://developer.arm.com/documentation/ihi0069/c/?lang=en
             // ICC_AP0R1_EL1 is only implemented in implementations that support 6 or more bits of
             // priority.
             // ICC_AP0R2_EL1 and ICC_AP0R3_EL1 are only implemented in implementations that support

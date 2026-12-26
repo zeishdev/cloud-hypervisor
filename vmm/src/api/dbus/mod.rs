@@ -3,14 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 use std::collections::BTreeSet;
+use std::error::Error as StdError;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
-use std::{fmt, panic, thread};
+use std::{panic, thread};
 
 use futures_lite::{StreamExt, future};
 use log::error;
 use seccompiler::{SeccompAction, apply_filter};
+use util::flatten_error_chain_to_string;
 use vmm_sys_util::eventfd::EventFd;
 use zbus::connection::Builder;
 use zbus::fdo::{self, Result};
@@ -46,8 +48,8 @@ pub struct DBusApi {
     api_sender: Sender<ApiRequest>,
 }
 
-fn api_error(error: impl fmt::Debug + fmt::Display) -> fdo::Error {
-    fdo::Error::Failed(format!("{error}"))
+fn api_error(error: impl StdError) -> fdo::Error {
+    fdo::Error::Failed(flatten_error_chain_to_string(&error))
 }
 
 // This method is intended to ensure that the DBusApi thread has enough time to
@@ -79,7 +81,7 @@ impl DBusApi {
     fn clone_api_notifier(&self) -> Result<EventFd> {
         self.api_notifier
             .try_clone()
-            .map_err(|err| fdo::Error::IOError(format!("{err:?}")))
+            .map_err(|err| fdo::Error::IOError(err.to_string()))
     }
 
     async fn vm_action<Action: ApiAction<ResponseBody = Option<Body>>>(
@@ -207,8 +209,8 @@ impl DBusApi {
         }
 
         #[cfg(not(all(target_arch = "x86_64", feature = "guest_debug")))]
-        Err(api_error(
-            "VmCoredump only works on x86_64 with the `guest_debug` feature enabled",
+        Err(fdo::Error::Failed(
+            "VmCoredump only works on x86_64 with the `guest_debug` feature enabled".to_string(),
         ))
     }
 
@@ -384,10 +386,12 @@ pub fn start_dbus_thread(
             if !api_seccomp_filter.is_empty() {
                 apply_filter(&api_seccomp_filter)
                     .map_err(VmmError::ApplySeccompFilter)
-                    .map_err(|e| {
-                        error!("Error applying seccomp filter: {e:?}");
+                    .inspect_err(|e| {
+                        error!(
+                            "Error applying seccomp filter: {}",
+                            flatten_error_chain_to_string(e)
+                        );
                         exit_evt.write(1).ok();
-                        e
                     })?;
             }
 
@@ -438,6 +442,8 @@ pub fn start_dbus_thread(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn disconnected_api() -> DBusApi {
@@ -456,8 +462,9 @@ mod tests {
             r#"{"devices":[{"id":"vfio0","fd":42}]}"#,
         ] {
             let error = future::block_on(api.vm_create(config.to_owned())).unwrap_err();
-            assert!(
-                matches!(&error, fdo::Error::Failed(message) if message.contains("Missing file descriptors")),
+            assert_matches!(
+                &error,
+                fdo::Error::Failed(message) if message.contains("Missing file descriptors"),
                 "{error}"
             );
         }
@@ -472,8 +479,9 @@ mod tests {
                 .unwrap_err(),
         ];
         for error in errors {
-            assert!(
-                matches!(&error, fdo::Error::Failed(message) if message.contains("Missing file descriptors")),
+            assert_matches!(
+                &error,
+                fdo::Error::Failed(message) if message.contains("Missing file descriptors"),
                 "{error}"
             );
         }
@@ -497,8 +505,9 @@ mod tests {
                 .unwrap_err(),
             ];
             for error in errors {
-                assert!(
-                    matches!(&error, fdo::Error::Failed(message) if message.contains("Less file descriptors provided than expected")),
+                assert_matches!(
+                    &error,
+                    fdo::Error::Failed(message) if message.contains("File descriptor count mismatch"),
                     "{error}"
                 );
             }

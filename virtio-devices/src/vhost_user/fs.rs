@@ -5,16 +5,16 @@ use std::result;
 use std::sync::{Arc, Mutex};
 
 use event_monitor::event;
-use log::{error, info};
+use log::info;
 use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use serde_with::{Bytes, serde_as};
 use vhost::vhost_user::message::VhostUserProtocolFeatures;
 use vhost::vhost_user::{FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler};
-use vm_memory::ByteValued;
 use vm_migration::protocol::MemoryRangeTable;
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::vu_common_ctrl::VhostUserHandle;
 use super::{DEFAULT_VIRTIO_FEATURES, Error, Result};
@@ -22,7 +22,7 @@ use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
 use crate::vhost_user::{PostcopyHandler, VhostUserCommon, VhostUserState};
 use crate::{
-    ActivateResult, GuestRegion, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon, VirtioDevice,
+    ActivateResult, FeatureResult, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon, VirtioDevice,
     VirtioDeviceType, VirtioSharedMemoryList,
 };
 
@@ -36,7 +36,7 @@ impl VhostUserFrontendReqHandler for BackendReqHandler {}
 
 pub const VIRTIO_FS_TAG_LEN: usize = 36;
 #[serde_as]
-#[derive(Copy, Clone, Serialize, Deserialize)]
+#[derive(Copy, Clone, Serialize, Deserialize, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 pub struct VirtioFsConfig {
     #[serde_as(as = "Bytes")]
@@ -52,9 +52,6 @@ impl Default for VirtioFsConfig {
         }
     }
 }
-
-// SAFETY: only a series of integers
-unsafe impl ByteValued for VirtioFsConfig {}
 
 pub struct Fs {
     vu_common: VhostUserCommon,
@@ -90,9 +87,7 @@ impl Fs {
 
         // Connect to the vhost-user socket.
         let mut vu =
-            VhostUserHandle::connect_vhost_user(false, path, num_queues, false, &exit_evt, |_| {
-                Ok(())
-            })?;
+            VhostUserHandle::connect(false, path, num_queues, false, &exit_evt, |_| Ok(()))?;
 
         let (
             avail_features,
@@ -105,10 +100,7 @@ impl Fs {
         ) = if let Some(state) = state {
             info!("Restoring vhost-user-fs {id}");
 
-            vu.set_protocol_features_vhost_user(
-                state.acked_protocol_features,
-                postcopy_handler.is_some(),
-            )?;
+            vu.set_protocol_features(state.acked_protocol_features, postcopy_handler.is_some())?;
 
             vu.restore_state(&state)?;
 
@@ -132,7 +124,7 @@ impl Fs {
                 | VhostUserProtocolFeatures::LOG_SHMFD
                 | VhostUserProtocolFeatures::DEVICE_STATE;
 
-            let (acked_features, acked_protocol_features) = vu.negotiate_features_vhost_user(
+            let (acked_features, acked_protocol_features) = vu.negotiate_features(
                 avail_features,
                 avail_protocol_features,
                 postcopy_handler.is_some(),
@@ -148,10 +140,10 @@ impl Fs {
                 };
 
             if num_queues as u64 > backend_num_queues {
-                error!(
-                    "vhost-user-fs requested too many queues ({num_queues}) since the backend only supports {backend_num_queues}\n"
-                );
-                return Err(Error::BadQueueNum);
+                return Err(Error::TooManyQueues {
+                    requested: num_queues,
+                    supported: backend_num_queues,
+                });
             }
 
             // Create virtio-fs device configuration.
@@ -239,8 +231,12 @@ impl VirtioDevice for Fs {
         self.vu_common.virtio_common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.vu_common.virtio_common.check_features()
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        self.read_config_from_slice(self.config.as_slice(), offset, data);
+        self.read_config_from_slice(self.config.as_bytes(), offset, data);
     }
 
     fn activate(&mut self, context: ActivationContext) -> ActivateResult {
@@ -249,6 +245,7 @@ impl VirtioDevice for Fs {
             interrupt_cb,
             queues,
             device_status,
+            restoring,
         } = context;
         self.vu_common
             .virtio_common
@@ -267,6 +264,7 @@ impl VirtioDevice for Fs {
             backend_req_handler,
             kill_evt,
             pause_evt,
+            restoring,
         )?;
 
         self.vu_common.spawn_worker(
@@ -307,15 +305,14 @@ impl VirtioDevice for Fs {
         }
     }
 
-    fn add_memory_region(&mut self, region: &Arc<GuestRegion>) -> result::Result<(), crate::Error> {
-        self.vu_common.add_memory_region(region)
+    fn is_removable(&self) -> bool {
+        true
     }
 }
 
 impl Pausable for Fs {
     fn pause(&mut self) -> result::Result<(), MigratableError> {
-        self.vu_common.pause()?;
-        self.vu_common.virtio_common.pause()
+        self.vu_common.pause()
     }
 
     fn resume(&mut self) -> result::Result<(), MigratableError> {

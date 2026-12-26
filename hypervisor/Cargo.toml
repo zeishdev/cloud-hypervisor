@@ -13,7 +13,6 @@ mshv_emulator = ["iced-x86", "mshv-bindings"]
 sev_snp = ["dep:bitfield-struct", "igvm", "igvm_defs"]
 
 [dependencies]
-anyhow = { workspace = true, features = ["std"] }
 arc-swap = "1.9.1"
 concat-idents = "1.1.5"
 igvm = { workspace = true, optional = true }
@@ -28,12 +27,14 @@ mshv-bindings = { workspace = true, features = [
 ], optional = true }
 mshv-ioctls = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "rc", "std"] }
-serde_with = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
 vfio-ioctls = { workspace = true }
 vm-memory = { workspace = true, features = ["backend-bitmap"] }
 vmm-sys-util = { workspace = true }
 zerocopy = { workspace = true, features = ["derive"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+serde_with = { workspace = true, features = ["macros"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies.iced-x86]
 default-features = false
@@ -58,8 +59,8 @@ serde_json = { workspace = true }
 bitfield-struct = { workspace = true, optional = true }
 
 [dev-dependencies]
-cfg-if = { workspace = true }
 env_logger = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

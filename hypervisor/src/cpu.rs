@@ -10,13 +10,14 @@
 //
 //
 
+use std::error::Error as StdError;
 use std::result;
 
 #[cfg(feature = "sev_snp")]
 use igvm::snp_defs::SevVmsa;
 use thiserror::Error;
 #[cfg(not(target_arch = "riscv64"))]
-use {anyhow::anyhow, vm_memory::GuestAddress};
+use vm_memory::GuestAddress;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::RegList;
@@ -26,6 +27,8 @@ use crate::VcpuInit;
 use crate::arch::aarch64::ExtendedReg;
 #[cfg(target_arch = "x86_64")]
 use crate::arch::x86::{CpuIdEntry, FpuState, LapicState, MsrEntry, SpecialRegisters};
+#[cfg(all(feature = "kvm", feature = "sev_snp"))]
+use crate::kvm::GpaRangeValidationError;
 use crate::{CpuState, HypervisorType, MpState, StandardRegisters};
 
 #[cfg(target_arch = "x86_64")]
@@ -42,184 +45,207 @@ pub enum CpuVendor {
 pub enum HypervisorCpuError {
     /// Setting standard registers error
     #[error("Failed to set standard register")]
-    SetStandardRegs(#[source] anyhow::Error),
+    SetStandardRegs(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting standard registers error
     #[error("Failed to get standard registers")]
-    GetStandardRegs(#[source] anyhow::Error),
+    GetStandardRegs(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting special register error
     #[error("Failed to set special registers")]
-    SetSpecialRegs(#[source] anyhow::Error),
+    SetSpecialRegs(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting standard register error
     #[error("Failed to get special registers")]
-    GetSpecialRegs(#[source] anyhow::Error),
+    GetSpecialRegs(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting floating point registers error
     #[error("Failed to set floating point registers")]
-    SetFloatingPointRegs(#[source] anyhow::Error),
+    SetFloatingPointRegs(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting floating point register error
     #[error("Failed to get floating points registers")]
-    GetFloatingPointRegs(#[source] anyhow::Error),
+    GetFloatingPointRegs(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting Cpuid error
     #[error("Failed to set Cpuid")]
-    SetCpuid(#[source] anyhow::Error),
+    SetCpuid(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting Cpuid error
     #[error("Failed to get Cpuid")]
-    GetCpuid(#[source] anyhow::Error),
+    GetCpuid(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting lapic state error
     #[error("Failed to set Lapic state")]
-    SetLapicState(#[source] anyhow::Error),
+    SetLapicState(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting Lapic state error
     #[error("Failed to get Lapic state")]
-    GetlapicState(#[source] anyhow::Error),
+    GetlapicState(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting MSR entries error
     #[error("Failed to set Msr entries")]
-    SetMsrEntries(#[source] anyhow::Error),
+    SetMsrEntries(#[source] Box<dyn StdError + Send + Sync>),
     /// Restoring required feature MSR
     #[error("Failed to restore required feature MSR")]
     RestoreFeatureMsr,
     /// Getting Msr entries error
     #[error("Failed to get Msr entries")]
-    GetMsrEntries(#[source] anyhow::Error),
+    GetMsrEntries(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting multi-processing  state error
     #[error("Failed to set MP state")]
-    SetMpState(#[source] anyhow::Error),
+    SetMpState(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting multi-processing  state error
     #[error("Failed to get MP state")]
-    GetMpState(#[source] anyhow::Error),
+    GetMpState(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting Saved Processor Extended States error
     #[cfg(feature = "kvm")]
     #[error("Failed to set Saved Processor Extended States")]
-    SetXsaveState(#[source] anyhow::Error),
+    SetXsaveState(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting Saved Processor Extended States error
     #[cfg(feature = "kvm")]
     #[error("Failed to get Saved Processor Extended States")]
-    GetXsaveState(#[source] anyhow::Error),
+    GetXsaveState(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting the VP state components error
     #[cfg(feature = "mshv")]
     #[error("Failed to get VP State Components")]
-    GetAllVpStateComponents(#[source] anyhow::Error),
+    GetAllVpStateComponents(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting the VP state components error
     #[cfg(feature = "mshv")]
     #[error("Failed to set VP State Components")]
-    SetAllVpStateComponents(#[source] anyhow::Error),
+    SetAllVpStateComponents(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting Extended Control Registers error
     #[error("Failed to set Extended Control Registers")]
-    SetXcsr(#[source] anyhow::Error),
+    SetXcsr(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting Extended Control Registers error
     #[error("Failed to get Extended Control Registers")]
-    GetXcsr(#[source] anyhow::Error),
+    GetXcsr(#[source] Box<dyn StdError + Send + Sync>),
     /// Running Vcpu error
     #[error("Failed to run vcpu")]
-    RunVcpu(#[source] anyhow::Error),
+    RunVcpu(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting Vcpu events error
     #[error("Failed to get Vcpu events")]
-    GetVcpuEvents(#[source] anyhow::Error),
+    GetVcpuEvents(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting Vcpu events error
     #[error("Failed to set Vcpu events")]
-    SetVcpuEvents(#[source] anyhow::Error),
+    SetVcpuEvents(#[source] Box<dyn StdError + Send + Sync>),
     /// Vcpu Init error
     #[error("Failed to init vcpu")]
-    VcpuInit(#[source] anyhow::Error),
+    VcpuInit(#[source] Box<dyn StdError + Send + Sync>),
     /// Vcpu Finalize error
     #[error("Failed to finalize vcpu")]
-    VcpuFinalize(#[source] anyhow::Error),
+    VcpuFinalize(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting one reg error
     #[error("Failed to set one reg")]
-    SetRegister(#[source] anyhow::Error),
+    SetRegister(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting one reg error
     #[error("Failed to get one reg")]
-    GetRegister(#[source] anyhow::Error),
+    GetRegister(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting guest clock paused error
     #[error("Failed to notify guest its clock was paused")]
-    NotifyGuestClockPaused(#[source] anyhow::Error),
+    NotifyGuestClockPaused(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting debug register error
     #[error("Failed to set debug registers")]
-    SetDebugRegs(#[source] anyhow::Error),
+    SetDebugRegs(#[source] Box<dyn StdError + Send + Sync>),
+    /// Setting debug registers is not implemented by the hypervisor
+    #[cfg(not(target_arch = "riscv64"))]
+    #[error("Setting debug registers is not implemented")]
+    SetDebugRegsUnimplemented,
     /// Getting debug register error
     #[error("Failed to get debug registers")]
-    GetDebugRegs(#[source] anyhow::Error),
+    GetDebugRegs(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting misc register error
     #[error("Failed to set misc registers")]
-    SetMiscRegs(#[source] anyhow::Error),
+    SetMiscRegs(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting misc register error
     #[error("Failed to get misc registers")]
-    GetMiscRegs(#[source] anyhow::Error),
+    GetMiscRegs(#[source] Box<dyn StdError + Send + Sync>),
     /// Enabling HyperV SynIC error
     #[error("Failed to enable HyperV SynIC")]
-    EnableHyperVSyncIc(#[source] anyhow::Error),
+    EnableHyperVSyncIc(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting AArch64 core register error
     #[error("Failed to get aarch64 core register")]
-    GetAarchCoreRegister(#[source] anyhow::Error),
+    GetAarchCoreRegister(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting AArch64 core register error
     #[error("Failed to set aarch64 core register")]
-    SetAarchCoreRegister(#[source] anyhow::Error),
+    SetAarchCoreRegister(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting extended register error
-    #[error("Failed to get extended register")]
-    GetExtendedRegister(#[source] anyhow::Error),
+    #[error("Failed to get extended register {id:#x}")]
+    GetExtendedRegister {
+        id: u64,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     /// Setting extended register error
-    #[error("Failed to set extended register")]
-    SetExtendedRegister(#[source] anyhow::Error),
+    #[error("Failed to set extended register {id:#x}")]
+    SetExtendedRegister {
+        id: u64,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     /// Getting RISC-V 64-bit core register error
     #[error("Failed to get riscv64 core register")]
-    GetRiscvCoreRegister(#[source] anyhow::Error),
+    GetRiscvCoreRegister(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting RISC-V 64-bit core register error
     #[error("Failed to set riscv64 core register")]
-    SetRiscvCoreRegister(#[source] anyhow::Error),
+    SetRiscvCoreRegister(#[source] Box<dyn StdError + Send + Sync>),
     /// Getting registers list error
     #[error("Failed to retrieve list of registers")]
-    GetRegList(#[source] anyhow::Error),
-    /// Getting AArch64 system register error
-    #[error("Failed to get system register")]
-    GetSysRegister(#[source] anyhow::Error),
-    /// Setting AArch64 system register error
-    #[error("Failed to set system register")]
-    SetSysRegister(#[source] anyhow::Error),
-    /// Getting RISC-V 64-bit non-core register error
-    #[error("Failed to get non-core register")]
-    GetNonCoreRegister(#[source] anyhow::Error),
+    GetRegList(#[source] Box<dyn StdError + Send + Sync>),
+    /// Getting AArch64 system or RISC-V 64-bit non-core register error
+    #[error("Failed to get system register {id:#x}")]
+    GetSysRegister {
+        id: u64,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+    /// Setting AArch64 system or RISC-V 64-bit non-core register error
+    #[error("Failed to set system register {id:#x}")]
+    SetSysRegister {
+        id: u64,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     /// GVA translation error
     #[error("Failed to translate GVA")]
-    TranslateVirtualAddress(#[source] anyhow::Error),
+    TranslateVirtualAddress(#[source] Box<dyn StdError + Send + Sync>),
     #[cfg(target_arch = "aarch64")]
     /// Failed to initialize PMU
     #[error("Failed to initialize PMU")]
-    InitializePmu(#[source] anyhow::Error),
+    InitializePmu(#[source] Box<dyn StdError + Send + Sync>),
     #[cfg(target_arch = "x86_64")]
     /// Error getting TSC frequency
     #[error("Failed to get TSC frequency")]
-    GetTscKhz(#[source] anyhow::Error),
+    GetTscKhz(#[source] Box<dyn StdError + Send + Sync>),
     /// Error setting TSC frequency
     #[error("Failed to set TSC frequency")]
-    SetTscKhz(#[source] anyhow::Error),
+    SetTscKhz(#[source] Box<dyn StdError + Send + Sync>),
     #[cfg(target_arch = "x86_64")]
     /// Error getting TSC offset
     #[error("Failed to get TSC offset")]
-    GetTscOffset(#[source] anyhow::Error),
+    GetTscOffset(#[source] Box<dyn StdError + Send + Sync>),
     #[cfg(target_arch = "x86_64")]
     /// Error setting TSC offset
     #[error("Failed to set TSC offset")]
-    SetTscOffset(#[source] anyhow::Error),
+    SetTscOffset(#[source] Box<dyn StdError + Send + Sync>),
     /// Error writing value at given GPA
     #[error("Failed to write to GPA")]
-    GpaWrite(#[source] anyhow::Error),
+    GpaWrite(#[source] Box<dyn StdError + Send + Sync>),
     /// Error getting CPUID leaf
     #[error("Failed to get CPUID entries")]
-    GetCpuidVales(#[source] anyhow::Error),
+    GetCpuidVales(#[source] Box<dyn StdError + Send + Sync>),
     /// Setting SEV control register error
     #[cfg(feature = "sev_snp")]
     #[error("Failed to set sev control register")]
-    SetSevControlRegister(#[source] anyhow::Error),
+    SetSevControlRegister(#[source] Box<dyn StdError + Send + Sync>),
     /// Unsupported SysReg registers
     #[cfg(target_arch = "aarch64")]
     #[error("Unsupported SysReg registers: {0}")]
     UnsupportedSysReg(u32),
     /// Error mapping guest memory before the vCPU runs
     #[error("Failed to map guest memory before the vCPU runs")]
-    PreFaultMemory(#[source] anyhow::Error),
+    PreFaultMemory(#[source] Box<dyn StdError + Send + Sync>),
     /// Error injecting NMI
     #[error("Failed to inject NMI")]
-    Nmi(#[source] anyhow::Error),
+    Nmi(#[source] Box<dyn StdError + Send + Sync>),
     #[error("Failed to get nested guest state")]
-    GetNestedState(#[source] anyhow::Error),
+    GetNestedState(#[source] Box<dyn StdError + Send + Sync>),
+    #[error("Failed to set nested guest state")]
+    SetNestedState(#[source] Box<dyn StdError + Send + Sync>),
+    /// Error returned if validating the guest GPA range when serving KVM_HC_MAP_GPA_RANGE fails.
+    #[cfg(all(feature = "kvm", feature = "sev_snp"))]
+    #[error("Failed to validate the guest address range")]
+    HcMapGpaRange(#[source] GpaRangeValidationError),
 }
 
 #[derive(Debug)]
@@ -235,7 +261,7 @@ pub enum VmExit {
 }
 
 /// Result type for returning from a function
-pub(crate) type Result<T> = anyhow::Result<T, HypervisorCpuError>;
+pub(crate) type Result<T> = result::Result<T, HypervisorCpuError>;
 /// Trait to represent a generic Vcpu
 pub trait Vcpu: Send + Sync {
     /// Returns StandardRegisters with default value set
@@ -292,7 +318,7 @@ pub trait Vcpu: Send + Sync {
     /// Sets debug registers to set hardware breakpoints and/or enable single step.
     #[cfg(not(target_arch = "riscv64"))]
     fn set_guest_debug(&self, _addrs: &[GuestAddress], _singlestep: bool) -> Result<()> {
-        Err(HypervisorCpuError::SetDebugRegs(anyhow!("unimplemented")))
+        Err(HypervisorCpuError::SetDebugRegsUnimplemented)
     }
     /// Sets the type of CPU to be exposed to the guest and optional features.
     #[cfg(target_arch = "aarch64")]
@@ -364,9 +390,9 @@ pub trait Vcpu: Send + Sync {
     /// Maps guest memory in the second-level page table, so that the vCPU does
     /// not have to exit for it.
     fn pre_fault_memory(&self, _gpa: u64, _size: u64) -> Result<()> {
-        Err(HypervisorCpuError::PreFaultMemory(anyhow!(
-            "not supported by this hypervisor"
-        )))
+        Err(HypervisorCpuError::PreFaultMemory(
+            "not supported by this hypervisor".into(),
+        ))
     }
     /// Triggers the running of the current virtual CPU returning an exit reason.
     fn run(&mut self) -> result::Result<VmExit, HypervisorCpuError>;

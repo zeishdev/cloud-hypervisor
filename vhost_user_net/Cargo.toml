@@ -22,11 +22,14 @@ log = { workspace = true }
 net_util = { path = "../net_util" }
 option_parser = { path = "../option_parser" }
 thiserror = { workspace = true }
+util = { path = "../util" }
 vhost = { workspace = true, features = ["vhost-user-backend"] }
 vhost-user-backend = { workspace = true, features = ["postcopy"] }
 virtio-bindings = { workspace = true }
+virtio-queue = { workspace = true }
 vm-memory = { workspace = true, features = ["backend-atomic", "backend-mmap"] }
 vmm-sys-util = { workspace = true }
+zerocopy = { workspace = true, features = ["derive"] }
 
 [lints]
 workspace = true

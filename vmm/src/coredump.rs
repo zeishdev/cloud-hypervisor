@@ -5,13 +5,18 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::path::PathBuf;
 use std::{collections, io, result};
 
+use hypervisor::HypervisorCpuError;
 #[cfg(target_arch = "x86_64")]
 use hypervisor::arch::x86::{DescriptorTable, SegmentRegister};
 use linux_loader::elf;
 use thiserror::Error;
-use vm_memory::ByteValued;
+use vm_memory::GuestMemoryError;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+use crate::vm::VmState;
 
 #[derive(Clone)]
 pub struct CoredumpMemoryRegion {
@@ -37,10 +42,44 @@ pub struct DumpState {
 
 #[derive(Error, Debug)]
 pub enum GuestDebuggableError {
-    #[error("Coredump")]
-    Coredump(#[source] anyhow::Error),
+    #[error("Trying to coredump while VM is not running or paused: {0:?}")]
+    InvalidVmState(VmState),
+    #[error("Could not extract file from URL {0:?}")]
+    CoredumpUrlScheme(String),
+    #[error("Failed to get regs of vCPU {vcpu_id}")]
+    GetRegs {
+        vcpu_id: u32,
+        #[source]
+        source: HypervisorCpuError,
+    },
+    #[error("Failed to get sregs of vCPU {vcpu_id}")]
+    GetSregs {
+        vcpu_id: u32,
+        #[source]
+        source: HypervisorCpuError,
+    },
+    #[error("Failed to get MSRs of vCPU {vcpu_id}")]
+    GetMsrs {
+        vcpu_id: u32,
+        #[source]
+        source: HypervisorCpuError,
+    },
+    #[error("Error getting the guest memory ranges")]
+    GetMemoryRanges(#[source] vm_migration::MigratableError),
+    #[error("Error writing guest memory at {address:#x}")]
+    WriteGuestMemory {
+        address: u64,
+        #[source]
+        source: GuestMemoryError,
+    },
     #[error("Coredump file")]
     CoredumpFile(#[source] io::Error),
+    #[error("Cannot create coredump file {path:?}")]
+    CreateCoredumpFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("Failed to pause")]
     Pause(#[source] vm_migration::MigratableError),
     #[error("Failed to resume")]
@@ -54,7 +93,47 @@ pub(crate) trait GuestDebuggable: vm_migration::Pausable {
 }
 
 #[repr(C)]
-#[derive(Default, Copy, Clone)]
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+pub(crate) struct Elf64Header {
+    pub e_ident: [u8; 16],
+    pub e_type: u16,
+    pub e_machine: u16,
+    pub e_version: u32,
+    pub e_entry: u64,
+    pub e_phoff: u64,
+    pub e_shoff: u64,
+    pub e_flags: u32,
+    pub e_ehsize: u16,
+    pub e_phentsize: u16,
+    pub e_phnum: u16,
+    pub e_shentsize: u16,
+    pub e_shnum: u16,
+    pub e_shstrndx: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+pub(crate) struct Elf64ProgramHeader {
+    pub p_type: u32,
+    pub p_flags: u32,
+    pub p_offset: u64,
+    pub p_vaddr: u64,
+    pub p_paddr: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+    pub p_align: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Immutable, IntoBytes)]
+pub(crate) struct Elf64NoteHeader {
+    pub n_namesz: u32,
+    pub n_descsz: u32,
+    pub n_type: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone, FromBytes, Immutable, IntoBytes)]
 pub(crate) struct X86_64UserRegs {
     /// r15, r14, r13, r12, rbp, rbx, r11, r10;
     pub regs1: [u64; 8],
@@ -73,9 +152,6 @@ pub(crate) struct X86_64UserRegs {
     pub gs: u64,
 }
 
-// SAFETY: This is just a series of bytes
-unsafe impl ByteValued for X86_64UserRegs {}
-
 #[repr(C)]
 pub(crate) struct X86_64ElfPrStatus {
     pub pad1: [u8; 32],
@@ -86,7 +162,7 @@ pub(crate) struct X86_64ElfPrStatus {
 }
 
 #[repr(C)]
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, FromBytes, Immutable, IntoBytes)]
 pub(crate) struct CpuSegment {
     pub selector: u32,
     pub limit: u32,
@@ -145,7 +221,7 @@ impl CpuSegment {
 }
 
 #[repr(C)]
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, FromBytes, Immutable, IntoBytes)]
 pub(crate) struct CpuState {
     pub version: u32,
     pub size: u32,
@@ -168,9 +244,6 @@ pub(crate) struct CpuState {
     pub cr: [u64; 5],
     pub kernel_gs_base: u64,
 }
-
-// SAFETY: This is just a series of bytes
-unsafe impl ByteValued for CpuState {}
 
 pub(crate) enum NoteDescType {
     Elf = 0,
@@ -211,9 +284,9 @@ pub(crate) trait Elf64Writable {
             0,
             0,
         ];
-        let elf64_ehdr_size = size_of::<elf::Elf64_Ehdr>();
-        let elf64_phdr_size = size_of::<elf::Elf64_Phdr>();
-        let mut elf64_ehdr = elf::Elf64_Ehdr {
+        let elf64_ehdr_size = size_of::<Elf64Header>();
+        let elf64_phdr_size = size_of::<Elf64ProgramHeader>();
+        let mut elf64_ehdr = Elf64Header {
             e_ident,
             e_type: ET_CORE,
             e_machine: EM_X86_64,
@@ -232,7 +305,7 @@ pub(crate) trait Elf64Writable {
         elf64_ehdr.e_ehsize = size_of_val(&elf64_ehdr) as u16;
 
         let mut coredump_file = dump_state.file.as_ref().unwrap();
-        let bytes: &[u8] = elf64_ehdr.as_slice();
+        let bytes: &[u8] = elf64_ehdr.as_bytes();
         coredump_file
             .write_all(bytes)
             .map_err(GuestDebuggableError::CoredumpFile)?;
@@ -242,7 +315,7 @@ pub(crate) trait Elf64Writable {
 
     fn write_note(&mut self, dump_state: &DumpState) -> result::Result<(), GuestDebuggableError> {
         let begin = dump_state.mem_offset - dump_state.elf_note_size as u64;
-        let elf64_phdr = elf::Elf64_Phdr {
+        let elf64_phdr = Elf64ProgramHeader {
             p_type: elf::PT_NOTE,
             p_flags: 0,
             p_offset: begin,
@@ -254,7 +327,7 @@ pub(crate) trait Elf64Writable {
         };
 
         let mut coredump_file = dump_state.file.as_ref().unwrap();
-        let bytes: &[u8] = elf64_phdr.as_slice();
+        let bytes: &[u8] = elf64_phdr.as_bytes();
         coredump_file
             .write_all(bytes)
             .map_err(GuestDebuggableError::CoredumpFile)?;
@@ -270,7 +343,7 @@ pub(crate) trait Elf64Writable {
         virt_addr: u64,
         dump_state: &DumpState,
     ) -> result::Result<(), GuestDebuggableError> {
-        let elf64_load = elf::Elf64_Phdr {
+        let elf64_load = Elf64ProgramHeader {
             p_type: elf::PT_LOAD,
             p_flags: 0,
             p_offset: offset,
@@ -282,7 +355,7 @@ pub(crate) trait Elf64Writable {
         };
 
         let mut coredump_file = dump_state.file.as_ref().unwrap();
-        let bytes: &[u8] = elf64_load.as_slice();
+        let bytes: &[u8] = elf64_load.as_bytes();
         coredump_file
             .write_all(bytes)
             .map_err(GuestDebuggableError::CoredumpFile)?;
@@ -305,7 +378,7 @@ pub(crate) trait Elf64Writable {
     }
 
     fn get_note_size(&self, desc_type: NoteDescType, nr_cpus: u32) -> u32 {
-        let note_head_size = size_of::<elf::Elf64_Nhdr>() as u32;
+        let note_head_size = size_of::<Elf64NoteHeader>() as u32;
         let elf_desc_size = size_of::<X86_64ElfPrStatus>() as u32;
         let cpu_state_desc_size = size_of::<CpuState>() as u32;
 

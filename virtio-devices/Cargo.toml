@@ -12,7 +12,6 @@ mshv = ["pci/mshv"]
 sev_snp = ["mshv-ioctls"]
 
 [dependencies]
-anyhow = { workspace = true, features = ["std"] }
 block = { path = "../block" }
 epoll = { workspace = true }
 event_monitor = { path = "../event_monitor" }
@@ -29,6 +28,7 @@ serde_with = { workspace = true, features = ["macros"] }
 serial_buffer = { path = "../serial_buffer" }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
+util = { path = "../util" }
 vhost = { workspace = true, features = [
   "postcopy-frontend",
   "vhost-kern",

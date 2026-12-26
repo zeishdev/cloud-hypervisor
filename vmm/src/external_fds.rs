@@ -7,8 +7,8 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::mem;
 use std::str::FromStr;
+use std::{fmt, mem};
 
 use option_parser::{Tuple, TupleList};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,17 @@ pub enum Target {
     Net { id: String },
     Vfio { id: String },
     Iommu,
+}
+
+// Same syntax as the `external_fds` option, to name targets in errors.
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Target::Net { id } => write!(f, "net({id})"),
+            Target::Vfio { id } => write!(f, "vfio({id})"),
+            Target::Iommu => write!(f, "iommu"),
+        }
+    }
 }
 
 /// Errors parsing [`Target`].
@@ -78,7 +89,7 @@ struct Entry {
     target: Target,
     expected_fds: usize,
     #[serde(skip)]
-    received_fds: Vec<ExternalFd>,
+    received_fds: Box<[ExternalFd]>,
 }
 
 impl Entry {
@@ -90,11 +101,17 @@ impl Entry {
             self.received_fds = files.drain(..self.expected_fds).map(From::from).collect();
             Ok(())
         } else {
-            Err(ScmRightsError::TooFewFds)
+            Err(ScmRightsError::FdCountMismatch {
+                targets: self.to_string(),
+                count: FdCount {
+                    expected: self.expected_fds,
+                    actual: files.len(),
+                },
+            })
         }
     }
 
-    fn take_fds(&mut self) -> Vec<ExternalFd> {
+    fn take_fds(&mut self) -> Box<[ExternalFd]> {
         mem::take(&mut self.received_fds)
     }
 
@@ -102,7 +119,7 @@ impl Entry {
         &self.received_fds
     }
 
-    fn new(target: Target, files: Vec<ExternalFd>) -> Self {
+    fn new(target: Target, files: Box<[ExternalFd]>) -> Self {
         Self {
             target,
             expected_fds: files.len(),
@@ -116,6 +133,12 @@ impl Entry {
     }
 }
 
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} x{}", self.target, self.expected_fds)
+    }
+}
+
 // TODO(fd): Remove after `RestoredNetConfig` is deprecated and removed.
 impl From<RestoredNetConfig> for Entry {
     fn from(value: RestoredNetConfig) -> Self {
@@ -123,7 +146,7 @@ impl From<RestoredNetConfig> for Entry {
             target: Target::Net { id: value.id },
             expected_fds: value.num_fds,
             // `RestoredNetConfig` may contain valid file descriptors if passed via CLI.
-            received_fds: value.fds.unwrap_or_default(),
+            received_fds: value.fds,
         }
     }
 }
@@ -135,7 +158,7 @@ impl From<RestoredVfioConfig> for Entry {
             target: Target::Vfio { id: value.id },
             expected_fds: 1,
             // `RestoredVfioConfig` may contain valid file descriptors if passed via CLI.
-            received_fds: vec![value.fd],
+            received_fds: Box::new([value.fd]),
         }
     }
 }
@@ -166,10 +189,10 @@ impl ExternalFds {
     }
 
     #[cfg(test)]
-    pub(crate) fn entries(&self) -> Vec<(&Target, usize, &Vec<ExternalFd>)> {
+    pub(crate) fn entries(&self) -> Vec<(&Target, usize, &[ExternalFd])> {
         self.external_fds
             .iter()
-            .map(|entry| (&entry.target, entry.expected_fds, &entry.received_fds))
+            .map(|entry| (&entry.target, entry.expected_fds, &*entry.received_fds))
             .collect()
     }
 
@@ -187,18 +210,31 @@ impl ExternalFds {
         self.external_fds.is_empty()
     }
 
-    /// Returns the number of expected file descriptors or `None` on overflow.
-    fn expected_fds(&self) -> Option<usize> {
+    /// Returns the number of expected file descriptors, saturating on overflow.
+    fn expected_fds(&self) -> usize {
         self.external_fds
             .iter()
-            .try_fold(0, |acc: usize, entry| acc.checked_add(entry.expected_fds()))
+            .map(Entry::expected_fds)
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Lists the targets with their expected number of file descriptors.
+    fn targets(&self) -> String {
+        if self.external_fds.is_empty() {
+            return "no targets".to_owned();
+        }
+        self.external_fds
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     // TODO(fd): Remove after `RestoredNetConfig` is deprecated and removed.
     /// Imports [`RestoredNetConfig`] into `Self`.
     pub(crate) fn import_restored_net_configs(
         &mut self,
-        restored_net_configs: &mut Option<Vec<RestoredNetConfig>>,
+        restored_net_configs: &mut Option<Box<[RestoredNetConfig]>>,
     ) {
         if let Some(restored_net_configs) = mem::take(restored_net_configs) {
             self.external_fds
@@ -210,7 +246,7 @@ impl ExternalFds {
     /// Imports [`RestoredVfioConfig`] into `Self`.
     pub(crate) fn import_restored_vfio_configs(
         &mut self,
-        restored_vfio_configs: &mut Option<Vec<RestoredVfioConfig>>,
+        restored_vfio_configs: &mut Option<Box<[RestoredVfioConfig]>>,
     ) {
         if let Some(restored_vfio_configs) = mem::take(restored_vfio_configs) {
             self.external_fds
@@ -234,7 +270,7 @@ impl ExternalFds {
         let entry = Entry {
             target: Target::Iommu,
             expected_fds: 1,
-            received_fds: vec![mem::take(iommufd_fd)],
+            received_fds: Box::new([mem::take(iommufd_fd)]),
         };
         self.external_fds.insert(0, entry);
     }
@@ -243,7 +279,7 @@ impl ExternalFds {
     ///
     /// A live fd must be exclusively owned by the caller, which transfers it here.
     pub(crate) unsafe fn from_cli(
-        value: TupleList<Target, Vec<u64>>,
+        value: TupleList<Target, Box<[u64]>>,
     ) -> Result<Self, config::Error> {
         Ok(Self {
             external_fds: value
@@ -256,7 +292,7 @@ impl ExternalFds {
                             // SAFETY: The caller transfers ownership of the inherited CLI descriptors.
                             unsafe { config::take_inherited_fd(fd) }
                         })
-                        .collect::<Result<Vec<_>, _>>()?;
+                        .collect::<Result<_, _>>()?;
                     Ok(Entry::new(target, fds))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
@@ -269,7 +305,7 @@ impl From<Vec<(Target, Vec<ExternalFd>)>> for ExternalFds {
     fn from(value: Vec<(Target, Vec<ExternalFd>)>) -> Self {
         let external_fds = value
             .into_iter()
-            .map(|(target, fds)| Entry::new(target, fds))
+            .map(|(target, fds)| Entry::new(target, fds.into()))
             .collect();
         Self { external_fds }
     }
@@ -282,12 +318,22 @@ pub enum ScmRightsError {
     /// Legacy FD fields cannot be imported alongside `external_fds`.
     #[error("Cannot combine external_fds with legacy FD fields")]
     MixedFdFormats,
-    /// Less file descriptors provided than expected.
-    #[error("Less file descriptors provided than expected")]
-    TooFewFds,
-    /// More file descriptors provided than expected.
-    #[error("More file descriptors provided than expected")]
-    TooManyFds,
+    /// The number of provided file descriptors does not match the request.
+    #[error("File descriptor count mismatch for {targets}")]
+    FdCountMismatch {
+        /// The targets with their expected number of file descriptors.
+        targets: String,
+        #[source]
+        count: FdCount,
+    },
+}
+
+/// Expected and provided number of file descriptors.
+#[derive(Error, Debug, Eq, PartialEq)]
+#[error("Expected {expected}, received {actual}")]
+pub struct FdCount {
+    expected: usize,
+    actual: usize,
 }
 
 /// Trait to process file descriptors provided by `SCM_RIGHTS`.
@@ -310,26 +356,30 @@ pub trait ScmRights {
 
 impl ScmRights for NetConfig {
     fn consume_fds(&mut self, files: Vec<File>) -> Result<(), ScmRightsError> {
-        let fds: Vec<_> = files.into_iter().map(From::from).collect();
-
-        if fds.is_empty() {
-            self.fds = None;
-        } else {
-            self.fds = Some(fds);
-        }
+        self.fds = files.into_iter().map(From::from).collect();
 
         Ok(())
     }
 
     fn take_fds(&mut self) -> Vec<ExternalFd> {
-        self.fds.take().unwrap_or_default()
+        mem::take(&mut self.fds).into_vec()
     }
 }
 
 impl ScmRights for DeviceConfig {
     fn consume_fds(&mut self, files: Vec<File>) -> Result<(), ScmRightsError> {
         if files.len() > 1 {
-            Err(ScmRightsError::TooManyFds)
+            let target = self.pci_common.id.as_ref().map_or_else(
+                || "VFIO device".to_owned(),
+                |id| Target::Vfio { id: id.clone() }.to_string(),
+            );
+            Err(ScmRightsError::FdCountMismatch {
+                targets: format!("{target} x1"),
+                count: FdCount {
+                    expected: 1,
+                    actual: files.len(),
+                },
+            })
         } else {
             self.fd = files.into_iter().map(From::from).next().unwrap_or_default();
             Ok(())
@@ -393,15 +443,16 @@ impl ScmRights for RestoreConfig {
 impl ScmRights for ExternalFds {
     fn consume_fds(&mut self, mut files: Vec<File>) -> Result<(), ScmRightsError> {
         // Check supplied and expected FD amount match before applying to prevent partial updates.
-        let expected_fds = self.expected_fds().ok_or(ScmRightsError::TooManyFds)?;
-        let supplied_fds = files.len();
-
-        if expected_fds < supplied_fds {
-            return Err(ScmRightsError::TooManyFds);
-        }
-
-        if expected_fds > supplied_fds {
-            return Err(ScmRightsError::TooFewFds);
+        // FDs are assigned by position, so a mismatch names all targets.
+        let count = FdCount {
+            expected: self.expected_fds(),
+            actual: files.len(),
+        };
+        if count.expected != count.actual {
+            return Err(ScmRightsError::FdCountMismatch {
+                targets: self.targets(),
+                count,
+            });
         }
 
         self.external_fds
@@ -419,7 +470,7 @@ impl ScmRights for ExternalFds {
 pub enum UpdateFdsError {
     /// Mismatch between number of expected and actual file descriptor.
     #[error(
-        "Mismatch between number of expected and actual file descriptor for \"{target:?}\": actual: {actual}, expected: {expected}"
+        "Mismatch between number of expected and actual file descriptor for {target}: actual: {actual}, expected: {expected}"
     )]
     FdAmountMismatch {
         target: Target,
@@ -427,19 +478,22 @@ pub enum UpdateFdsError {
         actual: usize,
     },
     /// Target didn't expect file descriptors.
-    #[error("{0:?} didn't expect file descriptors")]
+    #[error("{0} didn't expect file descriptors")]
     UnexpectedFds(Target),
     /// Target without id expected file descriptors.
-    #[error("Target without id expected file descriptors")]
+    #[error("Device with file descriptors needs an id to match them")]
     MissingId,
     /// Missing file descriptors for target.
-    #[error("Missing file descriptors for {0:?}")]
+    #[error("Missing file descriptors for {0}")]
     MissingFds(Target),
     /// Unused file descriptors.
-    #[error("File descriptors were unused for: {0:?}")]
+    #[error(
+        "File descriptors were unused for: {}",
+        .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    )]
     SuperfluousFds(Vec<Target>),
     /// Duplicate entry.
-    #[error("Duplicate entry for {0:?}")]
+    #[error("Duplicate entry for {0}")]
     DuplicatedTargetEntry(Target),
     /// VFIO file descriptors require an IOMMU file descriptor.
     #[error("VFIO file descriptors require an IOMMU file descriptor")]
@@ -468,16 +522,12 @@ impl VmConfig {
             .iter()
             .any(|target| matches!(target, Target::Vfio { .. }));
 
-        self.net.iter().try_for_each(|net_configs| {
-            net_configs
-                .iter()
-                .try_for_each(|net_config| net_config.validate_fds(external_fds, &mut to_validate))
-        })?;
+        self.net
+            .iter()
+            .try_for_each(|net_config| net_config.validate_fds(external_fds, &mut to_validate))?;
 
-        self.devices.iter().try_for_each(|device_configs| {
-            device_configs.iter().try_for_each(|device_config| {
-                device_config.validate_fds(external_fds, &mut to_validate)
-            })
+        self.devices.iter().try_for_each(|device_config| {
+            device_config.validate_fds(external_fds, &mut to_validate)
         })?;
 
         self.platform.iter().try_for_each(|platform_config| {
@@ -508,17 +558,13 @@ impl VmConfig {
         // Validate before updating to avoid TOCTOU issues.
         self.validate_fds(&external_fds)?;
 
-        self.net.iter_mut().try_for_each(|net_configs| {
-            net_configs
-                .iter_mut()
-                .try_for_each(|net_config| net_config.update_fds(&mut external_fds))
-        })?;
+        self.net
+            .iter_mut()
+            .try_for_each(|net_config| net_config.update_fds(&mut external_fds))?;
 
-        self.devices.iter_mut().try_for_each(|device_configs| {
-            device_configs
-                .iter_mut()
-                .try_for_each(|device_config| device_config.update_fds(&mut external_fds))
-        })?;
+        self.devices
+            .iter_mut()
+            .try_for_each(|device_config| device_config.update_fds(&mut external_fds))?;
 
         self.platform
             .iter_mut()
@@ -548,7 +594,7 @@ impl UpdateFdsComponent for NetConfig {
         to_validate: &mut BTreeSet<Target>,
     ) -> Result<(), UpdateFdsError> {
         let Some(id) = &self.pci_common.id else {
-            if self.fds.is_some() {
+            if !self.fds.is_empty() {
                 return Err(UpdateFdsError::MissingId);
             }
             return Ok(());
@@ -556,22 +602,22 @@ impl UpdateFdsComponent for NetConfig {
 
         let target = Target::Net { id: id.clone() };
 
-        let Some(net_fds) = &self.fds else {
+        if self.fds.is_empty() {
             return if external_fds.entry(&target).is_some() {
                 Err(UpdateFdsError::UnexpectedFds(target))
             } else {
                 Ok(())
             };
-        };
+        }
 
         let Some(received_fds) = external_fds.entry(&target) else {
             return Err(UpdateFdsError::MissingFds(target));
         };
 
-        if net_fds.len() != received_fds.fds().len() {
+        if self.fds.len() != received_fds.fds().len() {
             return Err(UpdateFdsError::FdAmountMismatch {
                 target,
-                expected: net_fds.len(),
+                expected: self.fds.len(),
                 actual: received_fds.fds().len(),
             });
         }
@@ -583,7 +629,7 @@ impl UpdateFdsComponent for NetConfig {
 
     fn update_fds(&mut self, external_fds: &mut ExternalFds) -> Result<(), UpdateFdsError> {
         let Some(id) = self.pci_common.id.as_ref() else {
-            if self.fds.is_some() {
+            if !self.fds.is_empty() {
                 return Err(UpdateFdsError::MissingId);
             }
             return Ok(());
@@ -595,7 +641,7 @@ impl UpdateFdsComponent for NetConfig {
             return Ok(());
         };
 
-        self.fds = Some(received_fds.take_fds());
+        self.fds = received_fds.take_fds();
 
         Ok(())
     }
@@ -658,7 +704,8 @@ impl UpdateFdsComponent for DeviceConfig {
 
         self.fd = received_fds
             .take_fds()
-            .pop()
+            .into_iter()
+            .next()
             .expect("Should be checked during validation");
         self.path = None;
 
@@ -701,7 +748,8 @@ impl UpdateFdsComponent for PlatformConfig {
         if let Some(mut received_fds) = external_fds.take_entry(&Target::Iommu) {
             self.iommufd_fd = received_fds
                 .take_fds()
-                .pop()
+                .into_iter()
+                .next()
                 .expect("Should be checked during validation");
         }
 
@@ -712,8 +760,8 @@ impl UpdateFdsComponent for PlatformConfig {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::os::fd::{AsRawFd, IntoRawFd};
-    use std::slice;
     use std::str::FromStr;
+    use std::{assert_matches, slice};
 
     use option_parser::{OptionParser, TupleList};
     use serde::{Deserialize, Serialize};
@@ -724,7 +772,8 @@ pub(crate) mod tests {
         Error as ConfigError, RestoreConfig, RestoredNetConfig, RestoredVfioConfig,
     };
     use crate::external_fds::{
-        Entry, ExternalFds, ParseTargetError, ScmRights, ScmRightsError, Target, UpdateFdsError,
+        Entry, ExternalFds, FdCount, ParseTargetError, ScmRights, ScmRightsError, Target,
+        UpdateFdsError,
     };
     use crate::tests::{create_dummy_vm_config, test_fd};
     use crate::vm_config::{
@@ -739,9 +788,14 @@ pub(crate) mod tests {
         Target::Vfio { id: id.to_owned() }
     }
 
+    // Targets of the legacy fixtures below, in the order they get FDs.
+    const RECEIVE_TARGETS: &str = "vfio(vfio1) x1, vfio(vfio2) x1, iommu x1";
+    const RESTORE_TARGETS: &str =
+        "net(net1) x1, net(net2) x5, vfio(vfio1) x1, vfio(vfio2) x1, iommu x1";
+
     fn vfio_vm_config(device_config_fd: ExternalFd, iommufd: bool) -> Box<VmConfig> {
         let mut vm_config = create_dummy_vm_config();
-        vm_config.devices = Some(vec![DeviceConfig {
+        vm_config.devices = vec![DeviceConfig {
             pci_common: PciDeviceCommonConfig {
                 id: Some("vfio1".to_owned()),
                 ..Default::default()
@@ -749,9 +803,9 @@ pub(crate) mod tests {
             path: device_config_fd.is_none().then(|| "/dev/vfio/1".into()),
             fd: device_config_fd,
             x_nv_gpudirect_clique: None,
-            x_exclude_mmap_bars: vec![],
+            x_exclude_mmap_bars: Box::new([]),
             iommufd_dev_id: None,
-        }]);
+        }];
         vm_config.platform = Some(PlatformConfig {
             iommufd,
             ..platform_fixture()
@@ -766,6 +820,7 @@ pub(crate) mod tests {
             ("vfio(foo)", vfio_target("foo")),
             ("iommu", Target::Iommu),
         ] {
+            assert_eq!(expected.to_string(), input);
             assert_eq!(Target::from_str(input), Ok(expected), "{input}");
         }
 
@@ -816,7 +871,7 @@ pub(crate) mod tests {
             unsafe{
             ExternalFds::from_cli(
                 parser
-                    .convert::<TupleList<Target, Vec<u64>>>("external_fds")
+                    .convert::<TupleList<Target, Box<[u64]>>>("external_fds")
                     .unwrap()
                     .unwrap(),
             )}
@@ -851,8 +906,14 @@ pub(crate) mod tests {
         let serialized = serde_json::to_string(&Dummy {
             external_fds: ExternalFds {
                 external_fds: vec![
-                    Entry::new(net_target("1"), vec![test_fd().into(), test_fd().into()]),
-                    Entry::new(net_target("2"), vec![test_fd().into(), test_fd().into()]),
+                    Entry::new(
+                        net_target("1"),
+                        Box::new([test_fd().into(), test_fd().into()]),
+                    ),
+                    Entry::new(
+                        net_target("2"),
+                        Box::new([test_fd().into(), test_fd().into()]),
+                    ),
                 ],
             },
         })
@@ -872,12 +933,12 @@ pub(crate) mod tests {
                     Entry {
                         target: net_target("1"),
                         expected_fds: 2,
-                        received_fds: vec![],
+                        received_fds: Box::new([]),
                     },
                     Entry {
                         target: net_target("2"),
                         expected_fds: 2,
-                        received_fds: vec![],
+                        received_fds: Box::new([]),
                     },
                 ]
             }
@@ -886,7 +947,7 @@ pub(crate) mod tests {
 
     #[test]
     fn external_fds_entry_update() {
-        let mut entry = Entry::new(Target::Iommu, vec![test_fd().into()]);
+        let mut entry = Entry::new(Target::Iommu, Box::new([test_fd().into()]));
         let mut files = vec![test_fd(), test_fd()];
         let file_raw = files[0].as_raw_fd();
         let trailing_file_raw = files[1].as_raw_fd();
@@ -903,16 +964,22 @@ pub(crate) mod tests {
             Target::Net {
                 id: "net1".to_owned(),
             },
-            fds.clone(),
+            fds.clone().into(),
         );
         let file = test_fd();
 
         let mut files = vec![file];
         assert_eq!(
             entry.update_from_scm_rights(&mut files),
-            Err(ScmRightsError::TooFewFds)
+            Err(ScmRightsError::FdCountMismatch {
+                targets: "net(net1) x6".to_owned(),
+                count: FdCount {
+                    expected: 6,
+                    actual: 1,
+                },
+            })
         );
-        assert_eq!(entry.received_fds, fds);
+        assert_eq!(*entry.received_fds, fds);
         assert_eq!(files.len(), 1);
     }
 
@@ -922,10 +989,10 @@ pub(crate) mod tests {
         let mut entry = Entry {
             target: Target::Iommu,
             expected_fds: 1,
-            received_fds: vec![fd.clone()],
+            received_fds: Box::new([fd.clone()]),
         };
 
-        assert_eq!(entry.take_fds(), vec![fd]);
+        assert_eq!(*entry.take_fds(), [fd]);
         assert!(entry.fds().is_empty());
         assert_eq!(entry.expected_fds(), 1);
     }
@@ -939,7 +1006,7 @@ pub(crate) mod tests {
         let expected = Entry {
             target: target.clone(),
             expected_fds: 3,
-            received_fds: fds,
+            received_fds: fds.into(),
         };
 
         assert!(!external_fds.is_empty());
@@ -982,7 +1049,13 @@ pub(crate) mod tests {
 
         assert_eq!(
             external_fds.consume_fds(Vec::new()),
-            Err(ScmRightsError::TooManyFds)
+            Err(ScmRightsError::FdCountMismatch {
+                targets: format!("net(net0) x{0}, iommu x1", usize::MAX),
+                count: FdCount {
+                    expected: usize::MAX,
+                    actual: 0,
+                },
+            })
         );
     }
 
@@ -990,8 +1063,11 @@ pub(crate) mod tests {
     fn scm_rights_external_fds() {
         let mut external_fds = ExternalFds {
             external_fds: vec![
-                Entry::new(Target::Iommu, vec![test_fd().into()]),
-                Entry::new(net_target("net1"), vec![test_fd().into(), test_fd().into()]),
+                Entry::new(Target::Iommu, Box::new([test_fd().into()])),
+                Entry::new(
+                    net_target("net1"),
+                    Box::new([test_fd().into(), test_fd().into()]),
+                ),
             ],
         };
         let files = vec![test_fd(), test_fd(), test_fd()];
@@ -1020,10 +1096,13 @@ pub(crate) mod tests {
             external_fds: vec![
                 Entry::new(
                     net_target("net1"),
-                    vec![test_fd().into(), test_fd().into(), test_fd().into()],
+                    Box::new([test_fd().into(), test_fd().into(), test_fd().into()]),
                 ),
-                Entry::new(net_target("net2"), vec![]),
-                Entry::new(net_target("net3"), vec![test_fd().into(), test_fd().into()]),
+                Entry::new(net_target("net2"), Box::new([])),
+                Entry::new(
+                    net_target("net3"),
+                    Box::new([test_fd().into(), test_fd().into()]),
+                ),
             ],
         };
         let files = vec![test_fd(), test_fd(), test_fd(), test_fd(), test_fd()];
@@ -1054,12 +1133,18 @@ pub(crate) mod tests {
         );
 
         let mut external_fds = ExternalFds {
-            external_fds: vec![Entry::new(Target::Iommu, vec![test_fd().into()])],
+            external_fds: vec![Entry::new(Target::Iommu, Box::new([test_fd().into()]))],
         };
         let files = vec![test_fd(), test_fd()];
         assert_eq!(
             external_fds.consume_fds(files),
-            Err(ScmRightsError::TooManyFds)
+            Err(ScmRightsError::FdCountMismatch {
+                targets: "iommu x1".to_owned(),
+                count: FdCount {
+                    expected: 1,
+                    actual: 2,
+                },
+            })
         );
     }
 
@@ -1069,54 +1154,54 @@ pub(crate) mod tests {
         let restored_net_config1 = RestoredNetConfig {
             id: "net1".to_owned(),
             num_fds: 1,
-            fds: None,
+            fds: Box::default(),
         };
         let fds2 = vec![ExternalFd::default(), fd.clone()];
         let restored_net_config2 = RestoredNetConfig {
             id: "net2".to_owned(),
             num_fds: 1,
-            fds: Some(fds2.clone()),
+            fds: fds2.clone().into(),
         };
         let fds3 = vec![fd, ExternalFd::default()];
         let restored_net_config3 = RestoredNetConfig {
             id: "net3".to_owned(),
             num_fds: 10,
-            fds: Some(fds3.clone()),
+            fds: fds3.clone().into(),
         };
         let fds4 = vec![ExternalFd::default(), test_fd().into(), test_fd().into()];
         let restored_net_config4 = RestoredNetConfig {
             id: "net4".to_owned(),
             num_fds: 3,
-            fds: Some(fds4.clone()),
+            fds: fds4.clone().into(),
         };
         let restored_net_config5 = RestoredNetConfig {
             id: "net5".to_owned(),
             num_fds: 3,
-            fds: None,
+            fds: Box::default(),
         };
         let restored_net_config6 = RestoredNetConfig {
             id: "net6".to_owned(),
             num_fds: 0,
-            fds: None,
+            fds: Box::default(),
         };
         let mut external_fds = ExternalFds::default();
-        external_fds.import_restored_net_configs(&mut Some(vec![
+        external_fds.import_restored_net_configs(&mut Some(Box::new([
             restored_net_config1,
             restored_net_config2,
             restored_net_config3,
             restored_net_config4,
             restored_net_config5,
             restored_net_config6,
-        ]));
+        ])));
         assert_eq!(
             external_fds.entries(),
             vec![
-                (&net_target("net1"), 1, &vec![]),
+                (&net_target("net1"), 1, &[][..]),
                 (&net_target("net2"), 1, &fds2),
                 (&net_target("net3"), 10, &fds3),
                 (&net_target("net4"), 3, &fds4),
-                (&net_target("net5"), 3, &vec![]),
-                (&net_target("net6"), 0, &vec![]),
+                (&net_target("net5"), 3, &[]),
+                (&net_target("net6"), 0, &[]),
             ]
         );
     }
@@ -1133,15 +1218,15 @@ pub(crate) mod tests {
             fd: fd.clone(),
         };
         let mut external_fds = ExternalFds::default();
-        external_fds.import_restored_vfio_configs(&mut Some(vec![
+        external_fds.import_restored_vfio_configs(&mut Some(Box::new([
             restored_vfio_config1,
             restored_vfio_config2,
-        ]));
+        ])));
         assert_eq!(
             external_fds.entries(),
             vec![
-                (&vfio_target("vfio1"), 1, &vec![ExternalFd::default()]),
-                (&vfio_target("vfio2"), 1, &vec![fd]),
+                (&vfio_target("vfio1"), 1, &[ExternalFd::default()][..]),
+                (&vfio_target("vfio2"), 1, &[fd]),
             ]
         );
     }
@@ -1154,7 +1239,7 @@ pub(crate) mod tests {
         external_fds.import_restored_iommufd_fd(&mut ExternalFd::default(), true);
         assert_eq!(
             external_fds.entries(),
-            vec![(&Target::Iommu, 1, &vec![ExternalFd::default()])]
+            vec![(&Target::Iommu, 1, &[ExternalFd::default()][..])]
         );
 
         let fd: ExternalFd = test_fd().into();
@@ -1162,7 +1247,7 @@ pub(crate) mod tests {
         let mut external_fds = ExternalFds::default();
         external_fds.import_restored_iommufd_fd(&mut imported_fd, false);
         assert!(imported_fd.is_none());
-        assert_eq!(external_fds.entries(), vec![(&Target::Iommu, 1, &vec![fd])]);
+        assert_eq!(external_fds.entries(), vec![(&Target::Iommu, 1, &[fd][..])]);
     }
 
     #[test]
@@ -1180,7 +1265,7 @@ pub(crate) mod tests {
             vhost_user: false,
             vhost_socket: None,
             vhost_mode: Default::default(),
-            fds: None,
+            fds: Box::new([]),
             rate_limiter_config: None,
             offload_tso: false,
             offload_ufo: false,
@@ -1194,8 +1279,6 @@ pub(crate) mod tests {
             assert_eq!(
                 net_config
                     .fds
-                    .as_ref()
-                    .unwrap()
                     .iter()
                     .map(|fd| fd.as_ref().unwrap().as_raw_fd())
                     .collect::<Vec<_>>(),
@@ -1205,7 +1288,7 @@ pub(crate) mod tests {
         {
             let mut net_config = net_config.clone();
             net_config.consume_fds(vec![]).unwrap();
-            assert_eq!(net_config.fds, None);
+            assert!(net_config.fds.is_empty());
         }
     }
 
@@ -1216,7 +1299,7 @@ pub(crate) mod tests {
             path: None,
             fd: ExternalFd::default(),
             x_nv_gpudirect_clique: None,
-            x_exclude_mmap_bars: vec![],
+            x_exclude_mmap_bars: Box::new([]),
             iommufd_dev_id: None,
         };
 
@@ -1232,7 +1315,13 @@ pub(crate) mod tests {
             let files = vec![test_fd(), test_fd(), test_fd()];
             assert_eq!(
                 device_config.consume_fds(files),
-                Err(ScmRightsError::TooManyFds)
+                Err(ScmRightsError::FdCountMismatch {
+                    targets: "VFIO device x1".to_owned(),
+                    count: FdCount {
+                        expected: 1,
+                        actual: 3,
+                    },
+                })
             );
         }
         {
@@ -1262,7 +1351,7 @@ pub(crate) mod tests {
                     let result = unsafe {
                         RestoreConfig::parse(&format!("source_url=file:///tmp/snapshot,{fields}"))
                     };
-                    assert!(matches!(result, Err(ConfigError::MixedFdFormats)));
+                    assert_matches!(result, Err(ConfigError::MixedFdFormats));
                 } else {
                     // SAFETY: Each descriptor is exclusively transferred to the parser.
                     let result = unsafe {
@@ -1270,10 +1359,7 @@ pub(crate) mod tests {
                             "receiver_url=unix:/tmp/migration,{fields}"
                         ))
                     };
-                    assert!(matches!(
-                        result,
-                        Err(VmReceiveMigrationConfigError::MixedFdFormats)
-                    ));
+                    assert_matches!(result, Err(VmReceiveMigrationConfigError::MixedFdFormats));
                 }
             }
         }
@@ -1319,7 +1405,13 @@ pub(crate) mod tests {
         for config in [&mut restore as &mut dyn ScmRights, &mut receive] {
             assert_eq!(
                 config.consume_fds(vec![test_fd(), test_fd()]),
-                Err(ScmRightsError::TooManyFds)
+                Err(ScmRightsError::FdCountMismatch {
+                    targets: "vfio(vfio0) x1".to_owned(),
+                    count: FdCount {
+                        expected: 1,
+                        actual: 2,
+                    },
+                })
             );
         }
     }
@@ -1363,12 +1455,18 @@ pub(crate) mod tests {
             let files = vec![test_fd()];
             assert_eq!(
                 vm_receive_migration_data.consume_fds(files),
-                Err(ScmRightsError::TooManyFds)
+                Err(ScmRightsError::FdCountMismatch {
+                    targets: "no targets".to_owned(),
+                    count: FdCount {
+                        expected: 0,
+                        actual: 1,
+                    },
+                })
             );
         }
 
         let vm_receive_migration_data = VmReceiveMigrationData {
-            vfio_fds: Some(vec![
+            vfio_fds: Some(Box::new([
                 RestoredVfioConfig {
                     id: "vfio1".to_owned(),
                     fd: test_fd().into(),
@@ -1377,7 +1475,7 @@ pub(crate) mod tests {
                     id: "vfio2".to_owned(),
                     fd: test_fd().into(),
                 },
-            ]),
+            ])),
             iommufd_fd: test_fd().into(),
             ..Default::default()
         };
@@ -1387,7 +1485,13 @@ pub(crate) mod tests {
             let files = vec![test_fd()];
             assert_eq!(
                 vm_receive_migration_data.consume_fds(files),
-                Err(ScmRightsError::TooFewFds)
+                Err(ScmRightsError::FdCountMismatch {
+                    targets: RECEIVE_TARGETS.to_owned(),
+                    count: FdCount {
+                        expected: 3,
+                        actual: 1,
+                    },
+                })
             );
         }
 
@@ -1431,7 +1535,13 @@ pub(crate) mod tests {
             ];
             assert_eq!(
                 vm_receive_migration_data.consume_fds(files),
-                Err(ScmRightsError::TooManyFds)
+                Err(ScmRightsError::FdCountMismatch {
+                    targets: RECEIVE_TARGETS.to_owned(),
+                    count: FdCount {
+                        expected: 3,
+                        actual: 7,
+                    },
+                })
             );
         }
     }
@@ -1443,24 +1553,30 @@ pub(crate) mod tests {
             let files = vec![test_fd()];
             assert_eq!(
                 restore_config.consume_fds(files),
-                Err(ScmRightsError::TooManyFds)
+                Err(ScmRightsError::FdCountMismatch {
+                    targets: "no targets".to_owned(),
+                    count: FdCount {
+                        expected: 0,
+                        actual: 1,
+                    },
+                })
             );
         }
 
         let restore_config = RestoreConfig {
-            net_fds: Some(vec![
+            net_fds: Some(Box::new([
                 RestoredNetConfig {
                     id: "net1".to_string(),
                     num_fds: 1,
-                    fds: Some(vec![ExternalFd::default()]),
+                    fds: Box::new([ExternalFd::default()]),
                 },
                 RestoredNetConfig {
                     id: "net2".to_string(),
                     num_fds: 5,
-                    fds: Some(vec![test_fd().into()]),
+                    fds: Box::new([test_fd().into()]),
                 },
-            ]),
-            vfio_fds: Some(vec![
+            ])),
+            vfio_fds: Some(Box::new([
                 RestoredVfioConfig {
                     id: "vfio1".to_owned(),
                     fd: test_fd().into(),
@@ -1469,7 +1585,7 @@ pub(crate) mod tests {
                     id: "vfio2".to_owned(),
                     fd: test_fd().into(),
                 },
-            ]),
+            ])),
             iommufd_fd: test_fd().into(),
             ..Default::default()
         };
@@ -1479,7 +1595,13 @@ pub(crate) mod tests {
             let files = vec![test_fd()];
             assert_eq!(
                 restore_config.consume_fds(files),
-                Err(ScmRightsError::TooFewFds)
+                Err(ScmRightsError::FdCountMismatch {
+                    targets: RESTORE_TARGETS.to_owned(),
+                    count: FdCount {
+                        expected: 9,
+                        actual: 1,
+                    },
+                })
             );
         }
 
@@ -1547,7 +1669,13 @@ pub(crate) mod tests {
             ];
             assert_eq!(
                 restore_config.consume_fds(files),
-                Err(ScmRightsError::TooManyFds)
+                Err(ScmRightsError::FdCountMismatch {
+                    targets: RESTORE_TARGETS.to_owned(),
+                    count: FdCount {
+                        expected: 9,
+                        actual: 15,
+                    },
+                })
             );
         }
     }
@@ -1564,42 +1692,33 @@ pub(crate) mod tests {
 
         {
             let mut vm_config = create_dummy_vm_config();
-            vm_config.net = Some(vec![NetConfig {
+            vm_config.net = vec![NetConfig {
                 pci_common: PciDeviceCommonConfig {
                     id: Some("net1".to_owned()),
                     ..Default::default()
                 },
-                fds: Some(vec![ExternalFd::default()]),
+                fds: Box::new([ExternalFd::default()]),
                 ..net_fixture()
-            }]);
+            }];
 
             let external_fds = vec![(net_target("net1"), vec![fd1.clone()])].into();
             vm_config.update_fds(external_fds).unwrap();
             assert_eq!(
-                vm_config
-                    .net
-                    .as_ref()
-                    .unwrap()
-                    .first()
-                    .as_ref()
-                    .unwrap()
-                    .fds
-                    .as_ref()
-                    .unwrap(),
+                &*vm_config.net.first().as_ref().unwrap().fds,
                 slice::from_ref(&fd1)
             );
         }
 
         {
             let mut vm_config = create_dummy_vm_config();
-            vm_config.net = Some(vec![NetConfig {
+            vm_config.net = vec![NetConfig {
                 pci_common: PciDeviceCommonConfig {
                     id: Some("net1".to_owned()),
                     ..Default::default()
                 },
-                fds: Some(vec![ExternalFd::default()]),
+                fds: Box::new([ExternalFd::default()]),
                 ..net_fixture()
-            }]);
+            }];
 
             let external_fds = vec![
                 (net_target("net1"), vec![fd1.clone()]),
@@ -1614,14 +1733,14 @@ pub(crate) mod tests {
 
         {
             let mut vm_config = create_dummy_vm_config();
-            vm_config.net = Some(vec![NetConfig {
+            vm_config.net = vec![NetConfig {
                 pci_common: PciDeviceCommonConfig {
                     id: None,
                     ..Default::default()
                 },
-                fds: Some(vec![ExternalFd::default()]),
+                fds: Box::new([ExternalFd::default()]),
                 ..net_fixture()
-            }]);
+            }];
 
             let external_fds = vec![(net_target("net1"), vec![fd1.clone()])].into();
             assert_eq!(
@@ -1632,14 +1751,14 @@ pub(crate) mod tests {
 
         {
             let mut vm_config = create_dummy_vm_config();
-            vm_config.net = Some(vec![NetConfig {
+            vm_config.net = vec![NetConfig {
                 pci_common: PciDeviceCommonConfig {
                     id: Some("net1".to_owned()),
                     ..Default::default()
                 },
-                fds: None,
+                fds: Box::new([]),
                 ..net_fixture()
-            }]);
+            }];
 
             let external_fds = vec![(net_target("net1"), vec![fd1.clone()])].into();
             assert_eq!(
@@ -1650,14 +1769,14 @@ pub(crate) mod tests {
 
         {
             let mut vm_config = create_dummy_vm_config();
-            vm_config.net = Some(vec![NetConfig {
+            vm_config.net = vec![NetConfig {
                 pci_common: PciDeviceCommonConfig {
                     id: Some("net1".to_owned()),
                     ..Default::default()
                 },
-                fds: None,
+                fds: Box::new([]),
                 ..net_fixture()
-            }]);
+            }];
 
             let external_fds = ExternalFds::default();
             let vm_config_expected = vm_config.clone();
@@ -1669,14 +1788,14 @@ pub(crate) mod tests {
 
         {
             let mut vm_config = create_dummy_vm_config();
-            vm_config.net = Some(vec![NetConfig {
+            vm_config.net = vec![NetConfig {
                 pci_common: PciDeviceCommonConfig {
                     id: Some("net1".to_owned()),
                     ..Default::default()
                 },
-                fds: Some(vec![ExternalFd::default(), ExternalFd::default()]),
+                fds: Box::new([ExternalFd::default(), ExternalFd::default()]),
                 ..net_fixture()
-            }]);
+            }];
             let vm_config_expected = vm_config.clone();
 
             assert_eq!(
@@ -1699,14 +1818,14 @@ pub(crate) mod tests {
 
         {
             let mut vm_config = create_dummy_vm_config();
-            vm_config.net = Some(vec![NetConfig {
+            vm_config.net = vec![NetConfig {
                 pci_common: PciDeviceCommonConfig {
                     id: None,
                     ..Default::default()
                 },
-                fds: Some(Default::default()),
+                fds: Box::new([ExternalFd::default()]),
                 ..net_fixture()
-            }]);
+            }];
             let vm_config_expected = vm_config.clone();
 
             assert_eq!(
@@ -1733,7 +1852,7 @@ pub(crate) mod tests {
         for with_device in [false, true] {
             let mut vm_config = vfio_vm_config(ExternalFd::default(), true);
             if !with_device {
-                vm_config.devices = None;
+                vm_config.devices = vec![];
             }
             // Exercise the deserialization and update used by HTTP VM creation
             // and snapshots with an internally opened IOMMU FD.
@@ -1754,7 +1873,7 @@ pub(crate) mod tests {
             // A pathless device requires an external FD with or without a saved FD.
             for saved_fd in [ExternalFd::default(), test_fd().into()] {
                 let mut vm_config = vfio_vm_config(saved_fd, true);
-                vm_config.devices.as_mut().unwrap()[0].path = None;
+                vm_config.devices[0].path = None;
                 let external_fds = vec![
                     (vfio_target("vfio1"), vec![fd1.clone()]),
                     (Target::Iommu, vec![fd2.clone()]),
@@ -1762,7 +1881,7 @@ pub(crate) mod tests {
                 .into();
 
                 vm_config.update_fds(external_fds).unwrap();
-                let device_config = &vm_config.devices.as_ref().unwrap()[0];
+                let device_config = &vm_config.devices[0];
                 assert_eq!(device_config.fd, fd1);
                 assert_eq!(device_config.path, None);
                 assert_eq!(vm_config.platform.as_ref().unwrap().iommufd_fd, fd2);
@@ -1771,7 +1890,7 @@ pub(crate) mod tests {
 
         {
             let mut vm_config = vfio_vm_config(test_fd().into(), true);
-            vm_config.devices.as_mut().unwrap().insert(
+            vm_config.devices.insert(
                 0,
                 DeviceConfig {
                     pci_common: PciDeviceCommonConfig {
@@ -1781,7 +1900,7 @@ pub(crate) mod tests {
                     path: Some("/dev/vfio/0".into()),
                     fd: ExternalFd::default(),
                     x_nv_gpudirect_clique: None,
-                    x_exclude_mmap_bars: vec![],
+                    x_exclude_mmap_bars: Box::new([]),
                     iommufd_dev_id: None,
                 },
             );
@@ -1792,7 +1911,7 @@ pub(crate) mod tests {
             .into();
 
             vm_config.update_fds(external_fds).unwrap();
-            let devices = vm_config.devices.as_ref().unwrap();
+            let devices = &vm_config.devices;
             assert_eq!(devices[0].path, Some("/dev/vfio/0".into()));
             assert!(devices[0].fd.is_none());
             assert_eq!(devices[1].path, None);
@@ -1802,7 +1921,7 @@ pub(crate) mod tests {
 
         {
             let mut vm_config = vfio_vm_config(test_fd().into(), true);
-            vm_config.devices.as_mut().unwrap()[0].pci_common.id = None;
+            vm_config.devices[0].pci_common.id = None;
             assert_eq!(
                 vm_config.update_fds(ExternalFds::default()),
                 Err(UpdateFdsError::MissingId)
@@ -1811,8 +1930,8 @@ pub(crate) mod tests {
 
         {
             let mut vm_config = vfio_vm_config(ExternalFd::default(), true);
-            vm_config.devices.as_mut().unwrap()[0].pci_common.id = None;
-            vm_config.devices.as_mut().unwrap()[0].path = None;
+            vm_config.devices[0].pci_common.id = None;
+            vm_config.devices[0].path = None;
             let vm_config_expected = vm_config.clone();
 
             assert_eq!(
@@ -1873,7 +1992,7 @@ pub(crate) mod tests {
         {
             let mut vm_config = vfio_vm_config(ExternalFd::default(), true);
             // Restore and migration remove source paths before FD validation.
-            vm_config.devices.as_mut().unwrap()[0].path = None;
+            vm_config.devices[0].path = None;
             let vm_config_expected = vm_config.clone();
 
             assert_eq!(

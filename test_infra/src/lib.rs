@@ -11,12 +11,11 @@ pub mod test_utils;
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::fmt::{Display, Formatter};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
@@ -25,7 +24,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::str::FromStr;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use std::{env, fmt, fs, io, mem, num, panic, thread};
+use std::{env, fmt, fs, io, num, panic, thread};
 
 use rand::Rng;
 use serde_json::Value;
@@ -281,7 +280,7 @@ pub enum WaitForBootError {
 impl GuestNetworkConfig {
     pub fn wait_vm_boot_from(
         port: u16,
-        expected_guest_addr: &str,
+        expected_guest_addrs: &[&str],
         custom_timeout: u32,
     ) -> Result<(), WaitForBootError> {
         let start = Instant::now();
@@ -328,11 +327,14 @@ impl GuestNetworkConfig {
 
             match listener.accept() {
                 Ok((_, addr)) => {
-                    // Make sure the connection is from the expected 'guest_addr'
-                    if addr.ip() != IpAddr::from_str(expected_guest_addr).unwrap() {
+                    // Make sure the connection is from one of the guest's addresses
+                    if !expected_guest_addrs
+                        .iter()
+                        .any(|a| addr.ip() == IpAddr::from_str(a).unwrap())
+                    {
                         s = format!(
-                            "Expecting the guest ip '{}' while being connected with ip '{}'",
-                            expected_guest_addr,
+                            "Expecting a guest ip in {:?} while being connected with ip '{}'",
+                            expected_guest_addrs,
                             addr.ip()
                         );
                         return Err(WaitForBootError::WrongGuestAddr);
@@ -354,9 +356,9 @@ impl GuestNetworkConfig {
                     "\n\n==== Start 'wait_vm_boot' (FAILED) ==== \
                     \n\nduration =\"{duration:?}, timeout = {custom_timeout}s\" \
                     \nlisten_addr=\"{listen_addr}\" \
-                    \nexpected_guest_addr=\"{expected_guest_addr}\" \
+                    \nexpected_guest_addrs=\"{expected_guest_addrs:?}\" \
                     \nmessage=\"{s}\" \
-                    \nerror=\"{e:?}\" \
+                    \nerror=\"{e}\" \
                     \n\n==== End 'wait_vm_boot' outout ====\n\n"
                 );
 
@@ -367,7 +369,7 @@ impl GuestNetworkConfig {
     }
 
     pub fn wait_vm_boot(&self, custom_timeout: u32) -> Result<(), WaitForBootError> {
-        Self::wait_vm_boot_from(self.tcp_listener_port, &self.guest_ip0, custom_timeout)
+        Self::wait_vm_boot_from(self.tcp_listener_port, &[&self.guest_ip0], custom_timeout)
     }
 }
 
@@ -584,6 +586,13 @@ impl DiskConfig for UbuntuDiskConfig {
         let mut osdisk_base_path = workload_path;
         osdisk_base_path.push(&self.image_name);
 
+        // The integration test scripts copy guest images into /tmp/workloads
+        // when /tmp supports reflinks, so the copy below uses a reflink.
+        let tmp_osdisk_base_path = Path::new("/tmp/workloads").join(&self.image_name);
+        if tmp_osdisk_base_path.exists() {
+            osdisk_base_path = tmp_osdisk_base_path;
+        }
+
         let osdisk_path = String::from(tmp_dir.as_path().join("osdisk.img").to_str().unwrap());
         let cloudinit_path = self.prepare_cloudinit(tmp_dir, network);
 
@@ -725,41 +734,14 @@ impl DiskConfig for WindowsDiskConfig {
 }
 
 pub fn rate_limited_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
-    let dest_dir = to
-        .as_ref()
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let dest_dir_c = CString::new(dest_dir.as_os_str().as_bytes())?;
-
     for i in 0..10 {
-        let free_bytes = unsafe {
-            let mut stats = mem::MaybeUninit::zeroed();
-            if libc::statvfs(dest_dir_c.as_ptr(), stats.as_mut_ptr()) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            let stats = stats.assume_init();
-            stats.f_bfree * stats.f_bsize
-        };
-
-        // Make sure there is at least 6 GiB of space
-        if free_bytes < 6 << 30 {
-            eprintln!(
-                "Not enough space on disk ({free_bytes}) at {}. Attempt {i} of 10. Sleeping.",
-                dest_dir.display()
-            );
-            thread::sleep(Duration::new(60, 0));
-            continue;
-        }
-
         match fs::copy(&from, &to) {
             Err(e) => {
                 if let Some(errno) = e.raw_os_error()
                     && errno == libc::ENOSPC
                 {
-                    eprintln!("Copy returned ENOSPC. Attempt {i} of 10. Sleeping.");
-                    thread::sleep(Duration::new(60, 0));
+                    eprintln!("Copy returned ENOSPC. Attempt {i} of 12. Sleeping.");
+                    thread::sleep(Duration::new(10, 0));
                     continue;
                 }
 
@@ -921,7 +903,7 @@ fn scp_to_guest_with_auth(
                          remote_path =\"{remote_path:?}\"\n\
                          auth=\"{auth:#?}\"\n\
                          ip=\"{ip}\"\n\
-                         error=\"{e:?}\"\n\
+                         error=\"{e}\"\n\
                          \n==== End scp command outout ====\n\n"
                     );
 
@@ -1023,7 +1005,7 @@ pub fn ssh_command_ip_with_auth_retry(
                          command=\"{command}\"\n\
                          auth=\"{auth:#?}\"\n\
                          ip=\"{ip}\"\n\
-                         error=\"{e:?}\"\n\
+                         error=\"{e}\"\n\
                          \n==== End ssh command output ====\n\n"
                     );
                     return Err(e);
@@ -1095,7 +1077,7 @@ pub fn exec_host_command_output(command: &str) -> Output {
     let output = Command::new("bash")
         .args(["-c", command])
         .output()
-        .unwrap_or_else(|e| panic!("Expected '{command}' to run. Error: {e:?}"));
+        .unwrap_or_else(|e| panic!("Expected '{command}' to run. Error: {e}"));
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1153,7 +1135,7 @@ pub fn kill_child(child: &mut Child) {
         if e.raw_os_error().unwrap() == libc::ESRCH {
             return;
         }
-        eprintln!("Failed to kill child with SIGTERM: {e:?}");
+        eprintln!("Failed to kill child with SIGTERM: {e}");
     }
 
     // The timeout period elapsed without the child exiting
@@ -1455,7 +1437,7 @@ impl Guest {
         });
 
         if self.vm_type == GuestVmType::Confidential {
-            body["platform"] = serde_json::json!({"sev_snp": true});
+            body["platform"] = serde_json::json!({"vm_type": "SevSnp"});
             body["payload"] = serde_json::json!({
             "igvm": direct_igvm_boot_path(Some("hvc0"))
                 .unwrap()
@@ -1574,9 +1556,13 @@ impl Guest {
     ) {
         if let Some(mem_ref) = mem_ref {
             // Check each NUMA node has been assigned the right amount of
-            // memory.
+            // memory. Memory that has just been hotplugged takes a moment to
+            // come online.
             for (i, &m) in mem_ref.iter().enumerate() {
-                assert!(self.get_numa_node_memory(i).unwrap_or_default() > m);
+                assert!(wait_until(Duration::from_secs(30), || self
+                    .get_numa_node_memory(i)
+                    .unwrap_or_default()
+                    > m));
             }
         }
 
@@ -1731,7 +1717,7 @@ impl Guest {
     pub fn check_nvidia_gpu(&self) -> bool {
         let output = self
             .ssh_command("nvidia-smi 2>&1; echo CH_NVIDIA_SMI_STATUS:$?")
-            .unwrap_or_else(|e| format!("failed to run nvidia-smi: {e:?}"));
+            .unwrap_or_else(|e| format!("failed to run nvidia-smi: {e}"));
 
         if output.contains("NVIDIA L40S") {
             return true;
@@ -1739,7 +1725,7 @@ impl Guest {
 
         let dmesg = self
             .ssh_command("sudo dmesg")
-            .unwrap_or_else(|e| format!("Failed to get dmesg: {e:?}"));
+            .unwrap_or_else(|e| format!("Failed to get dmesg: {e}"));
 
         eprintln!(
             "\n\n==== Guest dmesg (nvidia-smi check failed) ====\n\n\
@@ -2208,7 +2194,7 @@ impl<'a> GuestCommand<'a> {
             self.command.args([
                 "--platform",
                 &format!(
-                    "{}sev_snp=on",
+                    "{}vm_type=sev_snp",
                     if let Some(p) = platform {
                         format!("{p},")
                     } else {
@@ -2264,6 +2250,11 @@ pub fn clh_command(cmd: &str) -> String {
     let target_cmd_path = format!("{target_artifact_dir}/{cmd}");
 
     let full_path = workspace_root.join(&target_cmd_path);
+    assert!(
+        full_path.exists(),
+        "{} is missing: build the workspace before running the tests",
+        full_path.display()
+    );
     String::from(full_path.to_str().unwrap())
 }
 
@@ -2809,16 +2800,6 @@ pub mod x86_64 {
     pub const JAMMY_IMAGE_NAME_VHD: &str = "jammy-server-cloudimg-amd64-custom-20241017-0.vhd";
     pub const JAMMY_IMAGE_NAME_VHDX: &str = "jammy-server-cloudimg-amd64-custom-20241017-0.vhdx";
     pub const JAMMY_IMAGE_NAME_QCOW2: &str = "jammy-server-cloudimg-amd64-custom-20241017-0.qcow2";
-    pub const JAMMY_IMAGE_NAME_QCOW2_ZLIB: &str =
-        "jammy-server-cloudimg-amd64-custom-20241017-0-zlib.qcow2";
-    pub const JAMMY_IMAGE_NAME_QCOW2_ZSTD: &str =
-        "jammy-server-cloudimg-amd64-custom-20241017-0-zstd.qcow2";
-    pub const JAMMY_IMAGE_NAME_QCOW2_BACKING_ZSTD_FILE: &str =
-        "jammy-server-cloudimg-amd64-custom-20241017-0-backing-zstd.qcow2";
-    pub const JAMMY_IMAGE_NAME_QCOW2_BACKING_UNCOMPRESSED_FILE: &str =
-        "jammy-server-cloudimg-amd64-custom-20241017-0-backing-uncompressed.qcow2";
-    pub const JAMMY_IMAGE_NAME_QCOW2_BACKING_RAW_FILE: &str =
-        "jammy-server-cloudimg-amd64-custom-20241017-0-backing-raw.qcow2";
     pub const WINDOWS_IMAGE_NAME: &str = "windows-server-2025-amd64-1.raw";
     pub const OVMF_NAME: &str = "CLOUDHV.fd";
     pub const GREP_SERIAL_IRQ_CMD: &str = "grep -c 'IO-APIC.*ttyS0' /proc/interrupts || true";
@@ -2833,16 +2814,6 @@ pub mod aarch64 {
     pub const JAMMY_IMAGE_NAME_VHD: &str = "jammy-server-cloudimg-arm64-custom-20220329-0.vhd";
     pub const JAMMY_IMAGE_NAME_VHDX: &str = "jammy-server-cloudimg-arm64-custom-20220329-0.vhdx";
     pub const JAMMY_IMAGE_NAME_QCOW2: &str = "jammy-server-cloudimg-arm64-custom-20220329-0.qcow2";
-    pub const JAMMY_IMAGE_NAME_QCOW2_ZLIB: &str =
-        "jammy-server-cloudimg-arm64-custom-20220329-0-zlib.qcow2";
-    pub const JAMMY_IMAGE_NAME_QCOW2_ZSTD: &str =
-        "jammy-server-cloudimg-arm64-custom-20220329-0-zstd.qcow2";
-    pub const JAMMY_IMAGE_NAME_QCOW2_BACKING_ZSTD_FILE: &str =
-        "jammy-server-cloudimg-arm64-custom-20220329-0-backing-zstd.qcow2";
-    pub const JAMMY_IMAGE_NAME_QCOW2_BACKING_UNCOMPRESSED_FILE: &str =
-        "jammy-server-cloudimg-arm64-custom-20220329-0-backing-uncompressed.qcow2";
-    pub const JAMMY_IMAGE_NAME_QCOW2_BACKING_RAW_FILE: &str =
-        "jammy-server-cloudimg-arm64-custom-20220329-0-backing-raw.qcow2";
     pub const WINDOWS_IMAGE_NAME: &str = "windows-11-iot-enterprise-aarch64.raw";
     pub const OVMF_NAME: &str = "CLOUDHV_EFI.fd";
     pub const GREP_SERIAL_IRQ_CMD: &str = "grep -c 'GICv3.*uart-pl011' /proc/interrupts || true";

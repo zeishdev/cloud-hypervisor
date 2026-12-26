@@ -15,18 +15,18 @@ use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_GEOMETRY, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX,
     VIRTIO_BLK_F_SIZE_MAX, VIRTIO_BLK_F_TOPOLOGY, VIRTIO_BLK_F_WRITE_ZEROES,
 };
-use vm_memory::ByteValued;
 use vm_migration::protocol::MemoryRangeTable;
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, IntoBytes};
 
-use super::super::{ActivateResult, VirtioCommon, VirtioDevice, VirtioDeviceType};
+use super::super::{ActivateResult, FeatureResult, VirtioCommon, VirtioDevice, VirtioDeviceType};
 use super::vu_common_ctrl::{VhostUserConfig, VhostUserHandle};
 use super::{DEFAULT_VIRTIO_FEATURES, Error, Result};
 use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
 use crate::vhost_user::{PostcopyHandler, VhostUserCommon, VhostUserState};
-use crate::{GuestRegion, VIRTIO_F_ACCESS_PLATFORM, VirtioInterrupt, VirtioInterruptType};
+use crate::{VIRTIO_F_ACCESS_PLATFORM, VirtioInterrupt, VirtioInterruptType};
 
 const DEFAULT_QUEUE_NUMBER: u16 = 1;
 
@@ -45,7 +45,7 @@ fn get_block_config(vu: &mut VhostUserHandle, num_queues: u16) -> Result<VirtioB
         )
         .map_err(Error::VhostUserGetConfig)?;
     let mut config = VirtioBlockConfig::default();
-    if let Some(backend_config) = VirtioBlockConfig::from_slice(config_space.as_slice()) {
+    if let Ok(backend_config) = VirtioBlockConfig::ref_from_bytes(config_space.as_slice()) {
         config = *backend_config;
         config.num_queues = num_queues;
     }
@@ -64,14 +64,14 @@ impl VhostUserFrontendReqHandler for BackendReqHandler {
     fn handle_config_change(&self) -> io::Result<u64> {
         let mut vu = self.vu.lock().unwrap();
         let config = get_block_config(&mut vu, self.num_queues).map_err(|e| {
-            error!("Failed to refresh vhost-user-blk configuration: {e:?}");
+            error!("Failed to refresh vhost-user-blk configuration: {e}");
             io::Error::other(e)
         })?;
         *self.config.lock().unwrap() = config;
         self.interrupt_cb
             .trigger(VirtioInterruptType::Config)
             .map_err(|e| {
-                error!("Failed to signal vhost-user-blk config change: {e:?}");
+                error!("Failed to signal vhost-user-blk config change: {e}");
                 io::Error::other(e)
             })?;
         Ok(0)
@@ -99,14 +99,10 @@ impl Blk {
     ) -> Result<Blk> {
         let num_queues = vu_cfg.num_queues;
 
-        let mut vu = VhostUserHandle::connect_vhost_user(
-            false,
-            &vu_cfg.socket,
-            num_queues,
-            false,
-            &exit_evt,
-            |_| Ok(()),
-        )?;
+        let mut vu =
+            VhostUserHandle::connect(false, &vu_cfg.socket, num_queues, false, &exit_evt, |_| {
+                Ok(())
+            })?;
 
         let (
             avail_features,
@@ -119,10 +115,7 @@ impl Blk {
         ) = if let Some(state) = state {
             info!("Restoring vhost-user-block {id}");
 
-            vu.set_protocol_features_vhost_user(
-                state.acked_protocol_features,
-                postcopy_handler.is_some(),
-            )?;
+            vu.set_protocol_features(state.acked_protocol_features, postcopy_handler.is_some())?;
 
             vu.restore_state(&state)?;
 
@@ -162,7 +155,7 @@ impl Blk {
                 | VhostUserProtocolFeatures::DEVICE_STATE
                 | VhostUserProtocolFeatures::BACKEND_REQ;
 
-            let (acked_features, acked_protocol_features) = vu.negotiate_features_vhost_user(
+            let (acked_features, acked_protocol_features) = vu.negotiate_features(
                 avail_features,
                 avail_protocol_features,
                 postcopy_handler.is_some(),
@@ -178,10 +171,10 @@ impl Blk {
                 };
 
             if num_queues as u64 > backend_num_queues {
-                error!(
-                    "vhost-user-blk requested too many queues ({num_queues}) since the backend only supports {backend_num_queues}\n"
-                );
-                return Err(Error::BadQueueNum);
+                return Err(Error::TooManyQueues {
+                    requested: num_queues,
+                    supported: backend_num_queues,
+                });
             }
 
             let config = get_block_config(&mut vu, num_queues)?;
@@ -261,8 +254,12 @@ impl VirtioDevice for Blk {
         self.vu_common.virtio_common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.vu_common.virtio_common.check_features()
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        self.read_config_from_slice(self.config.lock().unwrap().as_slice(), offset, data);
+        self.read_config_from_slice(self.config.lock().unwrap().as_bytes(), offset, data);
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
@@ -281,13 +278,13 @@ impl VirtioDevice for Blk {
             let mut vu = vu.lock().unwrap();
             let result = vu
                 .socket_handle()
-                .set_config(offset as u32, VhostUserConfigFlags::WRITABLE, data)
+                .set_config(offset as u32, VhostUserConfigFlags::empty(), data)
                 .map_err(Error::VhostUserSetConfig);
             self.config.lock().unwrap().writeback = data[0];
 
             if let Err(e) = result {
                 error!(
-                    "Failed setting vhost-user-blk configuration for socket {} at offset 0x{offset:x} with length {}: {e:?}",
+                    "Failed setting vhost-user-blk configuration for socket {} at offset 0x{offset:x} with length {}: {e}",
                     self.vu_common.socket_path,
                     data.len()
                 );
@@ -303,6 +300,7 @@ impl VirtioDevice for Blk {
             interrupt_cb,
             queues,
             device_status,
+            restoring,
         } = context;
         self.vu_common
             .virtio_common
@@ -351,6 +349,7 @@ impl VirtioDevice for Blk {
             backend_req_handler,
             kill_evt,
             pause_evt,
+            restoring,
         )?;
 
         self.vu_common.spawn_worker(
@@ -374,15 +373,14 @@ impl VirtioDevice for Blk {
         self.vu_common.shutdown();
     }
 
-    fn add_memory_region(&mut self, region: &Arc<GuestRegion>) -> result::Result<(), crate::Error> {
-        self.vu_common.add_memory_region(region)
+    fn is_removable(&self) -> bool {
+        true
     }
 }
 
 impl Pausable for Blk {
     fn pause(&mut self) -> result::Result<(), MigratableError> {
-        self.vu_common.pause()?;
-        self.vu_common.virtio_common.pause()
+        self.vu_common.pause()
     }
 
     fn resume(&mut self) -> result::Result<(), MigratableError> {

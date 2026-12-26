@@ -37,21 +37,21 @@ enum VhdxIoError {
     InvalidBatEntryState,
     #[error("Invalid BAT entry file offset: payload block overlaps a reserved area")]
     InvalidBatFileOffset,
-    #[error("Invalid BAT entry count")]
-    InvalidBatIndex,
+    #[error("BAT index {index} out of range for {count} entries")]
+    InvalidBatIndex { index: u64, count: usize },
     #[error("Buffer length does not match the requested sector count")]
     InvalidBufferLength,
     #[error("Invalid disk size")]
     InvalidDiskSize,
-    #[error("Failed reading sector blocks from file {0}")]
+    #[error("Failed reading sector blocks from file")]
     ReadSectorBlock(#[source] io::Error),
-    #[error("Failed changing file length {0}")]
+    #[error("Failed changing file length")]
     ResizeFile(#[source] io::Error),
     #[error("Differencing mode is not supported yet")]
     UnsupportedMode,
-    #[error("Failed writing BAT to file {0}")]
+    #[error("Failed writing BAT to file")]
     WriteBat(#[source] VhdxBatError),
-    #[error("Failed writing sector blocks from file {0}")]
+    #[error("Failed writing sector blocks to file")]
     WriteSectorBlock(#[source] io::Error),
 }
 
@@ -91,7 +91,10 @@ impl Sector {
         let bat_entry = match bat.get(sector.bat_index as usize) {
             Some(entry) => entry.0,
             None => {
-                return Err(VhdxIoError::InvalidBatIndex);
+                return Err(VhdxIoError::InvalidBatIndex {
+                    index: sector.bat_index,
+                    count: bat.len(),
+                });
             }
         };
         sector.file_offset = bat_entry & bat::BAT_FILE_OFF_MASK;
@@ -266,7 +269,10 @@ impl Vhdx {
             let bat_entry = match self.bat_entries.get(sector.bat_index as usize) {
                 Some(entry) => entry.0,
                 None => {
-                    return Err(VhdxIoError::InvalidBatIndex);
+                    return Err(VhdxIoError::InvalidBatIndex {
+                        index: sector.bat_index,
+                        count: self.bat_entries.len(),
+                    });
                 }
             };
 
@@ -328,7 +334,10 @@ impl Vhdx {
             let bat_entry = match self.bat_entries.get(sector.bat_index as usize) {
                 Some(entry) => entry.0,
                 None => {
-                    return Err(VhdxIoError::InvalidBatIndex);
+                    return Err(VhdxIoError::InvalidBatIndex {
+                        index: sector.bat_index,
+                        count: self.bat_entries.len(),
+                    });
                 }
             };
 
@@ -411,8 +420,8 @@ impl AsRawFd for Vhdx {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::os::unix::fs::FileExt;
+    use std::{assert_matches, fs};
 
     use super::*;
     use crate::formats::vhdx::bat::PAYLOAD_BLOCK_FULLY_PRESENT;
@@ -467,7 +476,7 @@ mod tests {
         file.sync_all().unwrap();
 
         let err = Vhdx::new(file, false).unwrap_err();
-        assert!(matches!(err, VhdxError::UnsupportedLogReplay), "{err}");
+        assert_matches!(err, VhdxError::UnsupportedLogReplay, "{err}");
     }
 
     /// An unaligned sector write under a forced O_DIRECT alignment must go
@@ -616,8 +625,9 @@ mod tests {
         drop(vhdx);
 
         let err = open_vhdx(tf.as_path()).unwrap_err();
-        assert!(
-            matches!(err, VhdxError::ReadBatEntry(VhdxBatError::PayloadPastEnd)),
+        assert_matches!(
+            err,
+            VhdxError::ReadBatEntry(VhdxBatError::PayloadPastEnd),
             "unexpected error: {err:?}"
         );
     }

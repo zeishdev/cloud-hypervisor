@@ -11,8 +11,9 @@ use std::io::{self, Read};
 use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::{error, fs, iter, process};
+use std::{error, fs, iter, mem, process};
 
 use api_client::{
     Error as ApiClientError, simple_api_command, simple_api_command_with_fds,
@@ -22,6 +23,8 @@ use clap::{Parser, Subcommand};
 use log::error;
 use option_parser::ByteSized;
 use thiserror::Error;
+#[cfg(feature = "dbus_api")]
+use util::flatten_error_chain_to_string;
 use vmm::api;
 use vmm::config::{self, RestoreConfig};
 use vmm::external_fds::ScmRights;
@@ -64,8 +67,12 @@ enum Error {
     Restore(#[source] config::Error),
     #[error("Error reading from stdin")]
     ReadingStdin(#[source] io::Error),
-    #[error("Error reading from file")]
-    ReadingFile(#[source] io::Error),
+    #[error("Error reading from file {path:?}")]
+    ReadingFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("Error parsing receive migration configuration")]
     ReceiveMigrationConfig(#[from] api::VmReceiveMigrationConfigError),
     #[error("Error parsing send migration configuration")]
@@ -462,8 +469,11 @@ fn rest_api_do_command(
             simple_api_command(socket, "PUT", "add-vsock", Some(&vsock_config))
                 .map_err(Error::HttpApiClient)
         }
-        Command::Snapshot { destination_url } => {
-            let snapshot_config = snapshot_config(destination_url);
+        Command::Snapshot {
+            destination_url,
+            mode,
+        } => {
+            let snapshot_config = snapshot_config(destination_url, mode.as_deref());
             simple_api_command(socket, "PUT", "snapshot", Some(&snapshot_config))
                 .map_err(Error::HttpApiClient)
         }
@@ -598,8 +608,11 @@ fn dbus_api_do_command(
             let vsock_config = add_vsock_config(arg_vsock_config)?;
             proxy.api_vm_add_vsock(&vsock_config)
         }
-        Command::Snapshot { destination_url } => {
-            let snapshot_config = snapshot_config(destination_url);
+        Command::Snapshot {
+            destination_url,
+            mode,
+        } => {
+            let snapshot_config = snapshot_config(destination_url, mode.as_deref());
             proxy.api_vm_snapshot(&snapshot_config)
         }
         Command::Restore { .. } => proxy.api_vm_restore(fd_request_body.as_deref().unwrap()),
@@ -721,10 +734,7 @@ fn add_net_config(config: &str) -> Result<FdCommand, Error> {
 
     // NetConfig is modified on purpose to take out the file descriptors.
     // These fds are passed to the server side process via SCM_RIGHTS.
-    let fds = net_config
-        .fds
-        .take()
-        .unwrap_or_default()
+    let fds = mem::take(&mut net_config.fds)
         .into_iter()
         .filter_map(|mut fd| fd.take())
         .collect();
@@ -747,9 +757,13 @@ fn add_vsock_config(config: &str) -> Result<String, Error> {
     Ok(vsock_config)
 }
 
-fn snapshot_config(url: &str) -> String {
-    let snapshot_config = api::VmSnapshotConfig {
+fn snapshot_config(url: &str, mode: Option<&str>) -> String {
+    let snapshot_config = config::VmSnapshotConfig {
         destination_url: String::from(url),
+        mode: match mode {
+            Some("delta") => config::SnapshotMode::Delta,
+            _ => config::SnapshotMode::Full,
+        },
     };
 
     serde_json::to_string(&snapshot_config).unwrap()
@@ -808,7 +822,10 @@ fn create_data(path: &str) -> Result<String, Error> {
             .read_to_string(&mut data)
             .map_err(Error::ReadingStdin)?;
     } else {
-        data = fs::read_to_string(path).map_err(Error::ReadingFile)?;
+        data = fs::read_to_string(path).map_err(|e| Error::ReadingFile {
+            path: PathBuf::from(path),
+            source: e,
+        })?;
     }
 
     Ok(data)
@@ -999,6 +1016,12 @@ enum Command {
         // TODO: Take a PathBuf, as only file:// URLs are supported.
         #[arg(help = "file:// URL of an existing snapshot directory, e.g. file:///tmp/snapshot")]
         destination_url: String,
+        #[arg(
+            long,
+            value_parser = ["full", "delta"],
+            help = "full writes all guest memory, delta writes only the pages changed since a copyonwrite restore (default: full)"
+        )]
+        mode: Option<String>,
     },
 }
 
@@ -1007,7 +1030,7 @@ fn main() {
     let cli = Cli::parse();
 
     let fd_command = prepare_fd_command(&cli.command).unwrap_or_else(|error| {
-        cloud_hypervisor::cli_print_error_chain(&error, "ch-remote", |_, _, _| None);
+        util::cli_print_error_chain(&error, "ch-remote", |_, _, _| None);
         process::exit(1);
     });
 
@@ -1021,7 +1044,7 @@ fn main() {
         #[cfg(not(feature = "dbus_api"))]
         (Some(api_sock),) => TargetApi::HttpApi(
             UnixStream::connect(api_sock).unwrap_or_else(|e| {
-                error!("Error opening HTTP socket: {e}");
+                error!("FATAL: Error opening HTTP socket: {e}");
                 process::exit(1)
             }),
             PhantomData,
@@ -1029,7 +1052,7 @@ fn main() {
         #[cfg(feature = "dbus_api")]
         (Some(api_sock), None, None) => TargetApi::HttpApi(
             UnixStream::connect(api_sock).unwrap_or_else(|e| {
-                error!("Error opening HTTP socket: {e}");
+                error!("FATAL: Error opening HTTP socket: {e}");
                 process::exit(1)
             }),
             PhantomData,
@@ -1039,20 +1062,23 @@ fn main() {
             DBusApi1ProxyBlocking::new_connection(dbus_name, dbus_path, cli.dbus_system_bus)
                 .map_err(Error::DBusApiClient)
                 .unwrap_or_else(|e| {
-                    error!("Error creating D-Bus proxy: {e}");
+                    error!(
+                        "FATAL: Error creating D-Bus proxy: {}",
+                        flatten_error_chain_to_string(&e)
+                    );
                     process::exit(1)
                 }),
         ),
         #[cfg(feature = "dbus_api")]
         (Some(_), Some(_) | None, Some(_) | None) => {
             error!(
-                "`api-socket` and (dbus-service-name or dbus-object-path) are mutually exclusive"
+                "FATAL: `api-socket` and (dbus-service-name or dbus-object-path) are mutually exclusive"
             );
             process::exit(1);
         }
         _ => {
             error!(
-                "Please either provide the api-socket option or dbus-service-name and dbus-object-path options"
+                "FATAL: Please either provide the api-socket option or dbus-service-name and dbus-object-path options"
             );
             process::exit(1);
         }
@@ -1120,11 +1146,7 @@ fn main() {
         }
 
         let top_error: &dyn error::Error = &top_error;
-        cloud_hypervisor::cli_print_error_chain(
-            top_error,
-            "ch-remote",
-            server_api_error_display_modifier,
-        );
+        util::cli_print_error_chain(top_error, "ch-remote", server_api_error_display_modifier);
         process::exit(1)
     }
 }
@@ -1144,7 +1166,7 @@ mod tests {
     #[test]
     fn test_cli_args_sorted() {
         let command = Cli::command();
-        assert_args_sorted(|| command.get_arguments());
+        assert_args_sorted(command.get_arguments());
     }
 
     #[test]
@@ -1157,7 +1179,7 @@ mod tests {
                 .is_sorted()
         );
         for subcommand in command.get_subcommands() {
-            assert_args_sorted(|| subcommand.get_arguments());
+            assert_args_sorted(subcommand.get_arguments());
         }
     }
 
@@ -1190,7 +1212,16 @@ mod tests {
             (
                 vec!["snapshot", "file:///tmp/snapshot"],
                 "PUT /api/v1/vm.snapshot HTTP/1.1",
-                Some(serde_json::json!({"destination_url": "file:///tmp/snapshot"})),
+                Some(
+                    serde_json::json!({"destination_url": "file:///tmp/snapshot", "mode": "Full"}),
+                ),
+            ),
+            (
+                vec!["snapshot", "--mode", "delta", "file:///tmp/snapshot"],
+                "PUT /api/v1/vm.snapshot HTTP/1.1",
+                Some(
+                    serde_json::json!({"destination_url": "file:///tmp/snapshot", "mode": "Delta"}),
+                ),
             ),
         ] {
             let cli = Cli::try_parse_from(iter::once("ch-remote").chain(args))

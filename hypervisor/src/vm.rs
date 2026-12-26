@@ -11,6 +11,7 @@
 //
 
 use std::any::Any;
+use std::error::Error as StdError;
 #[cfg(feature = "sev_snp")]
 use std::io;
 use std::result;
@@ -57,64 +58,107 @@ impl From<DataMatch> for u64 {
 /// Enum for VM error
 pub enum HypervisorVmError {
     /// Create Vcpu error
-    #[error("Failed to create Vcpu")]
-    CreateVcpu(#[source] anyhow::Error),
+    #[error("Failed to create vCPU {id}")]
+    CreateVcpu {
+        id: u32,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     /// Identity map address error
     #[error("Failed to set identity map address")]
-    SetIdentityMapAddress(#[source] anyhow::Error),
+    SetIdentityMapAddress(#[source] Box<dyn StdError + Send + Sync>),
     /// TSS address error
     #[error("Failed to set TSS address")]
-    SetTssAddress(#[source] anyhow::Error),
+    SetTssAddress(#[source] Box<dyn StdError + Send + Sync>),
     /// Create interrupt controller error
     #[error("Failed to create interrupt controller")]
-    CreateIrq(#[source] anyhow::Error),
+    CreateIrq(#[source] Box<dyn StdError + Send + Sync>),
     /// Register interrupt event error
-    #[error("Failed to register interrupt event")]
-    RegisterIrqFd(#[source] anyhow::Error),
+    #[error("Failed to register interrupt event for GSI {gsi}")]
+    RegisterIrqFd {
+        gsi: u32,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     /// Un register interrupt event error
-    #[error("Failed to unregister interrupt event")]
-    UnregisterIrqFd(#[source] anyhow::Error),
+    #[error("Failed to unregister interrupt event for GSI {gsi}")]
+    UnregisterIrqFd {
+        gsi: u32,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     /// Register IO event error
-    #[error("Failed to register IO event")]
-    RegisterIoEvent(#[source] anyhow::Error),
+    #[error("Failed to register IO event at {addr}")]
+    RegisterIoEvent {
+        addr: IoEventAddress,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     /// Unregister IO event error
-    #[error("Failed to unregister IO event")]
-    UnregisterIoEvent(#[source] anyhow::Error),
+    #[error("Failed to unregister IO event at {addr}")]
+    UnregisterIoEvent {
+        addr: IoEventAddress,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     /// Set GSI routing error
     #[error("Failed to set GSI routing")]
-    SetGsiRouting(#[source] anyhow::Error),
+    SetGsiRouting(#[source] Box<dyn StdError + Send + Sync>),
     /// Create user memory error
-    #[error("Failed to create user memory")]
-    CreateUserMemory(#[source] anyhow::Error),
+    #[error("Failed to create user memory slot {slot} at {guest_phys_addr:#x} with size {size:#x}")]
+    CreateUserMemory {
+        slot: u32,
+        guest_phys_addr: u64,
+        size: u64,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+    /// Dirty page logging was requested for private memory
+    #[error("Memory slot {slot} cannot use dirty page logging with private memory")]
+    DirtyLogWithPrivateMemory { slot: u32 },
+    /// Dirty page logging was requested for read-only memory
+    #[error("Memory slot {slot} cannot use dirty page logging with read-only memory")]
+    DirtyLogWithReadOnlyMemory { slot: u32 },
     /// Remove user memory region error
-    #[error("Failed to remove user memory")]
-    RemoveUserMemory(#[source] anyhow::Error),
+    #[error("Failed to remove user memory slot {slot} at {guest_phys_addr:#x} with size {size:#x}")]
+    RemoveUserMemory {
+        slot: u32,
+        guest_phys_addr: u64,
+        size: u64,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     /// Create device error
-    #[error("Failed to set GSI routing")]
-    CreateDevice(#[source] anyhow::Error),
+    #[error("Failed to create {name} device (type {device_type})")]
+    CreateDevice {
+        name: &'static str,
+        device_type: u32,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     /// Get preferred target error
     #[error("Failed to get preferred target")]
-    GetPreferredTarget(#[source] anyhow::Error),
+    GetPreferredTarget(#[source] Box<dyn StdError + Send + Sync>),
     /// Enable split Irq error
     #[error("Failed to enable split Irq")]
-    EnableSplitIrq(#[source] anyhow::Error),
+    EnableSplitIrq(#[source] Box<dyn StdError + Send + Sync>),
     /// Enable x2apic API error
     #[error("Failed to enable x2apic API")]
-    EnableX2ApicApi(#[source] anyhow::Error),
+    EnableX2ApicApi(#[source] Box<dyn StdError + Send + Sync>),
     /// Get clock error
     #[error("Failed to get clock")]
-    GetClock(#[source] anyhow::Error),
+    GetClock(#[source] Box<dyn StdError + Send + Sync>),
     /// Set clock error
     #[error("Failed to set clock")]
-    SetClock(#[source] anyhow::Error),
+    SetClock(#[source] Box<dyn StdError + Send + Sync>),
     /// Capture guest timer state error (aarch64)
     #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
     #[error("Failed to capture the guest timer state")]
-    CaptureTimerState(#[source] anyhow::Error),
+    CaptureTimerState(#[source] Box<dyn StdError + Send + Sync>),
     /// Restore guest timer state error (aarch64)
     #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
     #[error("Failed to restore the guest timer state")]
-    RestoreTimerState(#[source] anyhow::Error),
+    RestoreTimerState(#[source] Box<dyn StdError + Send + Sync>),
     /// Counter frequency mismatch on restore (aarch64)
     #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
     #[error(
@@ -123,7 +167,7 @@ pub enum HypervisorVmError {
     CntfrqMismatch { saved: u64, host: u64 },
     /// Create passthrough device
     #[error("Failed to create passthrough device")]
-    CreatePassthroughDevice(#[source] anyhow::Error),
+    CreatePassthroughDevice(#[source] Box<dyn StdError + Send + Sync>),
     /// Write to Guest memory
     #[error("Failed to write to guest memory")]
     GuestMemWrite(#[source] GuestMemoryError),
@@ -131,11 +175,14 @@ pub enum HypervisorVmError {
     #[error("Failed to read guest memory")]
     GuestMemRead(#[source] GuestMemoryError),
     /// Start dirty log error
-    #[error("Failed to get dirty log")]
-    StartDirtyLog(#[source] anyhow::Error),
+    #[error("Failed to start dirty log")]
+    StartDirtyLog(#[source] Box<dyn StdError + Send + Sync>),
+    /// Stop dirty log error
+    #[error("Failed to stop dirty log")]
+    StopDirtyLog(#[source] Box<dyn StdError + Send + Sync>),
     /// Get dirty log error
     #[error("Failed to get dirty log")]
-    GetDirtyLog(#[source] anyhow::Error),
+    GetDirtyLog(#[source] Box<dyn StdError + Send + Sync>),
 
     #[cfg(feature = "sev_snp")]
     /// Error initializing SEV-SNP on the VM
@@ -144,37 +191,41 @@ pub enum HypervisorVmError {
 
     /// Create Vgic error
     #[error("Failed to create Vgic")]
-    CreateVgic(#[source] anyhow::Error),
+    CreateVgic(#[source] Box<dyn StdError + Send + Sync>),
     /// Create Vaia error
     #[error("Failed to create Vaia")]
-    CreateVaia(#[source] anyhow::Error),
+    CreateVaia(#[source] Box<dyn StdError + Send + Sync>),
     /// Import isolated pages error
     #[error("Failed to import isolated pages")]
-    ImportIsolatedPages(#[source] anyhow::Error),
+    ImportIsolatedPages(#[source] Box<dyn StdError + Send + Sync>),
     /// Failed to complete isolated import
     #[error("Failed to complete isolated import")]
-    CompleteIsolatedImport(#[source] anyhow::Error),
+    CompleteIsolatedImport(#[source] Box<dyn StdError + Send + Sync>),
     /// Failed to set VM property
     #[error("Failed to set VM property")]
-    SetVmProperty(#[source] anyhow::Error),
+    SetVmProperty(#[source] Box<dyn StdError + Send + Sync>),
     /// Modify GPA host access error
     #[cfg(feature = "sev_snp")]
     #[error("Failed to modify GPA host access")]
-    ModifyGpaHostAccess(#[source] anyhow::Error),
-    /// Failed to mmap
+    ModifyGpaHostAccess(#[source] Box<dyn StdError + Send + Sync>),
+    /// Failed to map the GHCB page of a vCPU
     #[cfg(feature = "sev_snp")]
-    #[error("Failed to mmap:")]
-    MmapToRoot,
+    #[error("Failed to map the GHCB page of vCPU {id}")]
+    MmapToRoot {
+        id: u32,
+        #[source]
+        source: io::Error,
+    },
     /// Failed to initialize VM
     #[error("Failed to initialize VM")]
-    InitializeVm(#[source] anyhow::Error),
+    InitializeVm(#[source] Box<dyn StdError + Send + Sync>),
     /// Failed to check the xsave2 capability
     #[error("Failed to check the xsave2 capability")]
-    CheckXsave2(#[source] anyhow::Error),
+    CheckXsave2(#[source] Box<dyn StdError + Send + Sync>),
     #[cfg(all(target_arch = "x86_64", feature = "mshv"))]
     /// Failed to retrieve list of MSRs.
     #[error("Failed to get the list of supported MSRs")]
-    GetMsrList(#[source] anyhow::Error),
+    GetMsrList(#[source] Box<dyn StdError + Send + Sync>),
 }
 /// Result type for returning from a function
 pub(crate) type Result<T> = result::Result<T, HypervisorVmError>;
@@ -216,7 +267,12 @@ pub enum InterruptSourceConfig {
 /// and private states.
 pub trait MemoryConversionHandler: Send + Sync {
     /// Handles conversion of `[gpa, gpa + size)` to shared or private memory.
-    fn handle_conversion(&self, gpa: u64, size: u64, to_shared: bool) -> anyhow::Result<()>;
+    fn handle_conversion(
+        &self,
+        gpa: u64,
+        size: u64,
+        to_shared: bool,
+    ) -> result::Result<(), Box<dyn StdError + Send + Sync>>;
 }
 
 /// Whether guest memory is shared or private from the host
@@ -319,10 +375,8 @@ pub trait Vm: Send + Sync + Any {
     fn snapshot_clock(&self, _boot_vcpu: &dyn Vcpu) -> Result<Option<ClockState>> {
         Ok(None)
     }
-    /// Re-establish the guest clock before the vCPUs resume. `mode` distinguishes a
-    /// same-host pause/resume (the clock kept running) from a restore/migration where
-    /// it must catch up to wall time. aarch64 writes the counter on all `vcpus` (older
-    /// kernels track the offset per-vCPU).
+    /// Re-establish the guest clock before the vCPUs resume. On snapshot restore
+    /// or incoming migration, the restore mode determines whether to advance it.
     fn restore_clock(
         &self,
         _vcpus: &[&dyn Vcpu],
@@ -333,10 +387,30 @@ pub trait Vm: Send + Sync + Any {
     }
     /// Create a device that is used for passthrough
     fn create_passthrough_device(&self) -> Result<vfio_ioctls::VfioDeviceFd>;
-    /// Start logging dirty pages
-    fn start_dirty_log(&self) -> Result<()>;
-    /// Stop logging dirty pages
-    fn stop_dirty_log(&self) -> Result<()>;
+    /// Start dirty logging for one registered region.
+    ///
+    /// # Safety
+    /// The arguments must match the live mapping registered in `slot`. Keep
+    /// the mapping valid until slot removal, as for `create_user_memory_region`.
+    /// KVM requires the region to have been registered with `log_dirty_pages`.
+    unsafe fn start_dirty_log_region(
+        &self,
+        slot: u32,
+        base_gpa: u64,
+        memory_size: u64,
+        userspace_addr: *mut u8,
+    ) -> Result<()>;
+    /// End the dirty logging session for one registered region.
+    ///
+    /// # Safety
+    /// The same slot and mapping requirements as `start_dirty_log_region` apply.
+    unsafe fn stop_dirty_log_region(
+        &self,
+        slot: u32,
+        base_gpa: u64,
+        memory_size: u64,
+        userspace_addr: *mut u8,
+    ) -> Result<()>;
     /// Get dirty pages bitmap
     fn get_dirty_log(&self, slot: u32, base_gpa: u64, memory_size: u64) -> Result<Vec<u64>>;
     #[cfg(feature = "sev_snp")]

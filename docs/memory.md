@@ -50,10 +50,9 @@ _Example_
 
 Selects the way of adding and/or removing memory to/from a booted VM.
 
-Possible values are `acpi` and `virtio-mem`. Default value is `acpi`.
+Possible values are `acpi` and `virtio-mem`. The default is `virtio-mem`.
 
 ACPI memory hotplug is deprecated and will be removed in a future release.
-Use `hotplug_method=virtio-mem` instead.
 
 _Example_
 
@@ -67,10 +66,13 @@ Amount of memory that can be dynamically added to the VM.
 
 Value is an unsigned integer of 64 bits. A value of 0 is invalid.
 
+For virtio-mem, this must be a multiple of 512 MiB on aarch64 and
+2 GiB on x86-64.
+
 _Example_
 
 ```
---memory size=1G,hotplug_size=1G,hotplug_method=virtio-mem
+--memory size=1G,hotplug_size=2G,hotplug_method=virtio-mem
 ```
 
 ### `hotplugged_size`
@@ -91,7 +93,7 @@ Value is an unsigned integer of 64 bits. A value of 0 is invalid.
 _Example_
 
 ```
---memory size=1G,hotplug_method=virtio-mem,hotplug_size=1G,hotplugged_size=512M
+--memory size=1G,hotplug_method=virtio-mem,hotplug_size=2G,hotplugged_size=512M
 ```
 
 ### `shared`
@@ -339,17 +341,18 @@ _Example_
 
 ### `hotplug_size`
 
-Amount of memory that can be dynamically added to the memory zone. Since
-`virtio-mem` is the only way of resizing a memory zone, one must specify
-the `hotplug_method=virtio-mem` to the `--memory` parameter.
+Amount of memory that can be dynamically added to the memory zone. Only
+`virtio-mem` supports resizing memory zones.
 
 Value is an unsigned integer of 64 bits. A value of 0 is invalid.
+
+Must be a multiple of 512 MiB on aarch64 and 2 GiB on x86-64.
 
 _Example_
 
 ```
 --memory size=0,hotplug_method=virtio-mem
---memory-zone id=mem0,size=1G,hotplug_size=1G
+--memory-zone id=mem0,size=1G,hotplug_size=2G
 ```
 
 ### `mergeable`
@@ -381,6 +384,24 @@ _Example_
 ```
 --memory size=0
 --memory-zone id=mem0,size=1G,mergeable=on
+```
+
+### `snapshot_policy`
+
+Controls whether the memory zone's contents are included during snapshot
+operations (`auto` or `skip`). With `auto` (the default), Cloud Hypervisor
+automatically skips zones backed by shared, linked (non-unlinked) files on a
+filesystem and includes all other zones. Setting `snapshot_policy=skip`
+unconditionally omits the zone from the snapshot memory file, which is useful
+for memory zones backed by external or ephemeral memfds. On restore, a skipped
+zone is recreated from its configured backing file/memfd (or left zeroed if
+anonymous) without reading from the snapshot memory file.
+
+_Example_
+
+```
+--memory size=0
+--memory-zone id=mem0,size=1G,snapshot_policy=skip
 ```
 
 ## NUMA settings

@@ -21,11 +21,11 @@ use std::ops::Deref;
 
 use virtio_queue::DescriptorChain;
 use vm_memory::{
-    Address, Bytes, GuestAddress, GuestMemoryBackend, ReadVolatile, VolatileMemoryError,
-    WriteVolatile,
+    Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, ReadVolatile,
+    VolatileMemoryError, WriteVolatile,
 };
-use vm_virtio::AccessPlatform;
 use vm_virtio::checked_descriptor::DescriptorChainExt;
+use vm_virtio::{AccessPlatform, AccessType};
 
 use super::{Result, VsockError, defs};
 use crate::GuestMemory;
@@ -124,7 +124,8 @@ enum PacketBuffer {
 impl PacketBuffer {
     fn guest(mem: GuestMemory, addr: GuestAddress, len: usize) -> Result<Self> {
         // Validate the range before storing it.
-        mem.get_slice(addr, len)
+        mem.memory()
+            .get_slice(addr, len)
             .map_err(|_| VsockError::GuestMemory)?;
 
         Ok(Self::Guest { mem, addr, len })
@@ -161,6 +162,7 @@ impl PacketBuffer {
 
         match self {
             Self::Guest { mem, addr, .. } => {
+                let mem = mem.memory();
                 let addr = Self::guest_addr(*addr, offset)?;
                 let slice = mem
                     .get_slice(addr, dst.len())
@@ -185,6 +187,7 @@ impl PacketBuffer {
 
         match self {
             Self::Guest { mem, addr, .. } => {
+                let mem = mem.memory();
                 let addr = Self::guest_addr(*addr, offset)?;
                 let slice = mem
                     .get_slice(addr, src.len())
@@ -208,6 +211,7 @@ impl PacketBuffer {
 
         match self {
             Self::Guest { mem, addr, .. } => {
+                let mem = mem.memory();
                 let mut slice = mem.get_slice(*addr, len).map_err(|_| {
                     io::Error::new(ErrorKind::InvalidInput, "invalid guest memory range")
                 })?;
@@ -228,6 +232,7 @@ impl PacketBuffer {
 
         match self {
             Self::Guest { mem, addr, .. } => {
+                let mem = mem.memory();
                 let addr = Self::guest_addr(*addr, offset).map_err(|e| vsock_error_to_io(&e))?;
                 let slice = mem.get_slice(addr, len).map_err(|_| {
                     io::Error::new(ErrorKind::InvalidInput, "invalid guest memory range")
@@ -247,7 +252,7 @@ fn volatile_error_to_io(err: VolatileMemoryError) -> io::Error {
 }
 
 fn vsock_error_to_io(err: &VsockError) -> io::Error {
-    io::Error::new(ErrorKind::InvalidInput, format!("{err:?}"))
+    io::Error::new(ErrorKind::InvalidInput, err.to_string())
 }
 
 /// The vsock packet, implemented as a wrapper over a virtq descriptor chain:
@@ -269,21 +274,17 @@ impl VsockPacket {
     /// creating the wrapper.
     pub fn from_tx_virtq_head<M>(
         desc_chain: &mut DescriptorChain<M>,
+        mem: &GuestMemory,
         access_platform: Option<&dyn AccessPlatform>,
     ) -> Result<Self>
     where
-        M: Clone + Deref<Target = GuestMemory>,
+        M: Deref,
+        M::Target: GuestMemoryBackend,
     {
         let head = desc_chain
-            .next_checked(access_platform)
-            .map_err(|_| VsockError::GuestMemory)?
+            .next_checked(access_platform, AccessType::Read)
+            .map_err(VsockError::InvalidDescriptor)?
             .ok_or(VsockError::HdrDescMissing)?;
-
-        // All buffers in the TX queue must be readable.
-        //
-        if head.is_write_only() {
-            return Err(VsockError::UnreadableDescriptor);
-        }
 
         // The packet header should fit inside the head descriptor.
         if head.len() < VSOCK_PKT_HDR_SIZE as u32 {
@@ -334,25 +335,16 @@ impl VsockPacket {
                 .addr()
                 .checked_add(VSOCK_PKT_HDR_SIZE as u64)
                 .ok_or(VsockError::GuestMemory)?;
-            pkt.buf = Some(PacketBuffer::guest(
-                desc_chain.memory().clone(),
-                buf_addr,
-                total_len,
-            )?);
+            pkt.buf = Some(PacketBuffer::guest(mem.clone(), buf_addr, total_len)?);
 
             return Ok(pkt);
         }
 
         // The packet data starts in the descriptor after the header.
         let buf_desc = desc_chain
-            .next_checked(access_platform)
-            .map_err(|_| VsockError::GuestMemory)?
+            .next_checked(access_platform, AccessType::Read)
+            .map_err(VsockError::InvalidDescriptor)?
             .ok_or(VsockError::BufDescMissing)?;
-
-        // TX data should be read-only.
-        if buf_desc.is_write_only() {
-            return Err(VsockError::UnreadableDescriptor);
-        }
 
         if buf_desc.has_next() {
             // Multiple data descriptors -- copy into a linear buffer.
@@ -361,12 +353,8 @@ impl VsockPacket {
             let mut cur_desc = Some(buf_desc);
 
             while let Some(desc) = cur_desc {
-                if desc.is_write_only() {
-                    return Err(VsockError::UnreadableDescriptor);
-                }
-
                 let desc_len = desc.len() as usize;
-                if desc_len > 0 && offset < total_len {
+                if offset < total_len {
                     let to_copy = cmp::min(desc_len, total_len - offset);
                     desc_chain
                         .memory()
@@ -378,8 +366,8 @@ impl VsockPacket {
                 cur_desc = if desc.has_next() {
                     Some(
                         desc_chain
-                            .next_checked(access_platform)
-                            .map_err(|_| VsockError::GuestMemory)?
+                            .next_checked(access_platform, AccessType::Read)
+                            .map_err(VsockError::InvalidDescriptor)?
                             .ok_or(VsockError::BufDescMissing)?,
                     )
                 } else {
@@ -398,7 +386,7 @@ impl VsockPacket {
                 return Err(VsockError::BufDescTooSmall);
             }
             pkt.buf = Some(PacketBuffer::guest(
-                desc_chain.memory().clone(),
+                mem.clone(),
                 buf_desc.addr(),
                 total_len,
             )?);
@@ -413,21 +401,17 @@ impl VsockPacket {
     /// descriptor. Bounds and pointer checks are performed when creating the wrapper.
     pub fn from_rx_virtq_head<M>(
         desc_chain: &mut DescriptorChain<M>,
+        mem: &GuestMemory,
         access_platform: Option<&dyn AccessPlatform>,
     ) -> Result<Self>
     where
-        M: Clone + Deref<Target = GuestMemory>,
+        M: Deref,
+        M::Target: GuestMemoryBackend,
     {
         let head = desc_chain
-            .next_checked(access_platform)
-            .map_err(|_| VsockError::GuestMemory)?
+            .next_checked(access_platform, AccessType::Write)
+            .map_err(VsockError::InvalidDescriptor)?
             .ok_or(VsockError::HdrDescMissing)?;
-
-        // All RX buffers must be writable.
-        //
-        if !head.is_write_only() {
-            return Err(VsockError::UnwritableDescriptor);
-        }
 
         // The packet header should fit inside the head descriptor.
         if head.len() < VSOCK_PKT_HDR_SIZE as u32 {
@@ -449,9 +433,10 @@ impl VsockPacket {
         // Prior to Linux v6.3 there are two descriptors
         let (buf_size, buf_addr) = if head.has_next() {
             let buf_desc = desc_chain
-                .next_checked(access_platform)
-                .map_err(|_| VsockError::GuestMemory)?
+                .next_checked(access_platform, AccessType::Write)
+                .map_err(VsockError::InvalidDescriptor)?
                 .ok_or(VsockError::BufDescMissing)?;
+
             let buf_size = buf_desc.len() as usize;
 
             // TODO: We still assume that there are at most two descriptors. We should probably
@@ -461,11 +446,7 @@ impl VsockPacket {
                 return Err(VsockError::BufDescTooSmall);
             }
 
-            if buf_size == 0 {
-                (0, None)
-            } else {
-                (buf_size, Some(buf_desc.addr()))
-            }
+            (buf_size, Some(buf_desc.addr()))
         } else {
             let buf_size: usize = head.len() as usize - VSOCK_PKT_HDR_SIZE;
             if buf_size == 0 {
@@ -480,11 +461,7 @@ impl VsockPacket {
         };
 
         let buf = if let Some(addr) = buf_addr {
-            Some(PacketBuffer::guest(
-                desc_chain.memory().clone(),
-                addr,
-                buf_size,
-            )?)
+            Some(PacketBuffer::guest(mem.clone(), addr, buf_size)?)
         } else {
             None
         };
@@ -686,11 +663,11 @@ mod tests {
     use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
     use virtio_queue::QueueOwnedT;
     use vm_memory::GuestAddress;
+    use vm_virtio::checked_descriptor::CheckedDescriptorError;
     use vm_virtio::queue::testing::{VirtQueue as GuestQ, VirtqDesc as GuestQDesc};
 
     use super::super::tests::TestContext;
     use super::*;
-    use crate::GuestMemory;
     use crate::vsock::defs::MAX_PKT_BUF_SIZE;
 
     macro_rules! create_context {
@@ -698,7 +675,7 @@ mod tests {
             let $test_ctx = TestContext::new();
             let mut $handler_ctx = $test_ctx.create_epoll_handler_context();
             // For TX packets, hdr.len should be set to a valid value.
-            set_pkt_len(1024, &$handler_ctx.guest_txvq.dtable[0], &$test_ctx.mem);
+            set_pkt_len(1024, &$handler_ctx.guest_txvq.dtable[0], &*$test_ctx.map);
         };
     }
 
@@ -712,10 +689,11 @@ mod tests {
         ($test_ctx:expr, $handler_ctx:expr, $err:pat, $ctor:ident, $vq:expr) => {
             match VsockPacket::$ctor(
                 &mut $handler_ctx.handler.queues[$vq]
-                    .iter(&$test_ctx.mem)
+                    .iter(&*$test_ctx.map)
                     .unwrap()
                     .next()
                     .unwrap(),
+                &$handler_ctx.handler.mem,
                 None,
             ) {
                 Err($err) => (),
@@ -725,7 +703,7 @@ mod tests {
         };
     }
 
-    fn set_pkt_len(len: u32, guest_desc: &GuestQDesc<'_, GuestMemory>, mem: &GuestMemory) {
+    fn set_pkt_len<M: GuestMemoryBackend>(len: u32, guest_desc: &GuestQDesc<'_, M>, mem: &M) {
         let hdr_gpa = guest_desc.addr.get();
         mem.write_slice(
             &len.to_le_bytes(),
@@ -742,10 +720,11 @@ mod tests {
 
             let pkt = VsockPacket::from_tx_virtq_head(
                 &mut handler_ctx.handler.queues[1]
-                    .iter(&test_ctx.mem)
+                    .iter(&*test_ctx.map)
                     .unwrap()
                     .next()
                     .unwrap(),
+                &handler_ctx.handler.mem,
                 None,
             )
             .unwrap();
@@ -759,7 +738,12 @@ mod tests {
             handler_ctx.guest_txvq.dtable[0]
                 .flags
                 .set(VRING_DESC_F_WRITE.try_into().unwrap());
-            expect_asm_error!(tx, test_ctx, handler_ctx, VsockError::UnreadableDescriptor);
+            expect_asm_error!(
+                tx,
+                test_ctx,
+                handler_ctx,
+                VsockError::InvalidDescriptor(CheckedDescriptorError::WrongDirection(_))
+            );
         }
 
         // Test case: header descriptor has insufficient space to hold the packet header.
@@ -774,13 +758,14 @@ mod tests {
         // Test case: zero-length TX packet.
         {
             create_context!(test_ctx, handler_ctx);
-            set_pkt_len(0, &handler_ctx.guest_txvq.dtable[0], &test_ctx.mem);
+            set_pkt_len(0, &handler_ctx.guest_txvq.dtable[0], &*test_ctx.map);
             let pkt = VsockPacket::from_tx_virtq_head(
                 &mut handler_ctx.handler.queues[1]
-                    .iter(&test_ctx.mem)
+                    .iter(&*test_ctx.map)
                     .unwrap()
                     .next()
                     .unwrap(),
+                &handler_ctx.handler.mem,
                 None,
             )
             .unwrap();
@@ -794,7 +779,7 @@ mod tests {
             set_pkt_len(
                 MAX_PKT_BUF_SIZE as u32 + 1,
                 &handler_ctx.guest_txvq.dtable[0],
-                &test_ctx.mem,
+                &*test_ctx.map,
             );
             expect_asm_error!(tx, test_ctx, handler_ctx, VsockError::InvalidPktLen(_));
         }
@@ -805,14 +790,19 @@ mod tests {
             handler_ctx.guest_txvq.dtable[1]
                 .flags
                 .set(VRING_DESC_F_WRITE.try_into().unwrap());
-            expect_asm_error!(tx, test_ctx, handler_ctx, VsockError::UnreadableDescriptor);
+            expect_asm_error!(
+                tx,
+                test_ctx,
+                handler_ctx,
+                VsockError::InvalidDescriptor(CheckedDescriptorError::WrongDirection(_))
+            );
         }
 
         // Test case: the buffer descriptor cannot fit all the data advertised by the
         // packet header `len` field.
         {
             create_context!(test_ctx, handler_ctx);
-            set_pkt_len(8 * 1024, &handler_ctx.guest_txvq.dtable[0], &test_ctx.mem);
+            set_pkt_len(8 * 1024, &handler_ctx.guest_txvq.dtable[0], &*test_ctx.map);
             handler_ctx.guest_txvq.dtable[1].len.set(4 * 1024);
             expect_asm_error!(tx, test_ctx, handler_ctx, VsockError::BufDescTooSmall);
         }
@@ -822,7 +812,7 @@ mod tests {
     fn test_tx_packet_assembly_multi_desc() {
         const QSIZE: u16 = 4;
         let test_ctx = TestContext::new();
-        let guest_txvq = GuestQ::new(GuestAddress(0x0060_0000), &test_ctx.mem, QSIZE);
+        let guest_txvq = GuestQ::new(GuestAddress(0x0060_0000), &*test_ctx.map, QSIZE);
         let mut queue = guest_txvq.create_queue();
 
         guest_txvq.dtable[0].set(
@@ -841,18 +831,19 @@ mod tests {
         guest_txvq.avail.ring[0].set(0);
         guest_txvq.avail.idx.set(1);
 
-        set_pkt_len(8 * 1024, &guest_txvq.dtable[0], &test_ctx.mem);
+        set_pkt_len(8 * 1024, &guest_txvq.dtable[0], &*test_ctx.map);
         test_ctx
-            .mem
+            .map
             .write_slice(&[0xaa_u8; 4 * 1024], GuestAddress(0x0061_1000))
             .unwrap();
         test_ctx
-            .mem
+            .map
             .write_slice(&[0xbb_u8; 4 * 1024], GuestAddress(0x0061_2000))
             .unwrap();
 
         let pkt = VsockPacket::from_tx_virtq_head(
-            &mut queue.iter(&test_ctx.mem).unwrap().next().unwrap(),
+            &mut queue.iter(&*test_ctx.map).unwrap().next().unwrap(),
+            &test_ctx.mem,
             None,
         )
         .unwrap();
@@ -861,11 +852,11 @@ mod tests {
         assert_eq!(pkt.buf_capacity().unwrap(), 8 * 1024);
 
         test_ctx
-            .mem
+            .map
             .write_slice(&[0xff_u8; 4 * 1024], GuestAddress(0x0061_1000))
             .unwrap();
         test_ctx
-            .mem
+            .map
             .write_slice(&[0xff_u8; 4 * 1024], GuestAddress(0x0061_2000))
             .unwrap();
 
@@ -882,10 +873,11 @@ mod tests {
             create_context!(test_ctx, handler_ctx);
             let pkt = VsockPacket::from_rx_virtq_head(
                 &mut handler_ctx.handler.queues[0]
-                    .iter(&test_ctx.mem)
+                    .iter(&*test_ctx.map)
                     .unwrap()
                     .next()
                     .unwrap(),
+                &handler_ctx.handler.mem,
                 None,
             )
             .unwrap();
@@ -900,7 +892,24 @@ mod tests {
         {
             create_context!(test_ctx, handler_ctx);
             handler_ctx.guest_rxvq.dtable[0].flags.set(0);
-            expect_asm_error!(rx, test_ctx, handler_ctx, VsockError::UnwritableDescriptor);
+            expect_asm_error!(
+                rx,
+                test_ctx,
+                handler_ctx,
+                VsockError::InvalidDescriptor(CheckedDescriptorError::WrongDirection(_))
+            );
+        }
+
+        // Test case: read-only RX packet buffer.
+        {
+            create_context!(test_ctx, handler_ctx);
+            handler_ctx.guest_rxvq.dtable[1].flags.set(0);
+            expect_asm_error!(
+                rx,
+                test_ctx,
+                handler_ctx,
+                VsockError::InvalidDescriptor(CheckedDescriptorError::WrongDirection(_))
+            );
         }
 
         // Test case: RX descriptor head cannot fit the entire packet header.
@@ -929,10 +938,11 @@ mod tests {
         create_context!(test_ctx, handler_ctx);
         let mut pkt = VsockPacket::from_rx_virtq_head(
             &mut handler_ctx.handler.queues[0]
-                .iter(&test_ctx.mem)
+                .iter(&*test_ctx.map)
                 .unwrap()
                 .next()
                 .unwrap(),
+            &handler_ctx.handler.mem,
             None,
         )
         .unwrap();
@@ -1023,10 +1033,11 @@ mod tests {
         create_context!(test_ctx, handler_ctx);
         let mut pkt = VsockPacket::from_rx_virtq_head(
             &mut handler_ctx.handler.queues[0]
-                .iter(&test_ctx.mem)
+                .iter(&*test_ctx.map)
                 .unwrap()
                 .next()
                 .unwrap(),
+            &handler_ctx.handler.mem,
             None,
         )
         .unwrap();
@@ -1050,27 +1061,28 @@ mod tests {
     #[test]
     fn test_tx_packet_data_uses_guest_memory() {
         create_context!(test_ctx, handler_ctx);
-        set_pkt_len(8, &handler_ctx.guest_txvq.dtable[0], &test_ctx.mem);
+        set_pkt_len(8, &handler_ctx.guest_txvq.dtable[0], &*test_ctx.map);
 
         let data_gpa = handler_ctx.guest_txvq.dtable[1].addr.get();
         let original = [0x11_u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         test_ctx
-            .mem
+            .map
             .write_slice(&original, GuestAddress(data_gpa))
             .unwrap();
 
         let pkt = VsockPacket::from_tx_virtq_head(
             &mut handler_ctx.handler.queues[1]
-                .iter(&test_ctx.mem)
+                .iter(&*test_ctx.map)
                 .unwrap()
                 .next()
                 .unwrap(),
+            &handler_ctx.handler.mem,
             None,
         )
         .unwrap();
 
         test_ctx
-            .mem
+            .map
             .write_slice(&[0xff_u8; 8], GuestAddress(data_gpa))
             .unwrap();
 
@@ -1084,10 +1096,11 @@ mod tests {
         create_context!(test_ctx, handler_ctx);
         let mut pkt = VsockPacket::from_rx_virtq_head(
             &mut handler_ctx.handler.queues[0]
-                .iter(&test_ctx.mem)
+                .iter(&*test_ctx.map)
                 .unwrap()
                 .next()
                 .unwrap(),
+            &handler_ctx.handler.mem,
             None,
         )
         .unwrap();
@@ -1095,7 +1108,7 @@ mod tests {
         let data_gpa = handler_ctx.guest_rxvq.dtable[1].addr.get();
         let mut before = [0u8; 6];
         test_ctx
-            .mem
+            .map
             .read_slice(&mut before, GuestAddress(data_gpa))
             .unwrap();
         assert_eq!(&before, &[0u8; 6]);
@@ -1107,7 +1120,7 @@ mod tests {
 
         let mut after = [0u8; 6];
         test_ctx
-            .mem
+            .map
             .read_slice(&mut after, GuestAddress(data_gpa))
             .unwrap();
         assert_eq!(&after, &payload);
@@ -1118,16 +1131,17 @@ mod tests {
         create_context!(test_ctx, handler_ctx);
         let mut pkt = VsockPacket::from_rx_virtq_head(
             &mut handler_ctx.handler.queues[0]
-                .iter(&test_ctx.mem)
+                .iter(&*test_ctx.map)
                 .unwrap()
                 .next()
                 .unwrap(),
+            &handler_ctx.handler.mem,
             None,
         )
         .unwrap();
 
         assert_eq!(pkt.len(), 0);
-        pkt.commit_hdr(&test_ctx.mem).unwrap();
+        pkt.commit_hdr(&*test_ctx.map).unwrap();
     }
 
     #[test]
@@ -1135,10 +1149,11 @@ mod tests {
         create_context!(test_ctx, handler_ctx);
         let mut pkt = VsockPacket::from_rx_virtq_head(
             &mut handler_ctx.handler.queues[0]
-                .iter(&test_ctx.mem)
+                .iter(&*test_ctx.map)
                 .unwrap()
                 .next()
                 .unwrap(),
+            &handler_ctx.handler.mem,
             None,
         )
         .unwrap();
@@ -1146,7 +1161,7 @@ mod tests {
         let cap = pkt.buf_capacity().unwrap() as u32;
         pkt.set_len(cap + 1);
 
-        match pkt.commit_hdr(&test_ctx.mem) {
+        match pkt.commit_hdr(&*test_ctx.map) {
             Err(VsockError::InvalidPktLen(n)) => assert_eq!(n, cap + 1),
             other => panic!("expected InvalidPktLen, got {other:?}"),
         }

@@ -35,12 +35,14 @@ pub enum Error {
     MemmapTableSetup(#[source] vm_memory::GuestMemoryError),
     #[error("Error generating memory map table")]
     MemmapTableGeneration,
+    #[error("Unexpected layout of the first RAM region from {start:#x} to {end:#x}")]
+    MemmapFirstRegionLayout { start: u64, end: u64 },
     #[error("The hvm_start_info structure extends past the end of guest memory")]
     StartInfoPastRamEnd,
     #[error("Error writing hvm_start_info to guest memory")]
     StartInfoSetup(#[source] vm_memory::GuestMemoryError),
-    #[error("Failed to compute initramfs address")]
-    InitramfsAddress,
+    #[error("Initramfs of size {size:#x} does not fit into guest memory")]
+    InitramfsAddress { size: usize },
     #[error("Error writing module entry to guest memory")]
     ModlistSetup(#[source] vm_memory::GuestMemoryError),
     #[error("RSDP extends past the end of guest memory")]
@@ -67,7 +69,7 @@ pub enum CpuProfileConfig {
 
 #[derive(Debug, Error)]
 pub enum ParseCpuProfileError {
-    #[error("Invalid CPU profile: {0}")]
+    #[error("Invalid CPU profile {0}, expected host or path:<file>")]
     InvalidValue(String),
     #[cfg(not(target_arch = "x86_64"))]
     #[error("File CPU profiles are only supported on x86_64")]
@@ -247,6 +249,8 @@ impl DeviceInfoForFdt for MmioDeviceInfo {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::{CpuProfileConfig, ParseCpuProfileError};
 
     #[test]
@@ -278,16 +282,16 @@ mod tests {
             "internal:intel-skylake",
             "unknown:profile",
         ] {
-            assert!(matches!(
+            assert_matches!(
                 invalid.parse::<CpuProfileConfig>(),
                 Err(ParseCpuProfileError::InvalidValue(value)) if value == invalid
-            ));
+            );
         }
 
         #[cfg(not(target_arch = "x86_64"))]
-        assert!(matches!(
+        assert_matches!(
             "path:cpu_profile.json".parse::<CpuProfileConfig>(),
             Err(ParseCpuProfileError::UnsupportedArchitecture)
-        ));
+        );
     }
 }

@@ -3,29 +3,35 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use std::cmp;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+use std::{cmp, result, thread};
 
 #[cfg(target_arch = "aarch64")]
 use arch::aarch64::layout::{TPM_SIZE, TPM_START};
 #[cfg(target_arch = "x86_64")]
 use arch::x86_64::layout::{TPM_SIZE, TPM_START};
-use log::{debug, error};
+use log::{debug, error, warn};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tpm::TPM_CRB_BUFFER_MAX;
-use tpm::emulator::{self, BackendCmd, Emulator};
+use tpm::emulator::{self, Emulator, StateBlobs};
+use util::flatten_error_chain_to_string;
 use vm_device::BusDevice;
+use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("Emulator doesn't implement min required capabilities")]
-    CheckCaps(#[source] anyhow::Error),
     #[error("Failed to initialize tpm")]
     Init(#[source] emulator::Error),
+    #[error("Invalid TPM device state")]
+    InvalidState,
+    #[error("TPM command still running")]
+    CommandRunning,
 }
-type Result<T> = anyhow::Result<T, Error>;
+type Result<T> = result::Result<T, Error>;
 
 #[expect(dead_code)]
 #[derive(Copy, Clone)]
@@ -177,6 +183,9 @@ const TPM_CRB_ADDR_SIZE: usize = TPM_SIZE as usize;
 
 const TPM_CRB_R_MAX: usize = CRB_DATA_BUFFER as usize;
 
+const TPM_RESP_HDR_SIZE: usize = 10;
+const TPM_PAUSE_TIMEOUT: Duration = Duration::from_secs(10);
+
 // CRB Protocol details
 const CRB_INTF_TYPE_CRB_ACTIVE: u32 = 0b1;
 const CRB_INTF_VERSION_CRB: u32 = 0b1;
@@ -252,6 +261,11 @@ fn complete_request(regs: &mut [u32; TPM_CRB_R_MAX], success: bool) {
     }
 }
 
+fn response_size(response: &[u8]) -> Option<usize> {
+    let size = response.get(2..6)?.as_array()?;
+    Some(u32::from_be_bytes(*size) as usize)
+}
+
 fn data_buffer_range(offset: u32, len: usize, buffer_len: usize) -> Option<Range<usize>> {
     let end_offset = offset.checked_add(len as u32)?;
     let buffer_end = CRB_DATA_BUFFER.checked_add(buffer_len as u32)?;
@@ -264,26 +278,71 @@ fn data_buffer_range(offset: u32, len: usize, buffer_len: usize) -> Option<Range
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct TpmState {
+    regs: Vec<u32>,
+    data_buff: Vec<u8>,
+    data_buff_len: usize,
+    #[serde(default)]
+    backend: Option<StateBlobs>,
+}
+
 pub struct Tpm {
+    id: String,
     emulator: Emulator,
     regs: [u32; TPM_CRB_R_MAX],
     backend_buff_size: usize,
     data_buff: [u8; TPM_CRB_BUFFER_MAX],
     data_buff_len: usize,
+    /// While a command runs: how much of its response is in `data_buff`.
+    response_len: Option<usize>,
+    relock_storage: bool,
 }
 
 impl Tpm {
-    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn new(id: String, path: impl AsRef<Path>, state: Option<TpmState>) -> Result<Self> {
+        if let Some(state) = &state
+            && (state.regs.len() != TPM_CRB_R_MAX
+                || state.data_buff.len() != TPM_CRB_BUFFER_MAX
+                || state.data_buff_len > TPM_CRB_BUFFER_MAX
+                || state
+                    .backend
+                    .as_ref()
+                    .is_some_and(|b| b.permanent.data.is_empty() || b.volatile.data.is_empty()))
+        {
+            return Err(Error::InvalidState);
+        }
         let emulator = Emulator::new(path).map_err(Error::Init)?;
         let mut tpm = Tpm {
+            id,
             emulator,
             regs: [0; TPM_CRB_R_MAX],
             backend_buff_size: TPM_CRB_BUFFER_MAX,
             data_buff: [0; TPM_CRB_BUFFER_MAX],
             data_buff_len: 0,
+            response_len: None,
+            relock_storage: false,
         };
-        tpm.reset()?;
+        tpm.reset(state.as_ref().and_then(|s| s.backend.as_ref()))?;
+        if let Some(state) = state {
+            tpm.set_state(&state);
+        }
         Ok(tpm)
+    }
+
+    fn state(&self) -> TpmState {
+        TpmState {
+            regs: self.regs.to_vec(),
+            data_buff: self.data_buff.to_vec(),
+            data_buff_len: self.data_buff_len,
+            backend: None,
+        }
+    }
+
+    fn set_state(&mut self, state: &TpmState) {
+        self.regs.copy_from_slice(&state.regs);
+        self.data_buff.copy_from_slice(&state.data_buff);
+        self.data_buff_len = state.data_buff_len;
     }
 
     fn get_active_locality(&mut self) -> u32 {
@@ -304,7 +363,34 @@ impl Tpm {
         complete_request(&mut self.regs, success);
     }
 
-    fn reset(&mut self) -> Result<()> {
+    // The guest polls CTRL_START until the TPM clears it, so the response is
+    // collected on its register reads rather than by blocking the vCPU.
+    fn poll_response(&mut self) {
+        let Some(len) = self.response_len else {
+            return;
+        };
+        let len = match self.emulator.receive_response(&mut self.data_buff[len..]) {
+            Ok(n) => len + n,
+            Err(e) => {
+                error!(
+                    "Failed to receive TPM response: {}",
+                    flatten_error_chain_to_string(&e)
+                );
+                self.response_len = None;
+                self.request_completed(false);
+                return;
+            }
+        };
+        match response_size(&self.data_buff[..len]) {
+            Some(size) if len >= size.min(self.data_buff.len()) => {
+                self.response_len = None;
+                self.request_completed(size >= TPM_RESP_HDR_SIZE);
+            }
+            _ => self.response_len = Some(len),
+        }
+    }
+
+    fn reset(&mut self, backend: Option<&StateBlobs>) -> Result<()> {
         let cur_buff_size = self.emulator.get_buffer_size();
         self.regs = [0; TPM_CRB_R_MAX];
         set_reg_field(
@@ -375,7 +461,7 @@ impl Tpm {
 
         self.backend_buff_size = cmp::min(cur_buff_size, TPM_CRB_BUFFER_MAX);
 
-        if let Err(e) = self.emulator.startup_tpm(self.backend_buff_size) {
+        if let Err(e) = self.emulator.startup_tpm(self.backend_buff_size, backend) {
             return Err(Error::Init(e));
         }
         Ok(())
@@ -391,6 +477,7 @@ impl BusDevice for Tpm {
             // Read from Data Buffer
             data[..].clone_from_slice(&self.data_buff[range]);
         } else {
+            self.poll_response();
             offset &= 0xff;
             let reg_offset = offset & !0x3;
 
@@ -505,7 +592,10 @@ impl BusDevice for Tpm {
                         && (self.regs[CRB_CTRL_START as usize] & CRB_START_INVOKE != 0)
                         && let Err(e) = self.emulator.cancel_cmd()
                     {
-                        error!("Failed to run cancel command. Error: {e:?}");
+                        error!(
+                            "Failed to run cancel command: {}",
+                            flatten_error_chain_to_string(&e)
+                        );
                     }
                 }
                 CRB_CTRL_START => {
@@ -515,14 +605,17 @@ impl BusDevice for Tpm {
                     {
                         self.regs[CRB_CTRL_START as usize] |= CRB_START_INVOKE;
 
-                        let mut cmd = BackendCmd {
-                            buffer: &mut self.data_buff,
-                            input_len: cmp::min(self.data_buff_len, TPM_CRB_BUFFER_MAX),
-                        };
-
-                        let status = self.emulator.deliver_request(&mut cmd).is_ok();
-
-                        self.request_completed(status);
+                        let len = cmp::min(self.data_buff_len, TPM_CRB_BUFFER_MAX);
+                        match self.emulator.send_request(&self.data_buff[..len]) {
+                            Ok(()) => self.response_len = Some(0),
+                            Err(e) => {
+                                error!(
+                                    "Failed to send TPM command: {}",
+                                    flatten_error_chain_to_string(&e)
+                                );
+                                self.request_completed(false);
+                            }
+                        }
                     }
                 }
                 CRB_LOC_CTRL => {
@@ -576,9 +669,87 @@ impl BusDevice for Tpm {
     }
 }
 
+impl Pausable for Tpm {
+    fn pause(&mut self) -> result::Result<(), MigratableError> {
+        let deadline = Instant::now() + TPM_PAUSE_TIMEOUT;
+        self.poll_response();
+        while self.response_len.is_some() {
+            if Instant::now() >= deadline {
+                warn!("TPM command still running after {TPM_PAUSE_TIMEOUT:?}");
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+            self.poll_response();
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> result::Result<(), MigratableError> {
+        if self.relock_storage {
+            self.emulator
+                .lock_storage()
+                .map_err(|e| MigratableError::Resume(e.into()))?;
+            self.relock_storage = false;
+        }
+        Ok(())
+    }
+}
+
+impl Snapshottable for Tpm {
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
+        if self.response_len.is_some() {
+            return Err(MigratableError::Snapshot(Error::CommandRunning.into()));
+        }
+        let mut state = self.state();
+        self.relock_storage = true;
+        state.backend = self
+            .emulator
+            .get_state_blobs()
+            .map_err(|e| MigratableError::Snapshot(e.into()))?;
+        if state.backend.is_none() {
+            warn!("TPM backend cannot hand out its state, it is not part of the snapshot");
+        }
+        Snapshot::new_from_state(&state)
+    }
+}
+
+impl Transportable for Tpm {}
+impl Migratable for Tpm {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_state_without_backend() {
+        #[derive(Serialize)]
+        struct OldTpmState {
+            regs: Vec<u32>,
+            data_buff: Vec<u8>,
+            data_buff_len: usize,
+        }
+        let old = OldTpmState {
+            regs: vec![0; TPM_CRB_R_MAX],
+            data_buff: vec![0; TPM_CRB_BUFFER_MAX],
+            data_buff_len: 12,
+        };
+        let state: TpmState = Snapshot::new_from_state(&old).unwrap().to_state().unwrap();
+        assert!(state.backend.is_none());
+        assert_eq!(state.data_buff_len, 12);
+    }
+
+    #[test]
+    fn test_response_size() {
+        assert_eq!(response_size(&[0x80, 0x01, 0x00, 0x00]), None);
+        assert_eq!(
+            response_size(&[0x80, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00]),
+            Some(10)
+        );
+    }
 
     #[test]
     fn test_set_get_reg_field() {

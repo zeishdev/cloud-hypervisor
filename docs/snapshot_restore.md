@@ -99,13 +99,17 @@ after restore completes:
     --restore source_url=file:///home/foo/snapshot,resume=true
 ```
 
-At this point, the VM is fully restored and is identical to the VM which was
-snapshot earlier.
+On x86-64 and AArch64 KVM, `clock_restore_mode` sets the guest clock on the
+first resume after restore. The default, `advance`, adds the wall time from
+clock capture to that resume, including any time spent waiting for a manual
+`resume`. Use `clock_restore_mode=preserve` to skip that adjustment.
 
 The restored VM uses the console outputs from the snapshot. If an output is not
 available on the new host, the options `serial_file`, `serial_socket`,
-`serial_tcp`, `console_file`, `console_socket`, and `console_tcp` select a new
-one in the same mode:
+`serial_tcp`, `serial_tee`, `console_file`, `console_socket`, `console_tcp`,
+and `console_tee` select a new one in the same mode (for `tee`, both inner
+output modes must match the snapshot and only their paths or addresses can
+change):
 
 ```bash
 ./cloud-hypervisor \
@@ -138,6 +142,14 @@ the background. If you don't want prefaulting to happen, use
 `memory_restore_mode=ondemand_no_background_fetch_pages` instead. Only the pages
 that the guest, the VMM or vhost-user backends access are populated. Be aware
 that the VM will stay in a "restoring" state indefinitely.
+
+`num_ondemand_handlers` can be set to specify the number of handlers used for
+serving pagefaults. Maximum is 128 and it defaults to 1. Every thread serves
+pagefaults and, if prefaulting is enabled, prefaults while it has no pagefault
+to serve.
+
+`num_ondemand_handlers` is rejected unless `memory_restore_mode=ondemand` or
+`memory_restore_mode=ondemand_no_background_fetch_pages` is selected.
 
 If the page source fails during the restore, the guest memory that was not
 restored yet is poisoned so that the guest cannot use it.
@@ -214,6 +226,36 @@ Current constraints for `memory_restore_mode=copyonwrite`:
   is created. Every page becomes a private copy: the VM stays correct, but the
   page-cache sharing is lost for that VM and host memory use grows to the
   eager-copy level. The same applies to `ondemand` restores.
+
+### Delta snapshots
+
+A delta snapshot of a VM restored with `memory_restore_mode=copyonwrite` writes
+only the guest pages that changed since the restore. A VM restored from it
+keeps sharing page cache with the other VMs restored from the same memory file.
+
+```shell
+ch-remote --api-socket=/tmp/cloud-hypervisor.sock snapshot --mode delta file:///home/foo/snapshot
+```
+
+Through the API, set `"mode": "Delta"` in the `vm.snapshot` request.
+
+Before the restore, link the memory file that the VM was restored from into the
+snapshot directory as `memory-ranges`. A hard link or a symbolic link works:
+
+```shell
+ln /home/foo/template/memory-ranges /home/foo/snapshot/memory-ranges
+```
+
+Then restore the snapshot as usual.
+
+Constraints:
+
+- A delta snapshot fails if the VM was not restored with
+  `memory_restore_mode=copyonwrite`, or if its memory layout changed since the
+  restore.
+- Restore a delta snapshot with `memory_restore_mode=copyonwrite` or
+  `memory_restore_mode=copy`. The on-demand modes are rejected.
+- The linked memory file must not change while delta snapshots use it.
 
 ## Restore a VM with new external FDs
 
@@ -399,6 +441,11 @@ prefault on the receiving side:
 ./ch-remote --api-socket /tmp/cloud-hypervisor.sock \
     receive-migration receiver_url=unix:/tmp/restore.sock,background_fetch_pages=off &
 ```
+
+The daemon's `--connections` option, only valid together with `--ondemand`,
+selects the number of fault connections, from `1` through `128`, and defaults
+to `1`. CH opens as many UFFD handlers as connections, effectively increasing
+how many pagefaults can be happening at a given time.
 
 ### The daemon protocol
 

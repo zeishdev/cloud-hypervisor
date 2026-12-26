@@ -99,6 +99,14 @@ impl disk_file::SparseCapable for RawDisk {
     fn supports_sparse_operations(&self) -> bool {
         probe_sparse_support(&self.file)
     }
+
+    fn punch_hole_zeroes_data(&self) -> bool {
+        // On a regular file, punch_hole() creates a hole that reads back as zeroes.
+        // On a block device, punch_hole() issues BLKDISCARD, which can leave old data readable.
+        self.file
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+    }
 }
 
 impl disk_file::Resizable for RawDisk {
@@ -188,14 +196,7 @@ mod tests {
 
     fn assert_async_io_from_dyn(disk: &dyn AsyncDiskFile, expect_backend: RawBackend) {
         let io: Box<dyn AsyncIo> = disk.create_async_io(128).unwrap();
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "io_uring")] {
-                let expected_batch_requests = expect_backend == RawBackend::IoUring;
-            } else {
-                let _ = expect_backend;
-                let expected_batch_requests = false;
-            }
-        }
+        let expected_batch_requests = expect_backend != RawBackend::Sync;
         assert_eq!(io.batch_requests_enabled(), expected_batch_requests);
     }
 
@@ -223,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn aio_backend_disables_batch_requests() {
+    fn aio_backend_enables_batch_requests() {
         let file = make_raw_file();
         let disk = RawDisk::new(file, RawBackend::Aio, false);
         assert_aio_backend(&disk);

@@ -13,13 +13,12 @@ use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 use std::{cmp, io, result, thread};
 
-use anyhow::anyhow;
 use libc::EFD_NONBLOCK;
 use log::{error, info, warn};
+use pci::PciBarRegion;
 use seccompiler::SeccompAction;
 use virtio_bindings::virtio_config::VIRTIO_F_ACCESS_PLATFORM;
 use virtio_queue::Queue;
-use vm_memory::GuestMemoryAtomic;
 use vm_migration::{MigratableError, Pausable};
 use vm_virtio::{AccessPlatform, AccessType, VirtioDeviceType};
 use vmm_sys_util::eventfd::EventFd;
@@ -28,10 +27,11 @@ use crate::epoll_helper::EpollHelperError;
 use crate::seccomp_filters::Thread;
 use crate::thread_helper::spawn_virtio_thread;
 use crate::{
-    ActivateError, ActivateResult, Error, GuestMemory, GuestRegion, PauseCommon,
+    ActivateError, ActivateResult, Error, FeatureError, FeatureResult, GuestMemory, PauseCommon,
     VIRTIO_F_RING_INDIRECT_DESC,
 };
 
+#[derive(Debug)]
 pub enum VirtioInterruptType {
     Config,
     Queue(u16),
@@ -39,15 +39,9 @@ pub enum VirtioInterruptType {
 
 pub trait VirtioInterrupt: Send + Sync {
     fn trigger(&self, int_type: VirtioInterruptType) -> io::Result<()>;
-    fn notifier(&self, _int_type: VirtioInterruptType) -> Option<EventFd> {
-        None
+    fn notifier(&self, _int_type: VirtioInterruptType) -> io::Result<Option<EventFd>> {
+        Ok(None)
     }
-    fn set_notifier(
-        &self,
-        int_type: u32,
-        notifier: Option<EventFd>,
-        vm: &dyn hypervisor::Vm,
-    ) -> io::Result<()>;
 }
 
 #[derive(Clone)]
@@ -58,15 +52,16 @@ pub struct VirtioSharedMemory {
 
 #[derive(Clone)]
 pub struct VirtioSharedMemoryList {
-    pub mapping: Arc<Mutex<GuestRegion>>,
+    pub mapping: Arc<Mutex<PciBarRegion>>,
     pub region_list: Vec<VirtioSharedMemory>,
 }
 
 pub struct ActivationContext {
-    pub mem: GuestMemoryAtomic<GuestMemory>,
+    pub mem: GuestMemory,
     pub interrupt_cb: Arc<dyn VirtioInterrupt>,
     pub queues: Vec<(u16, Queue, EventFd)>,
     pub device_status: Arc<AtomicU8>,
+    pub restoring: bool,
 }
 
 /// Trait for virtio devices to be driven by a virtio transport.
@@ -83,18 +78,6 @@ pub trait VirtioDevice: Send {
     /// The maximum size of each queue that this device supports.
     fn queue_max_sizes(&self) -> &[u16];
 
-    /// Whether the device needs to register extra irqfds at runtime
-    /// from external sources.
-    /// The default is false.  If this is true, locking is required for
-    /// most operations involving interrupts (but not for sending)
-    /// interrupts from external irqfds).
-    ///
-    /// If the device claims to not need to register irqfds, but
-    /// attempts to do so, a panic will ensue.
-    fn interrupt_source_mutable(&self) -> bool {
-        false
-    }
-
     /// The set of feature bits that this device supports.
     fn features(&self) -> u64 {
         0
@@ -103,6 +86,14 @@ pub trait VirtioDevice: Send {
     /// Acknowledges that this set of features should be enabled.
     fn ack_features(&mut self, value: u64) {
         let _ = value;
+    }
+
+    /// Checks the acknowledged feature set before `FEATURES_OK` is accepted
+    /// by the transport (Virtio 1.x section 3.1.1).
+    ///
+    /// Returning `Err` instructs the transport to clear `FEATURES_OK`.
+    fn check_features(&self) -> FeatureResult {
+        Ok(())
     }
 
     fn config_size(&self) -> Option<u64> {
@@ -150,10 +141,6 @@ pub trait VirtioDevice: Send {
     /// after a shutdown() can lead to unpredictable results.
     fn shutdown(&mut self) {}
 
-    fn add_memory_region(&mut self, _region: &Arc<GuestRegion>) -> result::Result<(), Error> {
-        Ok(())
-    }
-
     /// Return the counters that this device exposes
     fn counters(&self) -> Option<HashMap<&'static str, Wrapping<u64>>> {
         None
@@ -187,6 +174,11 @@ pub trait VirtioDevice: Send {
     /// negotiated with the guest.
     fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
         None
+    }
+
+    /// Whether the device supports removal from its transport.
+    fn is_removable(&self) -> bool {
+        false
     }
 }
 
@@ -304,13 +296,18 @@ impl VirtioCommon {
         self.acked_features = v;
     }
 
-    pub(crate) fn check_access_platform(&self) -> ActivateResult {
+    pub fn check_features(&self) -> FeatureResult {
         let access_platform = 1u64 << VIRTIO_F_ACCESS_PLATFORM;
         if self.avail_features & access_platform != 0 && self.acked_features & access_platform == 0
         {
-            return Err(ActivateError::AccessPlatformNotAcknowledged);
+            return Err(FeatureError::AccessPlatformNotAcknowledged);
         }
         Ok(())
+    }
+
+    pub(crate) fn check_access_platform(&self) -> ActivateResult {
+        self.check_features()
+            .map_err(|_| ActivateError::AccessPlatformNotAcknowledged)
     }
 
     pub fn activate(
@@ -321,12 +318,10 @@ impl VirtioCommon {
         self.check_access_platform()?;
 
         if queues.len() < self.min_queues.into() {
-            error!(
-                "Number of enabled queues lower than min: {} vs {}",
-                queues.len(),
-                self.min_queues
-            );
-            return Err(ActivateError::BadActivate);
+            return Err(ActivateError::TooFewQueues {
+                min: self.min_queues,
+                actual: queues.len(),
+            });
         }
 
         self.queue_evts = queues
@@ -335,17 +330,11 @@ impl VirtioCommon {
                 queue_evt
                     .try_clone()
                     .map(|queue_evt| (*queue_index, queue_evt))
-                    .map_err(|e| {
-                        error!("Failed cloning queue EventFd: {e}");
-                        ActivateError::BadActivate
-                    })
+                    .map_err(ActivateError::CloneEventFd)
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let kill_evt = EventFd::new(EFD_NONBLOCK).map_err(|e| {
-            error!("failed creating kill EventFd: {e}");
-            ActivateError::BadActivate
-        })?;
+        let kill_evt = EventFd::new(EFD_NONBLOCK).map_err(ActivateError::CreateEventFd)?;
         // Create the worker collection up front so it owns the kill event;
         // handlers clone it via dup_eventfds() before any worker is spawned.
         self.workers = Some(WorkerThreads::new(kill_evt, Arc::clone(&self.pause_common)));
@@ -473,11 +462,10 @@ impl Pausable for VirtioCommon {
         // Signal each activated queue eventfd so workers process restored queues
         // that may already contain pending requests.
         for (_, queue_evt) in &self.queue_evts {
-            queue_evt.write(1).map_err(|e| {
-                MigratableError::Resume(anyhow!(
-                    "Could not notify restored virtio worker on resume: {e}"
-                ))
-            })?;
+            queue_evt
+                .write(1)
+                .map_err(Error::NotifyRestoredWorker)
+                .map_err(|e| MigratableError::Resume(e.into()))?;
         }
 
         // Also trigger interrupts into the guest to wake up the driver to avoid a "livelock"
@@ -492,6 +480,7 @@ impl Pausable for VirtioCommon {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, mpsc};
@@ -516,28 +505,11 @@ mod tests {
             }
             Ok(())
         }
-
-        fn set_notifier(
-            &self,
-            _: u32,
-            _: Option<EventFd>,
-            _: &dyn hypervisor::Vm,
-        ) -> io::Result<()> {
-            Ok(())
-        }
     }
 
     struct NoopInterrupt;
     impl VirtioInterrupt for NoopInterrupt {
         fn trigger(&self, _: VirtioInterruptType) -> io::Result<()> {
-            Ok(())
-        }
-        fn set_notifier(
-            &self,
-            _: u32,
-            _: Option<EventFd>,
-            _: &dyn hypervisor::Vm,
-        ) -> io::Result<()> {
             Ok(())
         }
     }
@@ -721,18 +693,18 @@ mod tests {
             if acknowledged {
                 common.ack_features(access_platform);
             }
+            let check = common.check_features();
             let result = common.activate(&[], Arc::new(NoopInterrupt));
 
             if should_activate {
+                assert_eq!(check, Ok(()));
                 assert!(
                     result.is_ok(),
                     "offered={offered}, acknowledged={acknowledged}"
                 );
             } else {
-                assert!(matches!(
-                    result,
-                    Err(ActivateError::AccessPlatformNotAcknowledged)
-                ));
+                assert_eq!(check, Err(FeatureError::AccessPlatformNotAcknowledged));
+                assert_matches!(result, Err(ActivateError::AccessPlatformNotAcknowledged));
                 assert!(common.workers.is_none());
             }
         }
@@ -851,10 +823,10 @@ mod tests {
         for (index, queue_evt) in device.queue_evts.iter().enumerate() {
             queue_evt.write(index as u64 + 1).unwrap();
         }
-        assert!(matches!(
+        assert_matches!(
             device.requests.recv_timeout(Duration::from_millis(20)),
             Err(mpsc::RecvTimeoutError::Timeout)
-        ));
+        );
 
         // A brief resume must not prevent the following pause from completing.
         device = device.resume_and_pause();

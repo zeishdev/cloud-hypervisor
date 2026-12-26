@@ -4,33 +4,33 @@
 //
 
 use std::any::Any;
-use std::collections::HashMap;
 #[cfg(feature = "sev_snp")]
 use std::num::NonZeroUsize;
 #[cfg(feature = "sev_snp")]
 use std::ptr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
+#[cfg(target_arch = "x86_64")]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io, result};
 
 #[cfg(target_arch = "x86_64")]
-use anyhow::Context;
-use anyhow::anyhow;
-#[cfg(target_arch = "x86_64")]
 use arc_swap::ArcSwap;
-#[cfg(feature = "sev_snp")]
-use log::error;
 #[cfg(feature = "sev_snp")]
 use log::info;
 use log::{debug, warn};
 use mshv_bindings::*;
 #[cfg(target_arch = "x86_64")]
 use mshv_ioctls::InterruptRequest;
-use mshv_ioctls::{Mshv, NoDatamatch, VcpuFd, VmFd, VmType, set_registers_64};
+use mshv_ioctls::{
+    IoEventAddress as MshvIoEventAddress, Mshv, NoDatamatch, VcpuFd, VmFd, VmType, set_registers_64,
+};
 use vfio_ioctls::VfioDeviceFd;
 use vm::DataMatch;
 #[cfg(feature = "sev_snp")]
 use vm_memory::bitmap::AtomicBitmap;
 
+#[cfg(feature = "sev_snp")]
+use crate::CvmConfig;
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::regs::{
     AARCH64_ARCH_TIMER_VIRT_IRQ, AARCH64_MIN_PPI_IRQ, AARCH64_PMU_IRQ,
@@ -55,8 +55,6 @@ pub mod x86_64;
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
 use std::os::unix::io::AsRawFd;
-#[cfg(target_arch = "aarch64")]
-use std::sync::Mutex;
 
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::VcpuMshvState;
@@ -67,6 +65,8 @@ use igvm_defs::{IGVM_VHS_SNP_ID_BLOCK, SnpPolicy};
 #[cfg(feature = "sev_snp")]
 use snp_constants::*;
 use vmm_sys_util::eventfd::EventFd;
+#[cfg(target_arch = "x86_64")]
+use vmm_sys_util::fam;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::*;
 #[cfg(target_arch = "x86_64")]
@@ -85,7 +85,7 @@ use crate::arch::aarch64::regs;
 #[cfg(target_arch = "x86_64")]
 use crate::arch::x86::{CpuIdEntry, FpuState, MsrEntry};
 #[cfg(target_arch = "x86_64")]
-use crate::{ClockData, ClockRestoreMode, ClockState};
+use crate::{ClockData, ClockRestoreMode, ClockState, SnapshotClockMode};
 use crate::{CpuState, IoEventAddress, IrqRoutingEntry, MpState};
 
 pub const PAGE_SHIFT: usize = 12;
@@ -227,9 +227,82 @@ impl From<crate::VcpuInit> for mshv_bindings::MshvVcpuInit {
     }
 }
 
-struct MshvDirtyLogSlot {
-    guest_pfn: u64,
-    memory_size: u64,
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("Failed to open /dev/mshv")]
+    OpenMshv(#[source] mshv_ioctls::MshvError),
+    #[cfg(target_arch = "aarch64")]
+    #[error("Unhandled reset intercept with reset type {0}")]
+    UnhandledResetType(hv_arm64_reset_type),
+    #[cfg(feature = "sev_snp")]
+    #[error("Unhandled GPA attribute intercept with {0} ranges, expected 1")]
+    UnexpectedGpaRangeCount(u32),
+    #[cfg(feature = "sev_snp")]
+    #[error("Failed to modify host access for a GPA attribute intercept")]
+    ModifyGpaHostAccess(#[source] mshv_ioctls::MshvError),
+    #[cfg(target_arch = "x86_64")]
+    #[error("Unhandled vCPU exit: unaccepted GPA {gpa:#x} found at GVA {gva:#x}")]
+    UnacceptedGpa { gpa: u64, gva: u64 },
+    #[cfg(feature = "sev_snp")]
+    #[error("Reading MSR {0:#x} returned no entries")]
+    MsrNotReturned(u32),
+    #[cfg(feature = "sev_snp")]
+    #[error(
+        "Guest requested termination via GHCB_MSR_TERM_REQ (ghcb_msr={ghcb_msr:#x}, reason_set={reason_set}, reason_val={reason_val})"
+    )]
+    GuestTerminationRequest {
+        ghcb_msr: u64,
+        reason_set: u64,
+        reason_val: u64,
+    },
+    #[error("Unhandled vCPU exit {0:#x}")]
+    UnhandledExit(hv_message_type),
+    #[cfg(target_arch = "x86_64")]
+    #[error("Failed to create CpuId")]
+    CreateCpuId(#[source] fam::Error),
+    #[cfg(target_arch = "aarch64")]
+    #[error("Failed to set GICD address {0:#x}")]
+    SetGicdAddress(u64, #[source] mshv_ioctls::MshvError),
+    #[cfg(target_arch = "aarch64")]
+    #[error("Failed to set GITS address {0:#x}")]
+    SetGitsAddress(u64, #[source] mshv_ioctls::MshvError),
+    #[error("Failed to set partition property {code:#x} to {value:#x}")]
+    SetPartitionProperty {
+        code: u32,
+        value: u64,
+        #[source]
+        source: mshv_ioctls::MshvError,
+    },
+    #[cfg(target_arch = "aarch64")]
+    #[error("Failed to set GIC LPI support")]
+    SetGicLpiSupport(#[source] mshv_ioctls::MshvError),
+    #[cfg(target_arch = "aarch64")]
+    #[error("Failed to set arch timer interrupt ID")]
+    SetArchTimerInterruptId(#[source] mshv_ioctls::MshvError),
+    #[cfg(target_arch = "aarch64")]
+    #[error("Failed to set PMU interrupt ID")]
+    SetPmuInterruptId(#[source] mshv_ioctls::MshvError),
+    #[cfg(target_arch = "x86_64")]
+    #[error("Unsupported I/O port access size {0}")]
+    UnsupportedIoPortAccessSize(usize),
+    #[cfg(target_arch = "x86_64")]
+    #[error("Unsupported I/O port access type {0}")]
+    UnsupportedIoPortAccessType(u32),
+    #[cfg(target_arch = "x86_64")]
+    #[error("REP prefix without string I/O is not supported")]
+    RepWithoutStringIo,
+    #[cfg(target_arch = "x86_64")]
+    #[error("GVA {gva:#x} translation failed with result code {result_code}")]
+    TranslateGva {
+        gva: u64,
+        result_code: hv_translate_gva_result_code,
+    },
+    #[cfg(target_arch = "x86_64")]
+    #[error("CPU id {cpu_id} does not match vCPU index {vp_index}")]
+    CpuIdMismatch { cpu_id: usize, vp_index: u8 },
+    #[cfg(target_arch = "aarch64")]
+    #[error("Failed to decode instruction using syndrome register")]
+    DecodeSyndrome,
 }
 
 /// Wrapper over mshv system ioctls.
@@ -241,8 +314,10 @@ impl MshvHypervisor {
     /// Create a hypervisor based on Mshv
     #[expect(clippy::new_ret_no_self)]
     pub fn new() -> hypervisor::Result<Arc<dyn hypervisor::Hypervisor>> {
-        let mshv_obj =
-            Mshv::new().map_err(|e| hypervisor::HypervisorError::HypervisorCreate(e.into()))?;
+        let mshv_obj = Mshv::new().map_err(|e| hypervisor::HypervisorError::HypervisorCreate {
+            backend: HypervisorType::Mshv,
+            source: Error::OpenMshv(e).into(),
+        })?;
         Ok(Arc::new(MshvHypervisor { mshv: mshv_obj }))
     }
     /// Check if the hypervisor is available
@@ -293,17 +368,11 @@ impl hypervisor::Hypervisor for MshvHypervisor {
             return Err(hypervisor::HypervisorError::NestedVirtualizationNotSupported);
         }
 
-        #[allow(unused_mut)]
-        #[allow(unused_assignments)]
-        let mut mshv_vm_type = VmType::Normal; // Create with default platform type
-        #[cfg(feature = "sev_snp")]
-        {
-            mshv_vm_type = if _config.sev_snp_enabled {
-                VmType::Snp
-            } else {
-                VmType::Normal
-            };
-        }
+        let mshv_vm_type = match _config.cvm {
+            None => VmType::Normal,
+            #[cfg(feature = "sev_snp")]
+            Some(CvmConfig::SevSnp { .. }) => VmType::Snp,
+        };
 
         let mut create_args = self.mshv.make_default_partition_create_arg(mshv_vm_type);
         let mut disable_proc_features = hv_partition_processor_features::default();
@@ -365,7 +434,7 @@ impl hypervisor::Hypervisor for MshvHypervisor {
             Ok(Arc::new(MshvVm {
                 fd: vm_fd,
                 msrs: ArcSwap::new(Vec::<MsrEntry>::new().into()),
-                dirty_log_slots: RwLock::new(HashMap::new()),
+                dirty_tracking_enabled: Mutex::new(false),
                 #[cfg(feature = "sev_snp")]
                 sev_snp_enabled: mshv_vm_type == VmType::Snp,
                 #[cfg(feature = "sev_snp")]
@@ -383,7 +452,7 @@ impl hypervisor::Hypervisor for MshvHypervisor {
         {
             Ok(Arc::new(MshvVm {
                 fd: vm_fd,
-                dirty_log_slots: RwLock::new(HashMap::new()),
+                dirty_tracking_enabled: Mutex::new(false),
             }))
         }
     }
@@ -434,7 +503,7 @@ impl hypervisor::Hypervisor for MshvHypervisor {
             Ok(ipa) => ipa.try_into().unwrap(),
             #[expect(clippy::panic, reason = "the host must report its IPA limit")]
             Err(e) => {
-                panic!("Failed to get host IPA limit: {e:?}");
+                panic!("Failed to get host IPA limit: {e}");
             }
         }
     }
@@ -599,10 +668,9 @@ impl cpu::Vcpu for MshvVcpu {
                         hv_arm64_reset_type_HV_ARM64_RESET_TYPE_POWER_OFF => {
                             Ok(cpu::VmExit::Shutdown)
                         }
-                        _ => Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                            "Unhandled VCPU exit (RESET_INTERCEPT): reset type: {:?}",
-                            reset_msg.reset_type
-                        ))),
+                        reset_type => Err(cpu::HypervisorCpuError::RunVcpu(
+                            Error::UnhandledResetType(reset_type).into(),
+                        )),
                     }
                 }
                 hv_message_type_HVMSG_UNRECOVERABLE_EXCEPTION => {
@@ -713,9 +781,9 @@ impl cpu::Vcpu for MshvVcpu {
                     let num_ranges = info.__bindgen_anon_1.range_count();
                     assert!(num_ranges >= 1);
                     if num_ranges > 1 {
-                        return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                            "Unhandled VCPU exit(GPA_ATTRIBUTE_INTERCEPT): Expected num_ranges to be 1 but found num_ranges {num_ranges:?}"
-                        )));
+                        return Err(cpu::HypervisorCpuError::RunVcpu(
+                            Error::UnexpectedGpaRangeCount(num_ranges).into(),
+                        ));
                     }
 
                     // TODO: we could also deny the request with HvCallCompleteIntercept
@@ -758,9 +826,8 @@ impl cpu::Vcpu for MshvVcpu {
 
                     self.vm_fd
                         .modify_gpa_host_access(&gpa_list[0])
-                        .map_err(|e| cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                            "Unhandled VCPU exit: attribute intercept - couldn't modify host access {e}"
-                        )))?;
+                        .map_err(Error::ModifyGpaHostAccess)
+                        .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()))?;
                     // Guest is revoking the shared access, so we need to update the bitmap
                     self.host_access_pages.rcu(|_bitmap| {
                         let bm = self.host_access_pages.load().as_ref().clone();
@@ -775,9 +842,9 @@ impl cpu::Vcpu for MshvVcpu {
                     let gva = info.guest_virtual_address;
                     let gpa = info.guest_physical_address;
 
-                    Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                        "Unhandled VCPU exit: Unaccepted GPA({gpa:x}) found at GVA({gva:x})",
-                    )))
+                    Err(cpu::HypervisorCpuError::RunVcpu(
+                        Error::UnacceptedGpa { gpa, gva }.into(),
+                    ))
                 }
                 #[cfg(target_arch = "x86_64")]
                 hv_message_type_HVMSG_X64_CPUID_INTERCEPT => {
@@ -1227,9 +1294,9 @@ impl cpu::Vcpu for MshvVcpu {
                                         })?;
                                         let msr_slice = msr_entries.as_slice();
                                         if msr_slice.is_empty() {
-                                            return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                                                "get_msrs returned no entries for index 0x{msr_index:x}"
-                                            )));
+                                            return Err(cpu::HypervisorCpuError::RunVcpu(
+                                                Error::MsrNotReturned(msr_index).into(),
+                                            ));
                                         }
                                         let msr_val = msr_slice[0].data;
                                         debug!(
@@ -1251,15 +1318,14 @@ impl cpu::Vcpu for MshvVcpu {
                             let ghcb_msr_val = { info.ghcb_msr };
                             let reason_set = (ghcb_msr_val >> 12) & 0xf;
                             let reason_val = (ghcb_msr_val >> 16) & 0xff;
-                            error!(
-                                "GHCB_MSR_TERM_REQ: Guest terminated! \
-                                 ghcb_msr=0x{ghcb_msr_val:x}, \
-                                 reason_set={reason_set}, reason_val={reason_val}"
-                            );
-                            return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                                "Guest requested termination via GHCB_MSR_TERM_REQ \
-                                 (reason_set={reason_set}, reason_val={reason_val})"
-                            )));
+                            return Err(cpu::HypervisorCpuError::RunVcpu(
+                                Error::GuestTerminationRequest {
+                                    ghcb_msr: ghcb_msr_val,
+                                    reason_set,
+                                    reason_val,
+                                }
+                                .into(),
+                            ));
                         }
                         #[expect(clippy::panic, reason = "unsupported GHCB request")]
                         _ => panic!("Unsupported VMGEXIT operation: {ghcb_op:0x}"),
@@ -1267,16 +1333,14 @@ impl cpu::Vcpu for MshvVcpu {
 
                     Ok(cpu::VmExit::Ignore)
                 }
-                exit => Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                    "Unhandled VCPU exit {exit:?}"
-                ))),
+                exit => Err(cpu::HypervisorCpuError::RunVcpu(
+                    Error::UnhandledExit(exit).into(),
+                )),
             },
 
             Err(e) => match e.errno() {
                 libc::EAGAIN | libc::EINTR => Ok(cpu::VmExit::Ignore),
-                _ => Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                    "VCPU error {e:?}"
-                ))),
+                _ => Err(cpu::HypervisorCpuError::RunVcpu(e.into())),
             },
         }
     }
@@ -1386,8 +1450,8 @@ impl cpu::Vcpu for MshvVcpu {
     fn set_cpuid2(&self, cpuid: &[CpuIdEntry]) -> cpu::Result<()> {
         let cpuid: Vec<mshv_bindings::hv_cpuid_entry> = cpuid.iter().map(|e| (*e).into()).collect();
         let mshv_cpuid = <CpuId>::from_entries(&cpuid)
-            .context("failed to create CpuId")
-            .map_err(cpu::HypervisorCpuError::SetCpuid)?;
+            .map_err(Error::CreateCpuId)
+            .map_err(|e| cpu::HypervisorCpuError::SetCpuid(e.into()))?;
 
         self.fd
             .register_intercept_result_cpuid(&mshv_cpuid)
@@ -1752,11 +1816,18 @@ pub struct MshvVm {
     fd: Arc<VmFd>,
     #[cfg(target_arch = "x86_64")]
     msrs: ArcSwap<Vec<MsrEntry>>,
-    dirty_log_slots: RwLock<HashMap<u64, MshvDirtyLogSlot>>,
+    dirty_tracking_enabled: Mutex<bool>,
     #[cfg(feature = "sev_snp")]
     sev_snp_enabled: bool,
     #[cfg(feature = "sev_snp")]
     host_access_pages: ArcSwap<AtomicBitmap>,
+}
+
+fn device_type_name(device_type: u32) -> &'static str {
+    match device_type {
+        MSHV_DEV_TYPE_VFIO => "VFIO",
+        _ => "unknown",
+    }
 }
 
 impl MshvVm {
@@ -1764,20 +1835,26 @@ impl MshvVm {
     ///
     /// See the documentation for `MSHV_CREATE_DEVICE`.
     fn create_device(&self, device: &mut CreateDevice) -> vm::Result<VfioDeviceFd> {
-        let device_fd = self
-            .fd
-            .create_device(device)
-            .map_err(|e| vm::HypervisorVmError::CreateDevice(e.into()))?;
+        let device_fd =
+            self.fd
+                .create_device(device)
+                .map_err(|e| vm::HypervisorVmError::CreateDevice {
+                    name: device_type_name(device.type_),
+                    device_type: device.type_,
+                    source: e.into(),
+                })?;
         Ok(VfioDeviceFd::new_from_mshv(device_fd))
     }
 
     /// Sets a partition property.
     ///
     /// This allows runtime configuration of partition properties.
-    pub fn set_partition_property(&self, code: u32, value: u64) -> anyhow::Result<()> {
-        self.fd
-            .set_partition_property(code, value)
-            .map_err(|e| anyhow!("Failed to set partition property: {e:?}"))
+    pub fn set_partition_property(
+        &self,
+        code: u32,
+        value: u64,
+    ) -> result::Result<(), mshv_ioctls::MshvError> {
+        self.fd.set_partition_property(code, value)
     }
 }
 
@@ -1817,7 +1894,10 @@ impl vm::Vm for MshvVm {
 
         self.fd
             .register_irqfd(fd, gsi)
-            .map_err(|e| vm::HypervisorVmError::RegisterIrqFd(e.into()))?;
+            .map_err(|e| vm::HypervisorVmError::RegisterIrqFd {
+                gsi,
+                source: e.into(),
+            })?;
 
         Ok(())
     }
@@ -1828,7 +1908,10 @@ impl vm::Vm for MshvVm {
 
         self.fd
             .unregister_irqfd(fd, gsi)
-            .map_err(|e| vm::HypervisorVmError::UnregisterIrqFd(e.into()))?;
+            .map_err(|e| vm::HypervisorVmError::UnregisterIrqFd {
+                gsi,
+                source: e.into(),
+            })?;
 
         Ok(())
     }
@@ -1844,7 +1927,10 @@ impl vm::Vm for MshvVm {
         let vcpu_fd = self
             .fd
             .create_vcpu(id)
-            .map_err(|e| vm::HypervisorVmError::CreateVcpu(e.into()))?;
+            .map_err(|e| vm::HypervisorVmError::CreateVcpu {
+                id: id.into(),
+                source: e.into(),
+            })?;
 
         /* Map the GHCB page to the VMM(root) address space
          * The map is available after the vcpu creation. This address is mapped
@@ -1867,7 +1953,10 @@ impl vm::Vm for MshvVm {
             if ptr::eq(addr, libc::MAP_FAILED) {
                 // No point of continuing, without this mmap VMGEXIT will fail anyway
                 // Return error
-                return Err(vm::HypervisorVmError::MmapToRoot);
+                return Err(vm::HypervisorVmError::MmapToRoot {
+                    id: id.into(),
+                    source: io::Error::last_os_error(),
+                });
             }
             Some(Ghcb(addr.cast()))
         } else {
@@ -1906,7 +1995,6 @@ impl vm::Vm for MshvVm {
             return Ok(());
         }
 
-        let addr = &mshv_ioctls::IoEventAddress::from(*addr);
         debug!(
             "register_ioevent fd {} addr {:x?} datamatch {:?}",
             fd.as_raw_fd(),
@@ -1917,17 +2005,26 @@ impl vm::Vm for MshvVm {
             match dm {
                 vm::DataMatch::DataMatch32(mshv_dm32) => self
                     .fd
-                    .register_ioevent(fd, addr, mshv_dm32)
-                    .map_err(|e| vm::HypervisorVmError::RegisterIoEvent(e.into())),
+                    .register_ioevent(fd, &MshvIoEventAddress::from(*addr), mshv_dm32)
+                    .map_err(|e| vm::HypervisorVmError::RegisterIoEvent {
+                        addr: *addr,
+                        source: e.into(),
+                    }),
                 vm::DataMatch::DataMatch64(mshv_dm64) => self
                     .fd
-                    .register_ioevent(fd, addr, mshv_dm64)
-                    .map_err(|e| vm::HypervisorVmError::RegisterIoEvent(e.into())),
+                    .register_ioevent(fd, &MshvIoEventAddress::from(*addr), mshv_dm64)
+                    .map_err(|e| vm::HypervisorVmError::RegisterIoEvent {
+                        addr: *addr,
+                        source: e.into(),
+                    }),
             }
         } else {
             self.fd
-                .register_ioevent(fd, addr, NoDatamatch)
-                .map_err(|e| vm::HypervisorVmError::RegisterIoEvent(e.into()))
+                .register_ioevent(fd, &MshvIoEventAddress::from(*addr), NoDatamatch)
+                .map_err(|e| vm::HypervisorVmError::RegisterIoEvent {
+                    addr: *addr,
+                    source: e.into(),
+                })
         }
     }
 
@@ -1938,12 +2035,14 @@ impl vm::Vm for MshvVm {
             return Ok(());
         }
 
-        let addr = &mshv_ioctls::IoEventAddress::from(*addr);
         debug!("unregister_ioevent fd {} addr {:x?}", fd.as_raw_fd(), addr);
 
         self.fd
-            .unregister_ioevent(fd, addr, NoDatamatch)
-            .map_err(|e| vm::HypervisorVmError::UnregisterIoEvent(e.into()))
+            .unregister_ioevent(fd, &MshvIoEventAddress::from(*addr), NoDatamatch)
+            .map_err(|e| vm::HypervisorVmError::UnregisterIoEvent {
+                addr: *addr,
+                source: e.into(),
+            })
     }
 
     /// Creates a guest physical memory region.
@@ -1958,7 +2057,7 @@ impl vm::Vm for MshvVm {
     /// at least.
     unsafe fn create_user_memory_region(
         &self,
-        _slot: u32,
+        slot: u32,
         guest_phys_addr: u64,
         memory_size: usize,
         userspace_addr: *mut u8,
@@ -1978,21 +2077,14 @@ impl vm::Vm for MshvVm {
             userspace_addr: (userspace_addr as usize).try_into().unwrap(),
             ..Default::default()
         };
-        self.fd
-            .map_user_memory(user_memory_region)
-            .map_err(|e| vm::HypervisorVmError::CreateUserMemory(e.into()))?;
-        // No matter read only or not we keep track the slots.
-        // For readonly hypervisor can enable the dirty bits,
-        // but a VM exit happens before setting the dirty bits
-        self.dirty_log_slots.write().unwrap().insert(
-            user_memory_region.guest_pfn,
-            MshvDirtyLogSlot {
-                guest_pfn: user_memory_region.guest_pfn,
-                memory_size: user_memory_region.size,
-            },
-        );
-
-        Ok(())
+        self.fd.map_user_memory(user_memory_region).map_err(|e| {
+            vm::HypervisorVmError::CreateUserMemory {
+                slot,
+                guest_phys_addr,
+                size: memory_size as u64,
+                source: e.into(),
+            }
+        })
     }
 
     /// Removes a guest physical memory region.
@@ -2003,7 +2095,7 @@ impl vm::Vm for MshvVm {
     /// and `add_user_memory_region()` must have been successfully called.
     unsafe fn remove_user_memory_region(
         &self,
-        _slot: u32,
+        slot: u32,
         guest_phys_addr: u64,
         memory_size: usize,
         userspace_addr: *mut u8,
@@ -2021,16 +2113,14 @@ impl vm::Vm for MshvVm {
             userspace_addr: (userspace_addr as usize).try_into().unwrap(),
             ..Default::default()
         };
-        self.fd
-            .unmap_user_memory(user_memory_region)
-            .map_err(|e| vm::HypervisorVmError::RemoveUserMemory(e.into()))?;
-        // Remove the corresponding entry from "self.dirty_log_slots" if needed
-        self.dirty_log_slots
-            .write()
-            .unwrap()
-            .remove(&user_memory_region.guest_pfn);
-
-        Ok(())
+        self.fd.unmap_user_memory(user_memory_region).map_err(|e| {
+            vm::HypervisorVmError::RemoveUserMemory {
+                slot,
+                guest_phys_addr,
+                size: memory_size as u64,
+                source: e.into(),
+            }
+        })
     }
 
     fn create_passthrough_device(&self) -> vm::Result<VfioDeviceFd> {
@@ -2100,32 +2190,44 @@ impl vm::Vm for MshvVm {
             .map_err(|e| vm::HypervisorVmError::SetGsiRouting(e.into()))
     }
 
-    /// Start logging dirty pages
-    fn start_dirty_log(&self) -> vm::Result<()> {
-        self.fd
-            .enable_dirty_page_tracking()
-            .map_err(|e| vm::HypervisorVmError::StartDirtyLog(e.into()))
+    unsafe fn start_dirty_log_region(
+        &self,
+        slot: u32,
+        base_gpa: u64,
+        memory_size: u64,
+        _userspace_addr: *mut u8,
+    ) -> vm::Result<()> {
+        {
+            let mut enabled = self.dirty_tracking_enabled.lock().unwrap();
+            if !*enabled {
+                self.fd
+                    .enable_dirty_page_tracking()
+                    .map_err(|e| vm::HypervisorVmError::StartDirtyLog(e.into()))?;
+                *enabled = true;
+            }
+        }
+        self.get_dirty_log(slot, base_gpa, memory_size).map(|_| ())
     }
 
-    /// Stop logging dirty pages
-    fn stop_dirty_log(&self) -> vm::Result<()> {
-        let dirty_log_slots = self.dirty_log_slots.read().unwrap();
-        // Before disabling the dirty page tracking we need
-        // to set the dirty bits in the Hypervisor
-        // This is a requirement from Microsoft Hypervisor
-        for s in dirty_log_slots.values() {
-            self.fd
-                .get_dirty_log(
-                    s.guest_pfn,
-                    s.memory_size as usize,
-                    MSHV_GPAP_ACCESS_OP_SET as u8,
-                )
-                .map_err(|e| vm::HypervisorVmError::StartDirtyLog(e.into()))?;
+    unsafe fn stop_dirty_log_region(
+        &self,
+        _slot: u32,
+        base_gpa: u64,
+        memory_size: u64,
+        _userspace_addr: *mut u8,
+    ) -> vm::Result<()> {
+        // Migration cleanup may run before tracking has been enabled.
+        if !*self.dirty_tracking_enabled.lock().unwrap() {
+            return Ok(());
         }
         self.fd
-            .disable_dirty_page_tracking()
-            .map_err(|e| vm::HypervisorVmError::StartDirtyLog(e.into()))?;
-        Ok(())
+            .get_dirty_log(
+                base_gpa >> PAGE_SHIFT,
+                memory_size as usize,
+                MSHV_GPAP_ACCESS_OP_SET as u8,
+            )
+            .map(|_| ())
+            .map_err(|e| vm::HypervisorVmError::StopDirtyLog(e.into()))
     }
 
     /// Get dirty pages bitmap (one bit per page)
@@ -2146,7 +2248,11 @@ impl vm::Vm for MshvVm {
             .fd
             .get_partition_property(hv_partition_property_code_HV_PARTITION_PROPERTY_REFERENCE_TIME)
             .map_err(|e| vm::HypervisorVmError::GetClock(e.into()))?;
-        Ok(MshvClockData { ref_time: val }.into())
+        Ok(MshvClockData {
+            ref_time: val,
+            host_realtime_ns: 0,
+        }
+        .into())
     }
 
     /// Set guest clock.
@@ -2170,15 +2276,24 @@ impl vm::Vm for MshvVm {
         }))
     }
 
-    /// Restore the partition reference time before the vCPUs resume.
+    /// Restore the partition reference time before the vCPUs resume. Snapshot
+    /// restore in `Advance` mode adds the host wall time elapsed since capture.
     #[cfg(target_arch = "x86_64")]
     fn restore_clock(
         &self,
         _vcpus: &[&dyn cpu::Vcpu],
         state: &ClockState,
-        _mode: ClockRestoreMode,
+        mode: ClockRestoreMode,
     ) -> vm::Result<()> {
-        self.set_clock(&state.data)
+        let mut data = MshvClockData::from(state.data);
+        if mode == ClockRestoreMode::SnapshotRestore(SnapshotClockMode::Advance) {
+            let now_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| vm::HypervisorVmError::SetClock(e.into()))?
+                .as_nanos() as u64;
+            data = data.advanced_to(now_ns);
+        }
+        self.set_clock(&data.into())
     }
 
     /// Downcast to the underlying MshvVm type
@@ -2282,7 +2397,7 @@ impl vm::Vm for MshvVm {
     #[cfg(target_arch = "aarch64")]
     fn create_vgic(&self, config: &VgicConfig) -> vm::Result<Arc<Mutex<dyn Vgic>>> {
         let gic_device = MshvGicV2M::new(self, config)
-            .map_err(|e| vm::HypervisorVmError::CreateVgic(anyhow!("Vgic error {e:?}")))?;
+            .map_err(|e| vm::HypervisorVmError::CreateVgic(e.into()))?;
 
         // Register GICD address with the hypervisor
         self.fd
@@ -2290,9 +2405,8 @@ impl vm::Vm for MshvVm {
                 hv_partition_property_code_HV_PARTITION_PROPERTY_GICD_BASE_ADDRESS,
                 gic_device.dist_addr,
             )
-            .map_err(|e| {
-                vm::HypervisorVmError::CreateVgic(anyhow!("Failed to set GICD address: {e}"))
-            })?;
+            .map_err(|e| Error::SetGicdAddress(gic_device.dist_addr, e))
+            .map_err(|e| vm::HypervisorVmError::CreateVgic(e.into()))?;
 
         // Register GITS address with the hypervisor
         self.fd
@@ -2301,9 +2415,8 @@ impl vm::Vm for MshvVm {
                 hv_partition_property_code_HV_PARTITION_PROPERTY_GITS_TRANSLATER_BASE_ADDRESS,
                 gic_device.gits_addr,
             )
-            .map_err(|e| {
-                vm::HypervisorVmError::CreateVgic(anyhow!("Failed to set GITS address: {e}"))
-            })?;
+            .map_err(|e| Error::SetGitsAddress(gic_device.gits_addr, e))
+            .map_err(|e| vm::HypervisorVmError::CreateVgic(e.into()))?;
 
         Ok(Arc::new(Mutex::new(gic_device)))
     }
@@ -2321,11 +2434,12 @@ impl vm::Vm for MshvVm {
                 hv_partition_property_code_HV_PARTITION_PROPERTY_TIME_FREEZE,
                 1u64,
             )
-            .map_err(|e| {
-                vm::HypervisorVmError::SetVmProperty(anyhow!(
-                    "Failed to set partition property: {e}"
-                ))
+            .map_err(|source| Error::SetPartitionProperty {
+                code: hv_partition_property_code_HV_PARTITION_PROPERTY_TIME_FREEZE,
+                value: 1,
+                source,
             })
+            .map_err(|e| vm::HypervisorVmError::SetVmProperty(e.into()))
     }
 
     /// Resume the VM
@@ -2336,11 +2450,12 @@ impl vm::Vm for MshvVm {
                 hv_partition_property_code_HV_PARTITION_PROPERTY_TIME_FREEZE,
                 0u64,
             )
-            .map_err(|e| {
-                vm::HypervisorVmError::SetVmProperty(anyhow!(
-                    "Failed to set partition property: {e}"
-                ))
+            .map_err(|source| Error::SetPartitionProperty {
+                code: hv_partition_property_code_HV_PARTITION_PROPERTY_TIME_FREEZE,
+                value: 0,
+                source,
             })
+            .map_err(|e| vm::HypervisorVmError::SetVmProperty(e.into()))
     }
 
     #[cfg(feature = "sev_snp")]
@@ -2356,7 +2471,7 @@ impl vm::Vm for MshvVm {
         let end_gpfn: u64 = (gpa + size as u64 - 1) >> PAGE_SHIFT;
 
         // Enlarge the bitmap if the PFN is greater than the bitmap length
-        if end_gpfn >= self.host_access_pages.load().as_ref().len() as u64 {
+        if end_gpfn >= self.host_access_pages.load().len() as u64 {
             self.host_access_pages.rcu(|bitmap| {
                 let mut bm = bitmap.as_ref().clone();
                 bm.enlarge(ONE_GB);
@@ -2365,13 +2480,7 @@ impl vm::Vm for MshvVm {
         }
 
         let gpas: Vec<u64> = (start_gpfn..=end_gpfn)
-            .filter(|x| {
-                !self
-                    .host_access_pages
-                    .load()
-                    .as_ref()
-                    .is_bit_set(*x as usize)
-            })
+            .filter(|x| !self.host_access_pages.load().is_bit_set(*x as usize))
             .map(|x| x << PAGE_SHIFT)
             .collect();
 
@@ -2417,33 +2526,22 @@ impl vm::Vm for MshvVm {
                     hv_partition_property_code_HV_PARTITION_PROPERTY_GIC_LPI_INT_ID_BITS,
                     0,
                 )
-                .map_err(|e| {
-                    vm::HypervisorVmError::InitializeVm(anyhow!(
-                        "Failed to set GIC LPI support: {e}",
-                    ))
-                })?;
+                .map_err(Error::SetGicLpiSupport)
+                .map_err(|e| vm::HypervisorVmError::InitializeVm(e.into()))?;
 
             self.fd
                 .set_partition_property(
                     hv_partition_property_code_HV_PARTITION_PROPERTY_GIC_PPI_OVERFLOW_INTERRUPT_FROM_CNTV,
                     (AARCH64_ARCH_TIMER_VIRT_IRQ + AARCH64_MIN_PPI_IRQ) as u64,
                 )
-                .map_err(|e| {
-                    vm::HypervisorVmError::InitializeVm(anyhow!(
-                        "Failed to set arch timer interrupt ID: {e}",
-                    ))
-                })?;
+                .map_err(Error::SetArchTimerInterruptId).map_err(|e| vm::HypervisorVmError::InitializeVm(e.into()))?;
 
             self.fd
                 .set_partition_property(
                     hv_partition_property_code_HV_PARTITION_PROPERTY_GIC_PPI_PERFORMANCE_MONITORS_INTERRUPT,
                     AARCH64_PMU_IRQ as u64,
                 )
-                .map_err(|e| {
-                    vm::HypervisorVmError::InitializeVm(anyhow!(
-                        "Failed to set PMU interrupt ID: {e}",
-                    ))
-                })?;
+                .map_err(Error::SetPmuInterruptId).map_err(|e| vm::HypervisorVmError::InitializeVm(e.into()))?;
         }
 
         self.fd

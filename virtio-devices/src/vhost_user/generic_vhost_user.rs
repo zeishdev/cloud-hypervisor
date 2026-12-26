@@ -21,7 +21,7 @@ use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
 use crate::vhost_user::{PostcopyHandler, VhostUserCommon, VhostUserState};
 use crate::{
-    ActivateResult, GuestRegion, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon, VirtioDevice,
+    ActivateResult, FeatureResult, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon, VirtioDevice,
     VirtioInterrupt, VirtioInterruptType, VirtioSharedMemoryList,
 };
 
@@ -36,7 +36,7 @@ impl VhostUserFrontendReqHandler for BackendReqHandler {
         self.interrupt_cb
             .trigger(VirtioInterruptType::Config)
             .map_err(|e| {
-                error!("Failed to signal config change: {e:?}");
+                error!("Failed to signal config change: {e}");
                 io::Error::other(e)
             })?;
         Ok(0)
@@ -75,9 +75,7 @@ impl GenericVhostUser {
 
         // Connect to the vhost-user socket.
         let mut vu =
-            VhostUserHandle::connect_vhost_user(false, path, num_queues, false, &exit_evt, |_| {
-                Ok(())
-            })?;
+            VhostUserHandle::connect(false, path, num_queues, false, &exit_evt, |_| Ok(()))?;
 
         let (
             avail_features,
@@ -88,10 +86,7 @@ impl GenericVhostUser {
             vring_bases,
         ) = if let Some(state) = state {
             info!("Restoring generic vhost-user {id}");
-            vu.set_protocol_features_vhost_user(
-                state.acked_protocol_features,
-                postcopy_handler.is_some(),
-            )?;
+            vu.set_protocol_features(state.acked_protocol_features, postcopy_handler.is_some())?;
 
             vu.restore_state(&state)?;
 
@@ -115,7 +110,7 @@ impl GenericVhostUser {
 
             let avail_features = super::DEFAULT_VIRTIO_FEATURES;
 
-            let (acked_features, acked_protocol_features) = vu.negotiate_features_vhost_user(
+            let (acked_features, acked_protocol_features) = vu.negotiate_features(
                 avail_features,
                 avail_protocol_features,
                 postcopy_handler.is_some(),
@@ -131,11 +126,10 @@ impl GenericVhostUser {
                 };
 
             if num_queues as u64 > backend_num_queues {
-                error!(
-                    "generic vhost-user requested too many queues ({num_queues}) \
-since the backend only supports {backend_num_queues}\n",
-                );
-                return Err(Error::BadQueueNum);
+                return Err(Error::TooManyQueues {
+                    requested: num_queues,
+                    supported: backend_num_queues,
+                });
             }
 
             let mut avail_features = acked_features;
@@ -226,6 +220,10 @@ impl VirtioDevice for GenericVhostUser {
         self.vu_common.virtio_common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.vu_common.virtio_common.check_features()
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         if (VhostUserProtocolFeatures::CONFIG.bits() & self.vu_common.acked_protocol_features) == 0
         {
@@ -274,7 +272,7 @@ impl VirtioDevice for GenericVhostUser {
         };
         if let Err(e) = vu.lock().unwrap().socket_handle().set_config(
             offset.try_into().unwrap(),
-            VhostUserConfigFlags::WRITABLE,
+            VhostUserConfigFlags::empty(),
             data,
         ) {
             error!("Failed setting generic vhost-user configuration: {e}");
@@ -287,6 +285,7 @@ impl VirtioDevice for GenericVhostUser {
             interrupt_cb,
             queues,
             device_status,
+            restoring,
         } = context;
         self.vu_common
             .virtio_common
@@ -329,6 +328,7 @@ impl VirtioDevice for GenericVhostUser {
             backend_req_handler,
             kill_evt,
             pause_evt,
+            restoring,
         )?;
 
         self.vu_common.spawn_worker(
@@ -369,15 +369,14 @@ impl VirtioDevice for GenericVhostUser {
         }
     }
 
-    fn add_memory_region(&mut self, region: &Arc<GuestRegion>) -> result::Result<(), crate::Error> {
-        self.vu_common.add_memory_region(region)
+    fn is_removable(&self) -> bool {
+        true
     }
 }
 
 impl Pausable for GenericVhostUser {
     fn pause(&mut self) -> result::Result<(), MigratableError> {
-        self.vu_common.pause()?;
-        self.vu_common.virtio_common.pause()
+        self.vu_common.pause()
     }
 
     fn resume(&mut self) -> result::Result<(), MigratableError> {

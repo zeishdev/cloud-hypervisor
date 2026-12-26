@@ -1793,7 +1793,7 @@ fn date() -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum CliVmType {
     /// Non-confidential VM
     Regular,
@@ -1886,7 +1886,7 @@ fn main() {
     #[cfg(target_arch = "aarch64")]
     {
         if overrides.vm_type == GuestVmType::Confidential {
-            eprintln!("Confidential VM is currently not supported on Arm64");
+            eprintln!("FATAL: Confidential VM is currently not supported on Arm64");
             process::exit(1);
         }
     }
@@ -1908,13 +1908,13 @@ fn main() {
             }
             Err(e) => {
                 if cmd_arguments.continue_on_failure {
-                    eprintln!("Test '{}' failed: '{e:?}'. Continuing.", test.name);
+                    eprintln!("Test '{}' failed: '{e}'. Continuing.", test.name);
                     has_failure = true;
                     metrics_report
                         .results
                         .push(PerformanceTestResult::failed(test.name));
                 } else {
-                    eprintln!("Aborting test due to error: '{e:?}'");
+                    eprintln!("FATAL: Aborting test due to error: '{e}'");
                     process::exit(1);
                 }
             }
@@ -1930,7 +1930,7 @@ fn main() {
             Box::new(
                 fs::File::create(path::Path::new(file))
                     .map_err(|e| {
-                        eprintln!("Error opening report file: {file}: {e}");
+                        eprintln!("FATAL: Error opening report file: {file}: {e}");
                         process::exit(1);
                     })
                     .unwrap(),
@@ -1946,7 +1946,7 @@ fn main() {
                 .as_bytes(),
         )
         .map_err(|e| {
-            eprintln!("Error writing report file: {e}");
+            eprintln!("FATAL: Error writing report file: {e}");
             process::exit(1);
         })
         .unwrap();
@@ -1958,6 +1958,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use clap::CommandFactory;
 
     use super::*;
@@ -1987,7 +1989,7 @@ mod tests {
             Some(vec!["boot".to_owned(), "restore".to_owned()])
         );
         assert!(cli.list_tests);
-        assert!(matches!(cli.vm_type, CliVmType::Regular));
+        assert_matches!(cli.vm_type, CliVmType::Regular);
         assert!(
             Cli::try_parse_from([
                 "performance-metrics",

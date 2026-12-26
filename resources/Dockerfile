@@ -8,7 +8,7 @@
 FROM ubuntu:24.04 AS dev
 
 ARG TARGETARCH
-ARG RUST_TOOLCHAIN="1.89.0"
+ARG RUST_TOOLCHAIN="1.96.0"
 ARG CLH_SRC_DIR="/cloud-hypervisor"
 ARG CLH_BUILD_DIR="$CLH_SRC_DIR/build"
 ARG CARGO_REGISTRY_DIR="$CLH_BUILD_DIR/cargo_registry"
@@ -58,6 +58,7 @@ RUN apt-get update \
         unzip \
         iproute2 \
         dbus \
+        fdisk \
     && apt-get install openvswitch-switch-dpdk -yq \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/log/*log  /var/log/apt/* /var/lib/dpkg/*-old /var/cache/debconf/*-old
@@ -146,11 +147,11 @@ RUN git clone https://github.com/spdk/spdk \
         && cp -rf ./python /usr/local/bin \
         && cd .. && rm -rf spdk
 
-# Build virtiofsd at a pinned commit
+# Build virtiofsd at a pinned commit for latest release
 # hadolint ignore=DL3003
 RUN git clone https://gitlab.com/virtio-fs/virtiofsd.git /tmp/virtiofsd \
         && cd /tmp/virtiofsd \
-        && git checkout 0f5865629dc995a3e9d5a73b4eb45bb91740bccb \
+        && git checkout v1.15.0 \
         && cargo build --release \
         && cp target/release/virtiofsd /usr/local/bin/virtiofsd \
         && cd / && rm -rf /tmp/virtiofsd
@@ -168,3 +169,14 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then \
     && unzip ethr_linux.zip \
     && cp ethr /usr/local/bin \
     && rm ethr_linux.zip; fi
+
+# hadolint ignore=DL3003
+RUN set -eu; \
+    release_url=https://github.com/mozilla/grcov/releases/latest; \
+    archive="grcov-$(uname -m)-unknown-linux-musl.tar.bz2"; \
+    wget -nv -O /tmp/checksums.sha256 "$release_url/download/checksums.sha256"; \
+    wget -nv -O "/tmp/$archive" "$release_url/download/$archive"; \
+    (cd /tmp && sha256sum -c --ignore-missing checksums.sha256); \
+    tar -xjf "/tmp/$archive" -C /usr/local/bin grcov; \
+    rustup component add llvm-tools-preview; \
+    rm -f /tmp/checksums.sha256 "/tmp/$archive"

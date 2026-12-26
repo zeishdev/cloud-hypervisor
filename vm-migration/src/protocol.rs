@@ -101,13 +101,32 @@ use std::io::{Read, Write};
 use std::iter;
 use std::ops::RangeInclusive;
 
-use anyhow::anyhow;
-use log::error;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use zerocopy::{FromBytes, Immutable, IntoBytes, TryFromBytes};
 
 use crate::MigratableError;
 use crate::bitpos_iterator::BitposIteratorExt;
+
+#[derive(Debug, Error)]
+enum ProtocolError {
+    #[error("Unknown connection role {0}")]
+    UnknownConnectionRole(u16),
+    #[error(
+        "Migration protocol version {version} of sender doesn't match any supported version: {supported}"
+    )]
+    UnsupportedVersion { version: u16, supported: String },
+    #[error("Received request with unknown command {0}")]
+    UnknownCommand(u16),
+    #[error("Received response with unknown status {0}")]
+    UnknownStatus(u16),
+    #[error("Receiver reported an error for the {0:?} request")]
+    ReceiverReportedError(Command),
+    #[error(
+        "Memory range table size {length:#x} must be a multiple of MemoryRange size {range_size:#x}"
+    )]
+    UnalignedMemoryRangeTable { length: u64, range_size: usize },
+}
 
 /// The commands of the [live-migration protocol].
 ///
@@ -191,9 +210,9 @@ impl TryFrom<u16> for ConnectionRole {
             0 => Ok(ConnectionRole::Invalid),
             1 => Ok(ConnectionRole::PrecopyMemory),
             2 => Ok(ConnectionRole::Fault),
-            _ => Err(MigratableError::MigrateReceive(anyhow!(
-                "unknown connection role: {value}"
-            ))),
+            _ => Err(MigratableError::MigrateReceive(
+                ProtocolError::UnknownConnectionRole(value).into(),
+            )),
         }
     }
 }
@@ -296,9 +315,13 @@ impl Request {
                 .map(|version| version.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(MigratableError::MigrateReceive(anyhow!(
-                "Migration protocol version {sender_version} of sender doesn't match any supported version: {supported_versions}"
-            )));
+            return Err(MigratableError::MigrateReceive(
+                ProtocolError::UnsupportedVersion {
+                    version: sender_version,
+                    supported: supported_versions,
+                }
+                .into(),
+            ));
         }
 
         Ok(sender_version)
@@ -309,9 +332,10 @@ impl Request {
         fd.read_exact(&mut buf)
             .map_err(MigratableError::MigrateSocket)?;
 
-        Request::try_read_from_bytes(&buf).map_err(|_| {
-            MigratableError::MigrateReceive(anyhow!("received request with unknown command"))
-        })
+        // The command is the only field with invalid values.
+        Request::try_read_from_bytes(&buf)
+            .map_err(|_| ProtocolError::UnknownCommand(u16::from_ne_bytes([buf[0], buf[1]])))
+            .map_err(|e| MigratableError::MigrateReceive(e.into()))
     }
 
     pub fn write_to(&self, fd: &mut dyn Write) -> Result<(), MigratableError> {
@@ -367,25 +391,22 @@ impl Response {
         fd.read_exact(&mut buf)
             .map_err(MigratableError::MigrateSocket)?;
 
-        Response::try_read_from_bytes(&buf).map_err(|_| {
-            MigratableError::MigrateReceive(anyhow!("received response with unknown status"))
-        })
+        // The status is the only field with invalid values.
+        Response::try_read_from_bytes(&buf)
+            .map_err(|_| ProtocolError::UnknownStatus(u16::from_ne_bytes([buf[0], buf[1]])))
+            .map_err(|e| MigratableError::MigrateReceive(e.into()))
     }
 
     /// Return the response if its status is `Ok`.
     ///
-    /// Otherwise, returns an error and logs that the receiving VMM responded
-    /// with an error, which aborts the migration.
-    pub fn ok_or_fatal_error(
-        self,
-        sender_error: MigratableError,
-    ) -> Result<Response, MigratableError> {
+    /// Otherwise, returns an error saying that the receiving VMM responded
+    /// with an error to the `command` request, which aborts the migration.
+    pub fn ok_or_fatal_error(self, command: Command) -> Result<Response, MigratableError> {
         if self.status != Status::Ok {
-            error!("Receiver reported error: aborting migration");
-            // `sender_error` identifies the sender-side operation that was in
-            // progress when the receiver reported failure; the receiver's
-            // actual error is unknown to the sender VMM.
-            return Err(sender_error);
+            // The receiver's actual error is unknown to the sender VMM.
+            return Err(MigratableError::MigrateSend(
+                ProtocolError::ReceiverReportedError(command).into(),
+            ));
         }
         Ok(self)
     }
@@ -506,10 +527,13 @@ impl MemoryRangeTable {
 
     pub fn read_from(fd: &mut dyn Read, length: u64) -> Result<MemoryRangeTable, MigratableError> {
         if !(length as usize).is_multiple_of(size_of::<MemoryRange>()) {
-            return Err(MigratableError::MigrateReceive(anyhow!(
-                "Memory range table size {length} must be a multiple of MemoryRange size {}",
-                size_of::<MemoryRange>()
-            )));
+            return Err(MigratableError::MigrateReceive(
+                ProtocolError::UnalignedMemoryRangeTable {
+                    length,
+                    range_size: size_of::<MemoryRange>(),
+                }
+                .into(),
+            ));
         }
 
         let mut data: Vec<MemoryRange> =

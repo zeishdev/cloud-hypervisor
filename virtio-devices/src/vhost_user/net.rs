@@ -5,7 +5,7 @@ use std::result;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
-use log::{error, info};
+use log::info;
 use net_util::{CtrlQueue, MacAddr, VirtioNetConfig};
 use seccompiler::SeccompAction;
 use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserProtocolFeatures};
@@ -19,11 +19,11 @@ use virtio_bindings::virtio_net::{
 };
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use virtio_queue::QueueT;
-use vm_memory::ByteValued;
 use vm_migration::protocol::MemoryRangeTable;
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::timerfd::TimerFd;
+use zerocopy::{FromBytes, IntoBytes};
 
 use crate::device::ActivationContext;
 use crate::net::{AnnounceOps, AnnouncementState, Announcer, VirtioNetGuestAnnounceOps};
@@ -33,7 +33,7 @@ use crate::vhost_user::{
     DEFAULT_VIRTIO_FEATURES, Error, PostcopyHandler, Result, VhostUserCommon, VhostUserState,
 };
 use crate::{
-    ActivateError, ActivateResult, GuestRegion, NetCtrlEpollHandler, VIRTIO_F_ACCESS_PLATFORM,
+    ActivateError, ActivateResult, FeatureResult, NetCtrlEpollHandler, VIRTIO_F_ACCESS_PLATFORM,
     VirtioCommon, VirtioDevice, VirtioDeviceType,
 };
 
@@ -92,14 +92,10 @@ impl Net {
     ) -> Result<Net> {
         let mut num_queues = vu_cfg.num_queues;
 
-        let mut vu = VhostUserHandle::connect_vhost_user(
-            server,
-            &vu_cfg.socket,
-            num_queues,
-            false,
-            &exit_evt,
-            |_| Ok(()),
-        )?;
+        let mut vu =
+            VhostUserHandle::connect(server, &vu_cfg.socket, num_queues, false, &exit_evt, |_| {
+                Ok(())
+            })?;
 
         let (
             avail_features,
@@ -113,10 +109,7 @@ impl Net {
         ) = if let Some(state) = state {
             info!("Restoring vhost-user-net {id}");
 
-            vu.set_protocol_features_vhost_user(
-                state.acked_protocol_features,
-                postcopy_handler.is_some(),
-            )?;
+            vu.set_protocol_features(state.acked_protocol_features, postcopy_handler.is_some())?;
 
             vu.restore_state(&state)?;
 
@@ -178,12 +171,11 @@ impl Net {
                 | VhostUserProtocolFeatures::DEVICE_STATE
                 | VhostUserProtocolFeatures::CONFIG;
 
-            let (backend_acked_features, acked_protocol_features) = vu
-                .negotiate_features_vhost_user(
-                    backend_avail_features,
-                    avail_protocol_features,
-                    postcopy_handler.is_some(),
-                )?;
+            let (backend_acked_features, acked_protocol_features) = vu.negotiate_features(
+                backend_avail_features,
+                avail_protocol_features,
+                postcopy_handler.is_some(),
+            )?;
 
             let backend_num_queues =
                 if acked_protocol_features & VhostUserProtocolFeatures::MQ.bits() != 0 {
@@ -195,10 +187,10 @@ impl Net {
                 };
 
             if num_queues as u64 > backend_num_queues {
-                error!(
-                    "vhost-user-net requested too many queues ({num_queues}) since the backend only supports {backend_num_queues}\n"
-                );
-                return Err(Error::BadQueueNum);
+                return Err(Error::TooManyQueues {
+                    requested: num_queues,
+                    supported: backend_num_queues,
+                });
             }
 
             let backend_config =
@@ -215,7 +207,9 @@ impl Net {
                             config_space.as_slice(),
                         )
                         .map_err(Error::VhostUserGetConfig)?;
-                    VirtioNetConfig::from_slice(config_space.as_slice()).copied()
+                    VirtioNetConfig::ref_from_bytes(config_space.as_slice())
+                        .ok()
+                        .copied()
                 } else {
                     None
                 };
@@ -349,10 +343,14 @@ impl VirtioDevice for Net {
         self.vu_common.virtio_common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.vu_common.virtio_common.check_features()
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         let mut config = self.config;
         config.status = self.guest_visible_status();
-        self.read_config_from_slice(config.as_slice(), offset, data);
+        self.read_config_from_slice(config.as_bytes(), offset, data);
     }
 
     fn activate(&mut self, context: ActivationContext) -> ActivateResult {
@@ -361,12 +359,12 @@ impl VirtioDevice for Net {
             interrupt_cb,
             mut queues,
             device_status,
+            restoring,
         } = context;
         self.vu_common
             .virtio_common
             .activate(&queues, Arc::clone(&interrupt_cb))?;
 
-        let num_queues = u16::try_from(queues.len()).map_err(|_| ActivateError::BadActivate)?;
         let event_idx = self
             .vu_common
             .virtio_common
@@ -375,10 +373,11 @@ impl VirtioDevice for Net {
             .vu_common
             .virtio_common
             .feature_acked(VIRTIO_NET_F_CTRL_VQ.into())
-            && !num_queues.is_multiple_of(2)
+            && let Some(position) = queues
+                .iter()
+                .position(|(index, _, _)| *index == self.vu_common.vu_num_queues)
         {
-            let ctrl_queue_index = num_queues - 1;
-            let (_, mut ctrl_queue, ctrl_queue_evt) = queues.remove(ctrl_queue_index as usize);
+            let (ctrl_queue_index, mut ctrl_queue, ctrl_queue_evt) = queues.remove(position);
 
             ctrl_queue.set_event_idx(event_idx);
 
@@ -447,6 +446,7 @@ impl VirtioDevice for Net {
             backend_req_handler,
             kill_evt,
             pause_evt,
+            restoring,
         )?;
 
         self.vu_common.spawn_worker(
@@ -477,16 +477,15 @@ impl VirtioDevice for Net {
         self.vu_common.shutdown();
     }
 
-    fn add_memory_region(&mut self, region: &Arc<GuestRegion>) -> result::Result<(), crate::Error> {
-        self.vu_common.add_memory_region(region)
+    fn is_removable(&self) -> bool {
+        true
     }
 }
 
 impl Pausable for Net {
     fn pause(&mut self) -> result::Result<(), MigratableError> {
         self.announce.invalidate();
-        self.vu_common.pause()?;
-        self.vu_common.virtio_common.pause()
+        self.vu_common.pause()
     }
 
     fn resume(&mut self) -> result::Result<(), MigratableError> {
@@ -576,8 +575,8 @@ mod tests {
         device.read_config(0, &mut data);
 
         u16::from_le_bytes(
-            data[STATUS_OFFSET..STATUS_OFFSET + size_of::<u16>()]
-                .try_into()
+            *data[STATUS_OFFSET..STATUS_OFFSET + size_of::<u16>()]
+                .as_array()
                 .unwrap(),
         )
     }

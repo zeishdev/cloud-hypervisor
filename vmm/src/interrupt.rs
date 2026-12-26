@@ -5,13 +5,12 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::mem::replace;
 use std::sync::{Arc, Mutex};
 
 use devices::interrupt_controller::InterruptController;
 use hypervisor::IrqRoutingEntry;
+use util::flatten_error_chain_to_string;
 use vm_allocator::SystemAllocator;
-use vm_device::interrupt;
 use vm_device::interrupt::{
     InterruptIndex, InterruptManager, InterruptRemapping, InterruptSourceConfig,
     InterruptSourceGroup, LegacyIrqGroupConfig, MsiIrqGroupConfig, MsiIrqSourceConfig,
@@ -33,22 +32,20 @@ struct InterruptRoute {
 }
 
 impl InterruptRoute {
-    fn new(allocator: Arc<Mutex<SystemAllocator>>) -> Result<Self> {
-        // The irq_fd must be created eagerly because external components
-        // (say, VFIO) need the fd at device initialization time via notifier().
-        Self::new_with_fd(Some(EventFd::new(libc::EFD_NONBLOCK)?), allocator)
-    }
-
-    fn new_with_fd(
-        irq_fd: Option<EventFd>,
-        allocator: Arc<Mutex<SystemAllocator>>,
-    ) -> Result<Self> {
-        Ok(InterruptRoute {
+    fn new(allocator: Arc<Mutex<SystemAllocator>>) -> Self {
+        InterruptRoute {
             gsi: None,
-            irq_fd,
+            irq_fd: None,
             registered: false,
             allocator,
-        })
+        }
+    }
+
+    fn allocate_irqfd(&mut self) -> Result<&EventFd> {
+        if self.irq_fd.is_none() {
+            self.irq_fd = Some(EventFd::new(libc::EFD_NONBLOCK)?);
+        }
+        Ok(self.irq_fd.as_ref().expect("just set to Some"))
     }
 
     /// Allocates a GSI, if non was allocated yet.
@@ -78,10 +75,8 @@ impl InterruptRoute {
         };
 
         if !self.registered {
-            if let Some(ref irq_fd) = self.irq_fd {
-                vm.register_irqfd(irq_fd, gsi)
-                    .map_err(|e| io::Error::other(format!("Failed registering irq_fd: {e}")))?;
-            }
+            vm.register_irqfd(self.allocate_irqfd()?, gsi)
+                .map_err(|e| io::Error::other(format!("Failed registering irq_fd: {e}")))?;
 
             // Update internals to track the irq_fd as "registered".
             self.registered = true;
@@ -111,41 +106,11 @@ impl InterruptRoute {
     }
 
     fn trigger(&mut self) -> Result<()> {
-        match self.irq_fd {
-            Some(ref fd) => fd.write(1),
-            None => Ok(()),
-        }
+        self.allocate_irqfd()?.write(1)
     }
 
-    fn notifier(&mut self) -> Option<EventFd> {
-        Some(
-            self.irq_fd
-                .as_ref()?
-                .try_clone()
-                .expect("Failed cloning interrupt's EventFd"),
-        )
-    }
-
-    fn set_notifier(&mut self, eventfd: Option<EventFd>, vm: &dyn hypervisor::Vm) -> Result<()> {
-        let old_irqfd = replace(&mut self.irq_fd, eventfd);
-        if self.registered {
-            // A registered route must have a GSI allocated, since enable()
-            // only sets registered=true after using a valid GSI.
-            let gsi = self.gsi.expect("registered route has no GSI allocated");
-            if let Some(ref irq_fd) = self.irq_fd {
-                vm.register_irqfd(irq_fd, gsi)
-                    .map_err(|e| io::Error::other(format!("Failed registering irq_fd: {e}")))?;
-            }
-            // If the irqfd cannot be unregistered, what to do?  Spin?
-            // Returning an error isn't helpful as the new irqfd is already registered.
-            if let Some(old_irq_fd) = old_irqfd {
-                match vm.unregister_irqfd(&old_irq_fd, gsi) {
-                    Ok(()) => {}
-                    Err(e) => log::warn!("Failed unregistering old irqfd: {e}"),
-                }
-            }
-        }
-        Ok(())
+    fn notifier(&mut self) -> Result<EventFd> {
+        EventFd::try_clone(self.allocate_irqfd()?)
     }
 }
 
@@ -257,12 +222,11 @@ impl InterruptSourceGroup for MsiInterruptGroup {
         )))
     }
 
-    fn notifier(&self, index: InterruptIndex) -> Option<EventFd> {
-        if let Some(route) = self.irq_routes.get(&index) {
-            return route.lock().unwrap().notifier();
-        }
-
-        None
+    fn notifier(&self, index: InterruptIndex) -> Result<Option<EventFd>> {
+        self.irq_routes
+            .get(&index)
+            .map(|route| route.lock().unwrap().notifier())
+            .transpose()
     }
 
     fn update(
@@ -327,19 +291,6 @@ impl InterruptSourceGroup for MsiInterruptGroup {
         let routes = self.gsi_msi_routes.lock().unwrap();
         self.set_gsi_routes(&routes)
     }
-
-    fn set_notifier(
-        &mut self,
-        index: InterruptIndex,
-        eventfd: Option<EventFd>,
-        vm: &dyn hypervisor::Vm,
-    ) -> Result<()> {
-        if let Some(route) = self.irq_routes.get(&index) {
-            return route.lock().unwrap().set_notifier(eventfd, vm);
-        }
-
-        Ok(())
-    }
 }
 
 struct LegacyUserspaceInterruptGroup {
@@ -359,7 +310,13 @@ impl InterruptSourceGroup for LegacyUserspaceInterruptGroup {
             .lock()
             .unwrap()
             .service_irq(self.irq as usize)
-            .map_err(|e| io::Error::other(format!("failed to inject IRQ #{}: {e:?}", self.irq)))
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "failed to inject IRQ #{}: {}",
+                    self.irq,
+                    flatten_error_chain_to_string(&e)
+                ))
+            })
     }
 
     fn update(
@@ -376,7 +333,7 @@ impl InterruptSourceGroup for LegacyUserspaceInterruptGroup {
         Ok(())
     }
 
-    fn notifier(&self, _index: InterruptIndex) -> Option<EventFd> {
+    fn notifier(&self, _index: InterruptIndex) -> Result<Option<EventFd>> {
         self.ioapic.lock().unwrap().notifier(self.irq as usize)
     }
 }
@@ -434,29 +391,6 @@ impl InterruptManager for LegacyUserspaceInterruptManager {
     }
 }
 
-impl MsiInterruptManager {
-    fn create_group_raw(
-        &self,
-        config: <Self as InterruptManager>::GroupConfig,
-    ) -> Result<MsiInterruptGroup> {
-        let mut irq_routes: HashMap<InterruptIndex, Mutex<InterruptRoute>> =
-            HashMap::with_capacity(config.count as usize);
-        for i in config.base..config.base + config.count {
-            irq_routes.insert(
-                i,
-                Mutex::new(InterruptRoute::new(Arc::clone(&self.allocator))?),
-            );
-        }
-
-        Ok(MsiInterruptGroup::new(
-            Arc::clone(&self.vm),
-            Arc::clone(&self.gsi_msi_routes),
-            irq_routes,
-            Arc::clone(&self.interrupt_remapper),
-        ))
-    }
-}
-
 impl InterruptManager for MsiInterruptManager {
     type GroupConfig = MsiIrqGroupConfig;
 
@@ -466,7 +400,7 @@ impl InterruptManager for MsiInterruptManager {
         for i in config.base..config.base + config.count {
             irq_routes.insert(
                 i,
-                Mutex::new(InterruptRoute::new(Arc::clone(&self.allocator))?),
+                Mutex::new(InterruptRoute::new(Arc::clone(&self.allocator))),
             );
         }
 
@@ -476,14 +410,6 @@ impl InterruptManager for MsiInterruptManager {
             irq_routes,
             Arc::clone(&self.interrupt_remapper),
         )))
-    }
-
-    fn create_group_mut(
-        &self,
-        config: Self::GroupConfig,
-    ) -> interrupt::Result<Arc<Mutex<dyn InterruptSourceGroup>>> {
-        let r = self.create_group_raw(config)?;
-        Ok(Arc::new(Mutex::new(r)))
     }
 }
 
@@ -515,9 +441,27 @@ mod tests {
         }
 
         #[test]
+        fn test_eventfd_is_allocated_on_first_use() {
+            let mut route = InterruptRoute::new(make_allocator());
+            assert!(route.irq_fd.is_none());
+            assert!(route.gsi.is_none());
+
+            let notifier = route.notifier().unwrap();
+            assert!(route.gsi.is_none());
+            route.trigger().unwrap();
+            assert_eq!(notifier.read().unwrap(), 1);
+            route.notifier().unwrap().write(2).unwrap();
+            assert_eq!(notifier.read().unwrap(), 2);
+
+            let mut route = InterruptRoute::new(make_allocator());
+            route.trigger().unwrap();
+            assert_eq!(route.notifier().unwrap().read().unwrap(), 1);
+        }
+
+        #[test]
         fn test_allocate_gsi_on_same_route_is_idempotent() {
             let allocator = make_allocator();
-            let mut route = InterruptRoute::new(Arc::clone(&allocator)).unwrap();
+            let mut route = InterruptRoute::new(Arc::clone(&allocator));
             let gsi1 = route.allocate_gsi().unwrap();
             let gsi2 = route.allocate_gsi().unwrap();
             assert_eq!(
@@ -529,8 +473,8 @@ mod tests {
         #[test]
         fn test_allocated_gsis_are_distinct_for_different_routes() {
             let allocator = make_allocator();
-            let mut route1 = InterruptRoute::new(Arc::clone(&allocator)).unwrap();
-            let mut route2 = InterruptRoute::new(Arc::clone(&allocator)).unwrap();
+            let mut route1 = InterruptRoute::new(Arc::clone(&allocator));
+            let mut route2 = InterruptRoute::new(Arc::clone(&allocator));
             let gsi1 = route1.allocate_gsi().unwrap();
             let gsi2 = route2.allocate_gsi().unwrap();
             assert_ne!(gsi1, gsi2, "two routes must receive distinct GSIs");
@@ -542,10 +486,10 @@ mod tests {
         fn test_drop_frees_gsi() {
             let allocator = make_allocator();
             let gsi = {
-                let mut route = InterruptRoute::new(Arc::clone(&allocator)).unwrap();
+                let mut route = InterruptRoute::new(Arc::clone(&allocator));
                 route.allocate_gsi().unwrap()
             }; // Drop reclaims the GSI.
-            let mut route2 = InterruptRoute::new(Arc::clone(&allocator)).unwrap();
+            let mut route2 = InterruptRoute::new(Arc::clone(&allocator));
             let gsi2 = route2.allocate_gsi().unwrap();
             assert_eq!(gsi, gsi2, "dropped GSI should be reclaimed");
         }
@@ -553,14 +497,14 @@ mod tests {
         #[test]
         fn test_drop_without_gsi_does_not_panic() {
             // A route that never had a GSI allocated must drop cleanly.
-            drop(InterruptRoute::new(make_allocator()).unwrap());
+            drop(InterruptRoute::new(make_allocator()));
         }
 
         #[test]
         fn test_doesnt_run_out_of_gsis() {
             // Would be exhausted at 4072 if GSIs are not freed
             for _ in 0..5_000 {
-                let mut route = InterruptRoute::new(make_allocator()).unwrap();
+                let mut route = InterruptRoute::new(make_allocator());
                 route.allocate_gsi().expect("should allocate");
             }
         }
