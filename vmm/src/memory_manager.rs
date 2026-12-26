@@ -12,6 +12,7 @@ use std::mem::{self, MaybeUninit, zeroed};
 use std::num::NonZeroUsize;
 use std::ops::{BitAnd, Not, Sub};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -394,6 +395,9 @@ pub struct MemoryManager {
     thp: bool,
     user_provided_zones: bool,
     snapshot_memory_ranges: MemoryRangeTable,
+    // Set only while a page of anonymous guest memory without a page table entry
+    // is sure to be zero, which a restore on demand does not guarantee.
+    unused_pages: Option<PageMap>,
     cow_source: Option<CowSource>,
     restore_pages: Option<Arc<RestorePages>>,
     memory_zones: MemoryZones,
@@ -1364,6 +1368,9 @@ impl MemoryManager {
         if saved_regions.is_empty() {
             return Ok(None);
         }
+
+        // Pages that are not loaded yet have no page table entry either.
+        self.unused_pages = None;
 
         let guest_memory = self.guest_memory.memory();
         let required_uffd_features = self.required_uffd_features(uffd_requires_minor_mode);
@@ -2538,6 +2545,14 @@ impl MemoryManager {
             reserve: config.reserve,
             user_provided_zones,
             snapshot_memory_ranges: MemoryRangeTable::default(),
+            // Landlock can forbid to open this later.
+            unused_pages: if restore_data.is_none() {
+                PageMap::open()
+                    .inspect_err(|e| info!("Snapshots will read all guest memory: {e}"))
+                    .ok()
+            } else {
+                None
+            },
             cow_source: None,
             restore_pages: None,
             memory_zones,
@@ -3881,6 +3896,11 @@ impl Transportable for MemoryManager {
                 }
                 Err(e) => {
                     warn!("Snapshot: restore source not cloned, writing all guest memory: {e}");
+                    // Skipped pages must read as zeros and not as the source.
+                    memory_file
+                        .set_len(0)
+                        .context("Error emptying memory snapshot file")
+                        .map_err(MigratableError::MigrateSend)?;
                 }
             }
         }
@@ -3920,9 +3940,21 @@ impl Transportable for MemoryManager {
                 .map_err(MigratableError::MigrateSend)?;
             }
 
-            if !wrote_sparse {
-                // Dense fallback: anonymous mmap or hugetlbfs (no
-                // SEEK_HOLE).
+            if !wrote_sparse && sparse_layout {
+                // Anonymous mmap or hugetlbfs (no SEEK_HOLE).
+                let anonymous = guest_memory
+                    .find_region(GuestAddress(range.gpa))
+                    .is_some_and(|region| region.file_offset().is_none());
+                write_used_pages(
+                    &guest_memory,
+                    self.unused_pages.as_ref().filter(|_| anonymous),
+                    range,
+                    &memory_file,
+                    file_cursor,
+                )
+                .context("Error writing used guest memory")
+                .map_err(MigratableError::MigrateSend)?;
+            } else if !wrote_sparse {
                 write_guest_range(
                     &guest_memory,
                     &mut memory_file,
@@ -4033,6 +4065,54 @@ fn write_guest_range(
             .context("Error writing memory snapshot region")
             .map_err(MigratableError::MigrateSend)?;
         offset += bytes_written as u64;
+    }
+    Ok(())
+}
+
+fn is_zero(page: &[u8]) -> bool {
+    let (blocks, rest) = page.as_chunks::<64>();
+    // Without an early exit, the compiler compares a whole block at once.
+    blocks
+        .iter()
+        .all(|block| block.iter().fold(0, |bits, byte| bits | byte) == 0)
+        && rest.iter().all(|&byte| byte == 0)
+}
+
+// Writes the pages of `range` that are not zero to `file`, in which the others
+// must be holes. With a `pagemap`, pages that the guest never used are not even
+// read. Without one, every page is read.
+fn write_used_pages(
+    guest_memory: &GuestMemory,
+    pagemap: Option<&PageMap>,
+    range: &MemoryRange,
+    file: &File,
+    file_offset: u64,
+) -> anyhow::Result<()> {
+    const CHUNK: u64 = 1 << 20;
+    let page_size = get_page_size() as usize;
+    let used = match pagemap {
+        Some(pagemap) => {
+            let host_addr = guest_memory.get_host_address(GuestAddress(range.gpa))?;
+            pagemap.private_ranges(host_addr as u64, range.length)?
+        }
+        None => std::iter::once(0..range.length).collect(),
+    };
+    let mut buf = vec![0u8; CHUNK as usize];
+    for part in used {
+        let mut offset = part.start;
+        while offset < part.end {
+            let chunk = &mut buf[..(part.end - offset).min(CHUNK) as usize];
+            guest_memory.read_slice(chunk, GuestAddress(range.gpa + offset))?;
+            let mut first = 0; // of the pages that are not written yet
+            for (start, page) in (0..).step_by(page_size).zip(chunk.chunks(page_size)) {
+                if is_zero(page) {
+                    file.write_all_at(&chunk[first..start], file_offset + offset + first as u64)?;
+                    first = start + page.len();
+                }
+            }
+            file.write_all_at(&chunk[first..], file_offset + offset + first as u64)?;
+            offset += chunk.len() as u64;
+        }
     }
     Ok(())
 }
@@ -4197,7 +4277,6 @@ mod tests {
     }
 
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::FileExt;
 
     use vm_migration::protocol::{MemoryRange, MemoryRangeTable};
 
@@ -4500,6 +4579,44 @@ mod tests {
         gm.read_slice(added, GuestAddress(added_at)).unwrap();
         assert!(got == want);
         assert_eq!(got[(44 * page) as usize], 0x77);
+    }
+
+    #[test]
+    fn snapshot_leaves_unused_and_zero_pages_out() {
+        use std::os::unix::fs::MetadataExt;
+
+        let page = get_page_size();
+        let pages = 1024;
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), (pages * page) as usize)]).unwrap();
+        // Neighbours, the end of a chunk and the last page.
+        for index in [3, 4, 255, 256, 700, pages - 1] {
+            gm.write_obj::<u8>(0x55, GuestAddress(index * page + 9))
+                .unwrap();
+        }
+        // Used, but zero again.
+        gm.write_obj::<u8>(1, GuestAddress(500 * page)).unwrap();
+        gm.write_obj::<u8>(0, GuestAddress(500 * page)).unwrap();
+
+        // The range starts inside the region and lands inside the file.
+        let range = MemoryRange {
+            gpa: page,
+            length: (pages - 1) * page,
+        };
+        let mut want = vec![0u8; range.length as usize];
+        gm.read_slice(&mut want, GuestAddress(range.gpa)).unwrap();
+        for pagemap in [None, Some(PageMap::open().unwrap())] {
+            let file = tempfile::tempfile().unwrap();
+            file.set_len((pages + 1) * page).unwrap();
+            write_used_pages(&gm, pagemap.as_ref(), &range, &file, 2 * page).unwrap();
+
+            let mut got = vec![0u8; range.length as usize];
+            file.read_exact_at(&mut got, 2 * page).unwrap();
+            assert!(got == want);
+            assert!(
+                file.metadata().unwrap().blocks() * 512 < pages * page / 4,
+                "unused pages take up space"
+            );
+        }
     }
 
     #[test]
