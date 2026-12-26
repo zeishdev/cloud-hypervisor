@@ -39,14 +39,15 @@
 //! mapping `RawFd`s to `EpollListener`s.
 
 use std::cmp::max;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::str;
+use std::time::Instant;
+use std::{mem, str};
 
 use log::{debug, error, info, warn};
 
@@ -60,17 +61,45 @@ use super::super::{
     ConnectionInfo, Result as VsockResult, SocketType, VsockBackend, VsockChannel,
     VsockEpollListener, VsockError,
 };
-use super::muxer_killq::MuxerKillQ;
 use super::muxer_rxq::MuxerRxQ;
 use super::{Error, MuxerConnection, Result, defs};
 
 /// A unique identifier of a `MuxerConnection` object. Connections are stored in a hash map,
 /// keyed by a `ConnMapKey` object.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) struct ConnMapKey {
     socket_type: u16,
     local_port: u32,
     peer_port: u32,
+}
+
+/// State of a tracked connection slot in `VsockMuxer::conn_map`.
+pub(super) enum ConnectionEntry {
+    /// Active connection owning its host-side socket.
+    Live(MuxerConnection),
+    /// Host socket closed after sending `VSOCK_OP_SHUTDOWN`. Waiting until the deadline for
+    /// the guest to reset or shut down its send side.
+    HostClosed(Instant),
+    /// Host socket closed. Port pair stays reserved until `VSOCK_OP_RST` is sent or received.
+    ResetPending,
+}
+
+impl ConnectionEntry {
+    pub(super) fn has_pending_rx(&self) -> bool {
+        match self {
+            Self::Live(conn) => conn.has_pending_rx(),
+            Self::HostClosed(_) => false,
+            Self::ResetPending => true,
+        }
+    }
+
+    fn expiry(&self) -> Option<Instant> {
+        match self {
+            Self::Live(conn) => conn.expiry(),
+            Self::HostClosed(deadline) => Some(*deadline),
+            Self::ResetPending => None,
+        }
+    }
 }
 
 /// A muxer RX queue item.
@@ -161,7 +190,7 @@ pub struct VsockMuxer {
     /// Guest CID.
     cid: u64,
     /// A hash map used to store the active connections.
-    conn_map: HashMap<ConnMapKey, MuxerConnection>,
+    conn_map: HashMap<ConnMapKey, ConnectionEntry>,
     /// A hash map used to store epoll event listeners / handlers.
     listener_map: HashMap<RawFd, EpollListener>,
     /// A hash map used to store partially read "connect" commands.
@@ -173,8 +202,8 @@ pub struct VsockMuxer {
     /// - in response to EPOLLIN events (e.g. data available to be read from an AF_UNIX
     ///   socket).
     rxq: MuxerRxQ,
-    /// A queue used for terminating connections that are taking too long to shut down.
-    killq: MuxerKillQ,
+    /// Connections with an armed expiry timer, ordered by deadline.
+    expiries: BTreeSet<(Instant, ConnMapKey)>,
     /// The Unix socket, through which host-initiated connections are accepted.
     host_sock: HostSocket,
     /// The file system path of the host-side Unix socket. This is used to figure out the path
@@ -216,16 +245,7 @@ impl VsockChannel for VsockMuxer {
                     local_port,
                     peer_port,
                 } => {
-                    pkt.set_op(uapi::VSOCK_OP_RST)
-                        .set_src_cid(uapi::VSOCK_HOST_CID)
-                        .set_dst_cid(self.cid)
-                        .set_src_port(local_port)
-                        .set_dst_port(peer_port)
-                        .set_len(0)
-                        .set_type(socket_type)
-                        .set_flags(0)
-                        .set_buf_alloc(0)
-                        .set_fwd_cnt(0);
+                    self.fill_rst(pkt, socket_type, local_port, peer_port);
                     self.rxq.pop().unwrap();
                     return Ok(());
                 }
@@ -233,33 +253,37 @@ impl VsockChannel for VsockMuxer {
                 // We'll defer building the packet to this connection, since it has something
                 // to say.
                 MuxerRx::ConnRx(key) => {
-                    let mut conn_res = Err(VsockError::NoData);
-                    let mut requeue = false;
-                    self.apply_conn_mutation(key, |conn| {
-                        conn_res = conn.recv_pkt(pkt);
-                        requeue = conn.has_pending_rx();
-                    });
+                    let res = match self.conn_map.get(&key) {
+                        Some(ConnectionEntry::Live(_)) => {
+                            let mut conn_res = Err(VsockError::NoData);
+                            self.apply_conn_mutation(key, |conn| {
+                                conn_res = conn.recv_pkt(pkt);
+                            });
+                            conn_res
+                        }
+                        Some(ConnectionEntry::ResetPending) => {
+                            self.fill_rst(pkt, key.socket_type, key.local_port, key.peer_port);
+                            Ok(())
+                        }
+                        Some(ConnectionEntry::HostClosed(_)) | None => Err(VsockError::NoData),
+                    };
                     self.rxq.pop().unwrap();
-                    // A connection that stays due goes to the back, so a batch serves all of them.
-                    if requeue {
+                    if res.is_ok() && pkt.op() == uapi::VSOCK_OP_RST {
+                        self.remove_connection(key);
+                    } else if self
+                        .conn_map
+                        .get(&key)
+                        .is_some_and(ConnectionEntry::has_pending_rx)
+                    {
+                        // A connection that stays due goes to the back, so a batch serves all of
+                        // them.
                         self.rxq.push(MuxerRx::ConnRx(key));
                     }
-                    conn_res
+                    res
                 }
             };
 
             if res.is_ok() {
-                // Inspect traffic, looking for RST packets, since that means we have to
-                // terminate and remove this connection from the active connection pool.
-                //
-                if pkt.op() == uapi::VSOCK_OP_RST {
-                    self.remove_connection(ConnMapKey {
-                        socket_type: pkt.type_(),
-                        local_port: pkt.src_port(),
-                        peer_port: pkt.dst_port(),
-                    });
-                }
-
                 debug!("vsock muxer: RX pkt: {:?}", pkt.hdr());
                 return Ok(());
             }
@@ -310,18 +334,30 @@ impl VsockChannel for VsockMuxer {
             return Ok(());
         }
 
-        if !self.conn_map.contains_key(&conn_key) {
-            // This packet can't be routed to any active connection (based on its src and dst
-            // ports).  The only orphan / unroutable packets we know how to handle are
-            // connection requests.
-            if pkt.op() == uapi::VSOCK_OP_REQUEST {
-                // Oh, this is a connection request!
-                self.handle_peer_request_pkt(pkt);
-            } else {
-                // Send back an RST, to let the drive know we weren't expecting this packet.
-                self.enq_rst(pkt.dst_port(), pkt.src_port(), pkt.type_());
+        match self.conn_map.get(&conn_key) {
+            None => {
+                // This packet can't be routed to any active connection (based on its src and dst
+                // ports).  The only orphan / unroutable packets we know how to handle are
+                // connection requests.
+                if pkt.op() == uapi::VSOCK_OP_REQUEST {
+                    // Oh, this is a connection request!
+                    self.handle_peer_request_pkt(pkt);
+                } else {
+                    // Send back an RST, to let the drive know we weren't expecting this packet.
+                    self.enq_rst(pkt.dst_port(), pkt.src_port(), pkt.type_());
+                }
+                return Ok(());
             }
-            return Ok(());
+            Some(ConnectionEntry::HostClosed(_)) => {
+                if pkt.op() == uapi::VSOCK_OP_SHUTDOWN
+                    && pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0
+                {
+                    self.kill_connection(conn_key);
+                }
+                return Ok(());
+            }
+            Some(ConnectionEntry::ResetPending) => return Ok(()),
+            Some(ConnectionEntry::Live(_)) => (),
         }
 
         // Alright, everything looks in order - forward this packet to its owning connection.
@@ -336,7 +372,13 @@ impl VsockChannel for VsockMuxer {
     /// Check if the muxer has any pending RX data, with which to fill a guest-provided RX
     /// buffer.
     fn has_pending_rx(&self) -> bool {
-        !self.rxq.is_empty() || !self.rxq.is_synced()
+        self.rxq.iter().any(|rx| match rx {
+            MuxerRx::RstPkt { .. } => true,
+            MuxerRx::ConnRx(key) => self
+                .conn_map
+                .get(&key)
+                .is_some_and(ConnectionEntry::has_pending_rx),
+        }) || (!self.rxq.is_synced() && self.conn_map.values().any(ConnectionEntry::has_pending_rx))
     }
 }
 
@@ -415,6 +457,14 @@ impl VsockBackend for VsockMuxer {
     fn set_local_port_last(&mut self, local_port_last: u32) {
         self.local_port_last = local_port_last;
     }
+
+    fn next_expiry(&self) -> Option<Instant> {
+        self.expiries.first().map(|(deadline, _)| *deadline)
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.expire_connections(now);
+    }
 }
 
 impl VsockMuxer {
@@ -444,7 +494,7 @@ impl VsockMuxer {
             conn_map: HashMap::new(),
             listener_map: HashMap::new(),
             partial_command_map: Default::default(),
-            killq: MuxerKillQ::new(),
+            expiries: BTreeSet::new(),
             local_port_last: (1u32 << 30) - 1,
             local_port_map: HashMap::new(),
         };
@@ -649,13 +699,6 @@ impl VsockMuxer {
 
     /// Add a new connection to the active connection pool.
     fn add_connection(&mut self, key: ConnMapKey, conn: MuxerConnection) -> Result<()> {
-        // We might need to make room for this new connection, so let's sweep the kill queue
-        // first.  It's fine to do this here because:
-        // - unless the kill queue is out of sync, this is a pretty inexpensive operation; and
-        // - we are under no pressure to respect any accurate timing for connection
-        //   termination.
-        self.sweep_killq();
-
         if self.conn_map.len() >= defs::MAX_CONNECTIONS {
             info!(
                 "vsock: muxer connection limit reached ({})",
@@ -678,33 +721,50 @@ impl VsockMuxer {
                 // the next time we need to yield an RX packet.
                 self.rxq.push(MuxerRx::ConnRx(key));
             }
-            self.conn_map.insert(key, conn);
+            if let Some(deadline) = conn.expiry() {
+                self.expiries.insert((deadline, key));
+            }
+            self.conn_map.insert(key, ConnectionEntry::Live(conn));
         })
     }
 
     /// Remove a connection from the active connection poll.
     fn remove_connection(&mut self, key: ConnMapKey) {
-        if let Some(conn) = self.conn_map.remove(&key) {
-            self.remove_listener(conn.get_polled_fd());
+        if let Some(entry) = self.conn_map.remove(&key) {
+            if let Some(deadline) = entry.expiry() {
+                self.expiries.remove(&(deadline, key));
+            }
+            if let ConnectionEntry::Live(conn) = entry {
+                self.remove_listener(conn.get_polled_fd());
+            }
         }
         self.free_local_port(key);
     }
 
-    /// Schedule a connection for immediate termination.
-    /// I.e. as soon as we can also let our peer know we're dropping the connection, by sending
-    /// it an RST packet.
+    /// Close the host socket immediately and keep the port pair reserved until `VSOCK_OP_RST`
+    /// is delivered to or received from the guest.
     fn kill_connection(&mut self, key: ConnMapKey) {
-        let mut had_rx = false;
-        self.conn_map.entry(key).and_modify(|conn| {
-            had_rx = conn.has_pending_rx();
-            conn.kill();
-        });
-        // This connection will now have an RST packet to yield, so we need to add it to the RX
-        // queue.  However, there's no point in doing that if it was already in the queue.
-        if !had_rx {
-            // We can safely ignore any error in adding a connection RX indication. Worst case
-            // scenario, the RX queue will get desynchronized, but we'll handle that the next
-            // time we need to yield an RX packet.
+        let already_queued = match self.conn_map.get(&key) {
+            Some(ConnectionEntry::Live(conn)) => conn.has_pending_rx(),
+            Some(ConnectionEntry::HostClosed(_)) => false,
+            Some(ConnectionEntry::ResetPending) | None => return,
+        };
+        self.mark_reset_pending(key, already_queued);
+    }
+
+    fn mark_reset_pending(&mut self, key: ConnMapKey, already_queued: bool) {
+        let Some(slot) = self.conn_map.get_mut(&key) else {
+            return;
+        };
+        let entry = mem::replace(slot, ConnectionEntry::ResetPending);
+        if let Some(deadline) = entry.expiry() {
+            self.expiries.remove(&(deadline, key));
+        }
+        if let ConnectionEntry::Live(conn) = entry {
+            self.remove_listener(conn.get_polled_fd());
+        }
+        if !already_queued {
+            // Worst case the RX queue desynchronizes and will be rebuilt from `conn_map`.
             self.rxq.push(MuxerRx::ConnRx(key));
         }
     }
@@ -837,122 +897,154 @@ impl VsockMuxer {
     where
         F: FnOnce(&mut MuxerConnection),
     {
-        if let Some(conn) = self.conn_map.get_mut(&key) {
-            let had_rx = conn.has_pending_rx();
-            let was_expiring = conn.will_expire();
-            let prev_state = conn.state();
+        let Some(ConnectionEntry::Live(conn)) = self.conn_map.get_mut(&key) else {
+            return;
+        };
+        let had_rx = conn.has_pending_rx();
+        let prev_expiry = conn.expiry();
+        let prev_state = conn.state();
 
-            mut_fn(conn);
+        mut_fn(conn);
 
-            // If this is a host-initiated connection that has just become established, we'll have
-            // to send an ack message to the host end.
-            if prev_state == ConnState::LocalInit && conn.state() == ConnState::Established {
-                let msg = format!("OK {}\n", key.local_port);
-                match conn.send_bytes_raw(msg.as_bytes()) {
-                    Ok(written) if written == msg.len() => (),
-                    Ok(_) => {
-                        // If we can't write a dozen bytes to a pristine connection something
-                        // must be really wrong. Killing it.
-                        conn.kill();
-                        warn!("vsock: unable to fully write connection ack msg.");
-                    }
-                    Err(err) => {
-                        conn.kill();
-                        warn!("vsock: unable to ack host connection: {err}");
-                    }
+        // If this is a host-initiated connection that has just become established, we'll have
+        // to send an ack message to the host end.
+        if prev_state == ConnState::LocalInit && conn.state() == ConnState::Established {
+            let msg = format!("OK {}\n", key.local_port);
+            match conn.send_bytes_raw(msg.as_bytes()) {
+                Ok(written) if written == msg.len() => (),
+                Ok(_) => {
+                    // If we can't write a dozen bytes to a pristine connection something
+                    // must be really wrong. Killing it.
+                    conn.kill();
+                    warn!("vsock: unable to fully write connection ack msg.");
+                }
+                Err(err) => {
+                    conn.kill();
+                    warn!("vsock: unable to ack host connection: {err}");
                 }
             }
+        }
 
-            // If the connection wasn't previously scheduled for RX, add it to our RX queue.
-            if !had_rx && conn.has_pending_rx() {
-                self.rxq.push(MuxerRx::ConnRx(key));
+        let new_expiry = conn.expiry();
+        let is_abandoned = conn.is_abandoned_local_init();
+        let is_reset_pending = conn.is_reset_pending();
+        let is_host_closed = conn.state() == ConnState::LocalClosed(true, true);
+        let has_rx = conn.has_pending_rx();
+        let fd = conn.get_polled_fd();
+        let new_evset = conn.get_polled_evset();
+
+        if prev_expiry != new_expiry {
+            if let Some(deadline) = prev_expiry {
+                self.expiries.remove(&(deadline, key));
             }
-
-            // If the connection wasn't previously scheduled for termination, add it to the
-            // kill queue.
-            if !was_expiring && conn.will_expire() {
-                // It's safe to unwrap here, since `conn.will_expire()` already guaranteed that
-                // an `conn.expiry` is available.
-                self.killq.push(key, conn.expiry().unwrap());
+            if let Some(deadline) = new_expiry {
+                self.expiries.insert((deadline, key));
             }
+        }
 
-            let fd = conn.get_polled_fd();
-            let new_evset = conn.get_polled_evset();
-            if new_evset.is_empty() {
-                // If the connection no longer needs epoll notifications, remove its listener
-                // from our list.
-                self.remove_listener(fd);
-                return;
+        if is_abandoned {
+            self.remove_connection(key);
+            return;
+        }
+
+        if is_reset_pending {
+            self.mark_reset_pending(key, had_rx);
+            return;
+        }
+
+        if is_host_closed && let Some(deadline) = new_expiry {
+            self.remove_listener(fd);
+            if let Some(slot) = self.conn_map.get_mut(&key) {
+                *slot = ConnectionEntry::HostClosed(deadline);
             }
-            if let Some(EpollListener::Connection { evset, .. }) = self.listener_map.get_mut(&fd) {
-                if *evset != new_evset {
-                    // If the set of events that the connection is interested in has changed,
-                    // we need to update its epoll listener.
-                    debug!(
-                        "vsock: updating listener for (lp={}, pp={}): old={:?}, new={:?}",
-                        key.local_port, key.peer_port, *evset, new_evset
-                    );
+            return;
+        }
 
-                    *evset = new_evset;
-                    epoll::ctl(
-                        self.epoll_file.as_raw_fd(),
-                        epoll::ControlOptions::EPOLL_CTL_MOD,
-                        fd,
-                        epoll::Event::new(new_evset, fd as u64),
-                    )
-                    .unwrap_or_else(|err| {
-                        // This really shouldn't happen, like, ever. However, "famous last
-                        // words" and all that, so let's just kill it with fire, and walk away.
-                        self.kill_connection(key);
-                        error!(
-                            "vsock: error updating epoll listener for (lp={}, pp={}): {err}",
-                            key.local_port, key.peer_port
-                        );
-                    });
-                }
-            } else {
-                // The connection had previously asked to be removed from the listener map (by
-                // returning an empty event set via `get_polled_fd()`), but now wants back in.
-                self.add_listener(
+        // If the connection wasn't previously scheduled for RX, add it to our RX queue.
+        if !had_rx && has_rx {
+            self.rxq.push(MuxerRx::ConnRx(key));
+        }
+
+        if new_evset.is_empty() {
+            // If the connection no longer needs epoll notifications, remove its listener
+            // from our list.
+            self.remove_listener(fd);
+            return;
+        }
+        if let Some(EpollListener::Connection { evset, .. }) = self.listener_map.get_mut(&fd) {
+            if *evset != new_evset {
+                // If the set of events that the connection is interested in has changed,
+                // we need to update its epoll listener.
+                debug!(
+                    "vsock: updating listener for (lp={}, pp={}): old={:?}, new={:?}",
+                    key.local_port, key.peer_port, *evset, new_evset
+                );
+
+                *evset = new_evset;
+                epoll::ctl(
+                    self.epoll_file.as_raw_fd(),
+                    epoll::ControlOptions::EPOLL_CTL_MOD,
                     fd,
-                    EpollListener::Connection {
-                        key,
-                        evset: new_evset,
-                    },
+                    epoll::Event::new(new_evset, fd as u64),
                 )
                 .unwrap_or_else(|err| {
-                    self.kill_connection(key);
+                    // This really shouldn't happen, like, ever. However, "famous last
+                    // words" and all that, so let's just kill it with fire, and walk away.
+                    self.mark_reset_pending(key, had_rx || has_rx);
                     error!(
                         "vsock: error updating epoll listener for (lp={}, pp={}): {err}",
                         key.local_port, key.peer_port
                     );
                 });
             }
+        } else {
+            // The connection had previously asked to be removed from the listener map (by
+            // returning an empty event set via `get_polled_fd()`), but now wants back in.
+            self.add_listener(
+                fd,
+                EpollListener::Connection {
+                    key,
+                    evset: new_evset,
+                },
+            )
+            .unwrap_or_else(|err| {
+                self.mark_reset_pending(key, had_rx || has_rx);
+                error!(
+                    "vsock: error updating epoll listener for (lp={}, pp={}): {err}",
+                    key.local_port, key.peer_port
+                );
+            });
         }
     }
 
-    /// Check if any connections have timed out, and if so, schedule them for immediate
-    /// termination.
-    fn sweep_killq(&mut self) {
-        while let Some(key) = self.killq.pop() {
-            // Connections don't get removed from the kill queue when their kill timer is
-            // disarmed, since that would be a costly operation. This means we must check if
-            // the connection has indeed expired, prior to killing it.
-            let mut kill = false;
-            self.conn_map
-                .entry(key)
-                .and_modify(|conn| kill = conn.has_expired());
-            if kill {
+    /// Terminate connections whose expiry deadline has elapsed at `now`.
+    fn expire_connections(&mut self, now: Instant) {
+        while let Some(&(deadline, key)) = self.expiries.first() {
+            if deadline > now {
+                break;
+            }
+            self.expiries.pop_first();
+            if let Some(ConnectionEntry::Live(conn)) = self.conn_map.get(&key)
+                && conn.is_unsent_local_init()
+            {
+                self.remove_connection(key);
+            } else {
                 self.kill_connection(key);
             }
         }
+    }
 
-        if self.killq.is_empty() && !self.killq.is_synced() {
-            self.killq = MuxerKillQ::from_conn_map(&self.conn_map);
-            // If we've just re-created the kill queue, we can sweep it again; maybe there's
-            // more to kill.
-            self.sweep_killq();
-        }
+    fn fill_rst(&self, pkt: &mut VsockPacket, socket_type: u16, local_port: u32, peer_port: u32) {
+        pkt.set_op(uapi::VSOCK_OP_RST)
+            .set_src_cid(uapi::VSOCK_HOST_CID)
+            .set_dst_cid(self.cid)
+            .set_src_port(local_port)
+            .set_dst_port(peer_port)
+            .set_len(0)
+            .set_type(socket_type)
+            .set_flags(0)
+            .set_buf_alloc(0)
+            .set_fwd_cnt(0);
     }
 
     /// Enqueue an RST packet into `self.rxq`.
@@ -980,11 +1072,10 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
-    use std::{assert_matches, fs, thread};
+    use std::{assert_matches, fs};
 
     use virtio_queue::QueueOwnedT;
 
-    use super::super::super::csm::defs as csm_defs;
     use super::super::super::tests::TestContext as VsockTestContext;
     use super::*;
 
@@ -1002,6 +1093,23 @@ mod tests {
 
     const PEER_CID: u32 = 3;
     const PEER_BUF_ALLOC: u32 = 64 * 1024;
+
+    fn assert_peer_closed(stream: &mut UnixStream) {
+        // Wait out any parallel test subprocess between fork() and exec() holding a copy of the
+        // closed CLOEXEC descriptor.
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(stream.read_to_end(&mut Vec::new()).unwrap(), 0);
+    }
+
+    fn close_stream(stream: UnixStream) {
+        // Shut down both sides before dropping so EPOLLIN and EPOLLHUP are visible to the peer
+        // even while a parallel test subprocess still holds an inherited CLOEXEC descriptor.
+        stream.shutdown(Shutdown::Both).unwrap();
+        drop(stream);
+    }
 
     struct MuxerTestContext {
         _vsock_test_ctx: VsockTestContext,
@@ -1449,7 +1557,7 @@ mod tests {
                 local_port: port,
                 peer_port: port,
             };
-            conn_map.insert(key, conn);
+            conn_map.insert(key, ConnectionEntry::Live(conn));
         }
 
         let keys = |mut rxq: MuxerRxQ| {
@@ -1507,14 +1615,11 @@ mod tests {
     fn test_local_close() {
         let peer_port = 1025;
         let mut ctx = MuxerTestContext::new("local_close");
-        let local_port;
-        {
-            let (_stream, local_port_) = ctx.local_connect(peer_port);
-            local_port = local_port_;
-        }
-        // Local var `_stream` was now dropped, thus closing the local stream. After the muxer gets
-        // notified via EPOLLIN, it should attempt to gracefully shutdown the connection, issuing a
-        // VSOCK_OP_SHUTDOWN with both no-more-send and no-more-recv indications set.
+        let (stream, local_port) = ctx.local_connect(peer_port);
+        close_stream(stream);
+        // After the local stream closes and the muxer gets notified via EPOLLIN, it should attempt
+        // to gracefully shutdown the connection, issuing a VSOCK_OP_SHUTDOWN with both
+        // no-more-send and no-more-recv indications set.
         ctx.notify_muxer();
         assert!(ctx.muxer.has_pending_rx());
         ctx.recv();
@@ -1659,8 +1764,7 @@ mod tests {
         assert!(!ctx.muxer.conn_map.contains_key(&key));
 
         // The muxer should also drop / close the local Unix socket for this connection.
-        let mut buf = vec![0u8; 16];
-        assert_eq!(stream.read(buf.as_mut_slice()).unwrap(), 0);
+        assert_peer_closed(&mut stream);
     }
 
     #[test]
@@ -1773,70 +1877,316 @@ mod tests {
     }
 
     #[test]
-    fn test_muxer_killq() {
-        let mut ctx = MuxerTestContext::new("muxer_killq");
+    fn test_muxer_expiries() {
+        let mut ctx = MuxerTestContext::new("muxer_expiries");
         let local_port = 1026;
-        let peer_port_first = 1025;
-        let peer_port_last = peer_port_first + defs::MUXER_KILLQ_SIZE;
+        let peer_port_first = 1025u32;
+        let count = 130u32;
         let mut listener = ctx.create_local_listener(local_port);
 
-        for peer_port in peer_port_first..=peer_port_last {
-            ctx.init_pkt(local_port, peer_port as u32, uapi::VSOCK_OP_REQUEST);
+        for peer_port in peer_port_first..peer_port_first + count {
+            ctx.init_pkt(local_port, peer_port, uapi::VSOCK_OP_REQUEST);
             ctx.send();
             ctx.notify_muxer();
             ctx.recv();
             assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RESPONSE);
-            assert_eq!(ctx.pkt.src_port(), local_port);
-            assert_eq!(ctx.pkt.dst_port(), peer_port as u32);
-            {
-                let _stream = listener.accept();
-            }
+            close_stream(listener.accept());
             ctx.notify_muxer();
             ctx.recv();
             assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_SHUTDOWN);
-            assert_eq!(ctx.pkt.src_port(), local_port);
-            assert_eq!(ctx.pkt.dst_port(), peer_port as u32);
-            // The kill queue should be synchronized, up until the `defs::MUXER_KILLQ_SIZE`th
-            // connection we schedule for termination.
-            assert_eq!(
-                ctx.muxer.killq.is_synced(),
-                peer_port < peer_port_first + defs::MUXER_KILLQ_SIZE
-            );
         }
 
-        assert!(!ctx.muxer.killq.is_synced());
+        assert_eq!(ctx.muxer.expiries.len(), count as usize);
         assert!(!ctx.muxer.has_pending_rx());
 
-        // Wait for the kill timers to expire.
-        thread::sleep(Duration::from_millis(csm_defs::CONN_SHUTDOWN_TIMEOUT_MS));
+        let last_deadline = ctx.muxer.expiries.last().unwrap().0;
+        ctx.muxer.expire_connections(last_deadline);
 
-        // Trigger a kill queue sweep, by requesting a new connection.
-        ctx.init_pkt(
-            local_port,
-            peer_port_last as u32 + 1,
-            uapi::VSOCK_OP_REQUEST,
-        );
-        ctx.send();
-
-        // After sweeping the kill queue, it should now be synced (assuming the RX queue is larger
-        // than the kill queue, since an RST packet will be queued for each killed connection).
-        assert!(ctx.muxer.killq.is_synced());
+        assert!(ctx.muxer.expiries.is_empty());
         assert!(ctx.muxer.has_pending_rx());
-        // There should be `defs::MUXER_KILLQ_SIZE` RSTs in the RX queue, from terminating the
-        // dying connections in the recent killq sweep.
-        for _p in peer_port_first..peer_port_last {
+        for _ in 0..count {
             ctx.recv();
             assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
             assert_eq!(ctx.pkt.src_port(), local_port);
         }
 
-        // There should be one more packet in the RX queue: the connection response our request
-        // that triggered the kill queue sweep.
+        assert!(!ctx.muxer.has_pending_rx());
+        assert!(ctx.muxer.conn_map.is_empty());
+    }
+
+    #[test]
+    fn test_kill_closes_host_socket_before_rst() {
+        let mut ctx = MuxerTestContext::new("kill_closes_socket");
+        let (mut stream, local_port) = ctx.local_connect(7);
+        let key = ConnMapKey {
+            socket_type: uapi::VSOCK_TYPE_STREAM,
+            local_port,
+            peer_port: 7,
+        };
+
+        for port in 0..defs::MUXER_RXQ_SIZE as u32 {
+            ctx.muxer.enq_rst(port, 1, key.socket_type);
+        }
+
+        // Killing the connection must drop its host socket and epoll listener right away,
+        // even when the RX queue is full and the guest has not provided an RX buffer.
+        ctx.muxer.kill_connection(key);
+        assert_peer_closed(&mut stream);
+        assert_eq!(ctx.count_epoll_listeners(), (0, 0));
+        assert_eq!(ctx.muxer.local_port_map.get(&local_port), Some(&7));
+        assert!(!ctx.muxer.rxq.is_synced());
+
+        for _ in 0..defs::MUXER_RXQ_SIZE {
+            ctx.recv();
+            assert_eq!(ctx.pkt.dst_port(), 1);
+        }
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
+        assert_eq!(ctx.pkt.src_port(), local_port);
+        assert!(!ctx.muxer.local_port_map.contains_key(&local_port));
+        assert!(!ctx.muxer.has_pending_rx());
+    }
+
+    #[test]
+    fn test_guest_reset_cancels_reset_pending() {
+        let mut ctx = MuxerTestContext::new("guest_reset_cancels_pending");
+        let mut listener = ctx.create_local_listener(7);
+        let key = ConnMapKey {
+            socket_type: uapi::VSOCK_TYPE_STREAM,
+            local_port: 7,
+            peer_port: 8,
+        };
+        ctx.init_pkt(7, 8, uapi::VSOCK_OP_REQUEST);
+        ctx.send();
+        let mut first = listener.accept();
+        ctx.recv();
+        ctx.muxer.kill_connection(key);
+        assert_peer_closed(&mut first);
+
+        // Guest RST removes the pending reset before a reused port pair is accepted.
+        ctx.init_pkt(7, 8, uapi::VSOCK_OP_RST);
+        ctx.send();
+        ctx.init_pkt(7, 8, uapi::VSOCK_OP_REQUEST);
+        ctx.send();
+        let _second = listener.accept();
         ctx.recv();
         assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RESPONSE);
-        assert_eq!(ctx.pkt.dst_port(), peer_port_last as u32 + 1);
+        assert_matches!(ctx.muxer.recv_pkt(&mut ctx.pkt), Err(VsockError::NoData));
+    }
 
+    #[test]
+    fn test_host_closed_releases_socket_immediately() {
+        let mut ctx = MuxerTestContext::new("host_closed_releases_socket");
+        let (stream_a, port_a) = ctx.local_connect(7);
+        let (stream_b, port_b) = ctx.local_connect(8);
+        let key_a = ConnMapKey {
+            socket_type: uapi::VSOCK_TYPE_STREAM,
+            local_port: port_a,
+            peer_port: 7,
+        };
+        let key_b = ConnMapKey {
+            socket_type: uapi::VSOCK_TYPE_STREAM,
+            local_port: port_b,
+            peer_port: 8,
+        };
+
+        close_stream(stream_a);
+        close_stream(stream_b);
+        ctx.notify_muxer();
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_SHUTDOWN);
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_SHUTDOWN);
+
+        assert_eq!(ctx.count_epoll_listeners(), (0, 0));
+        assert!(matches!(
+            ctx.muxer.conn_map.get(&key_a),
+            Some(ConnectionEntry::HostClosed(_))
+        ));
+        assert!(matches!(
+            ctx.muxer.conn_map.get(&key_b),
+            Some(ConnectionEntry::HostClosed(_))
+        ));
+        assert_eq!(ctx.muxer.expiries.len(), 2);
+
+        // Guest SEND shutdown completes teardown of connection A.
+        ctx.init_pkt(port_a, 7, uapi::VSOCK_OP_SHUTDOWN)
+            .set_flag(uapi::VSOCK_FLAGS_SHUTDOWN_SEND);
+        ctx.send();
+        assert_eq!(ctx.muxer.expiries.len(), 1);
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
+        assert_eq!(ctx.pkt.src_port(), port_a);
+        assert!(!ctx.muxer.conn_map.contains_key(&key_a));
+
+        // Expiry completes teardown of connection B.
+        let deadline = ctx.muxer.expiries.first().unwrap().0;
+        ctx.muxer.expire_connections(deadline);
+        assert!(ctx.muxer.expiries.is_empty());
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
+        assert_eq!(ctx.pkt.src_port(), port_b);
+        assert!(ctx.muxer.conn_map.is_empty());
+    }
+
+    #[test]
+    fn test_peer_shutdown_closes_host_socket_before_rst() {
+        let mut ctx = MuxerTestContext::new("peer_shutdown_closes_socket");
+        let mut listener = ctx.create_local_listener(1026);
+        ctx.init_pkt(1026, 1025, uapi::VSOCK_OP_REQUEST);
+        ctx.send();
+        let mut stream = listener.accept();
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RESPONSE);
+
+        ctx.init_pkt(1026, 1025, uapi::VSOCK_OP_SHUTDOWN)
+            .set_flag(uapi::VSOCK_FLAGS_SHUTDOWN_SEND)
+            .set_flag(uapi::VSOCK_FLAGS_SHUTDOWN_RCV);
+        ctx.send();
+
+        // Host socket closes immediately, before the guest supplies an RX buffer for RST.
+        assert_peer_closed(&mut stream);
+        assert_eq!(ctx.count_epoll_listeners(), (0, 0));
+
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
+        assert!(ctx.muxer.conn_map.is_empty());
+    }
+
+    #[test]
+    fn test_local_init_hangup_after_request_closes_socket_and_resets() {
+        let mut ctx = MuxerTestContext::new("local_init_hangup_after_req");
+        let mut stream = UnixStream::connect(&ctx.muxer.host_sock_path).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        stream.write_all(b"CONNECT 8\n").unwrap();
+        ctx.notify_muxer();
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_REQUEST);
+        let local_port = ctx.pkt.src_port();
+        assert_eq!(ctx.count_epoll_listeners(), (0, 1));
+        assert_eq!(ctx.muxer.expiries.len(), 1);
+
+        // Host closes while waiting for the guest's VSOCK_OP_RESPONSE.
+        close_stream(stream);
+        ctx.notify_muxer();
+        assert_eq!(ctx.count_epoll_listeners(), (0, 0));
+        assert!(ctx.muxer.expiries.is_empty());
+        assert_eq!(ctx.muxer.local_port_map.get(&local_port), Some(&8));
+
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
+        assert_eq!(ctx.pkt.src_port(), local_port);
+        assert_eq!(ctx.pkt.dst_port(), 8);
+        assert!(ctx.muxer.conn_map.is_empty());
+        assert!(!ctx.muxer.local_port_map.contains_key(&local_port));
+    }
+
+    #[test]
+    fn test_local_init_hangup_before_request_removes_connection() {
+        let mut ctx = MuxerTestContext::new("local_init_hangup_before_req");
+        let mut stream = UnixStream::connect(&ctx.muxer.host_sock_path).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        stream.write_all(b"CONNECT 8\n").unwrap();
+        ctx.notify_muxer();
+        assert_eq!(ctx.muxer.conn_map.len(), 1);
+        assert_eq!(ctx.muxer.expiries.len(), 1);
+
+        // Host closes before VSOCK_OP_REQUEST was delivered to the guest.
+        close_stream(stream);
+        ctx.notify_muxer();
+        assert!(ctx.muxer.conn_map.is_empty());
+        assert!(ctx.muxer.expiries.is_empty());
+        assert!(ctx.muxer.local_port_map.is_empty());
+        assert_eq!(ctx.count_epoll_listeners(), (0, 0));
         assert!(!ctx.muxer.has_pending_rx());
+        assert_matches!(ctx.muxer.recv_pkt(&mut ctx.pkt), Err(VsockError::NoData));
+    }
+
+    #[test]
+    fn test_local_init_expiry_before_and_after_request() {
+        let mut ctx = MuxerTestContext::new("local_init_expiry");
+
+        // An unsent request expires without queueing RST and leaves no pending RX, even when the
+        // RX queue still holds stale entries or has lost sync.
+        let mut unsent = UnixStream::connect(&ctx.muxer.host_sock_path).unwrap();
+        unsent.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        unsent.write_all(b"CONNECT 8\n").unwrap();
+        ctx.notify_muxer();
+        let unsent_port = ctx.muxer.local_port_last;
+        assert!(ctx.muxer.has_pending_rx());
+
+        let deadline = ctx.muxer.expiries.first().unwrap().0;
+        ctx.muxer.expire_connections(deadline);
+        assert_peer_closed(&mut unsent);
+        assert_eq!(ctx.count_epoll_listeners(), (0, 0));
+        assert!(ctx.muxer.expiries.is_empty());
+        assert!(!ctx.muxer.local_port_map.contains_key(&unsent_port));
+        assert!(!ctx.muxer.has_pending_rx());
+
+        for port in 0..=defs::MUXER_RXQ_SIZE as u32 {
+            ctx.muxer.rxq.push(MuxerRx::ConnRx(ConnMapKey {
+                socket_type: uapi::VSOCK_TYPE_STREAM,
+                local_port: 5000 + port,
+                peer_port: 5000 + port,
+            }));
+        }
+        assert!(!ctx.muxer.rxq.is_synced());
+        assert!(!ctx.muxer.has_pending_rx());
+        assert_matches!(ctx.muxer.recv_pkt(&mut ctx.pkt), Err(VsockError::NoData));
+
+        // A sent request keeps its port reserved until VSOCK_OP_RST is delivered.
+        let mut sent = UnixStream::connect(&ctx.muxer.host_sock_path).unwrap();
+        sent.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        sent.write_all(b"CONNECT 7\n").unwrap();
+        ctx.notify_muxer();
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_REQUEST);
+        let sent_port = ctx.pkt.src_port();
+
+        let deadline = ctx.muxer.expiries.first().unwrap().0;
+        ctx.muxer.expire_connections(deadline);
+        assert_peer_closed(&mut sent);
+        assert_eq!(ctx.count_epoll_listeners(), (0, 0));
+        assert!(ctx.muxer.expiries.is_empty());
+        assert_eq!(ctx.muxer.local_port_map.get(&sent_port), Some(&7));
+        assert!(ctx.muxer.has_pending_rx());
+
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
+        assert_eq!(ctx.pkt.src_port(), sent_port);
+        assert_eq!(ctx.pkt.dst_port(), 7);
+        assert!(ctx.muxer.conn_map.is_empty());
+        assert!(!ctx.muxer.has_pending_rx());
+    }
+
+    #[test]
+    fn test_local_init_write_half_close_still_completes() {
+        let mut ctx = MuxerTestContext::new("local_init_half_close");
+        let mut stream = UnixStream::connect(&ctx.muxer.host_sock_path).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        stream.write_all(b"CONNECT 9\n").unwrap();
+        ctx.notify_muxer();
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_REQUEST);
+        let local_port = ctx.pkt.src_port();
+
+        // Half-closing only the host write side must not trigger EPOLLHUP teardown.
+        stream.shutdown(Shutdown::Write).unwrap();
+        ctx.notify_muxer();
+        assert_eq!(ctx.muxer.conn_map.len(), 1);
+
+        ctx.init_pkt(local_port, 9, uapi::VSOCK_OP_RESPONSE);
+        ctx.send();
+        assert!(ctx.muxer.expiries.is_empty());
+        assert_eq!(ctx.muxer.next_expiry(), None);
+        let mut buf = [0u8; 32];
+        let len = stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..len], format!("OK {local_port}\n").as_bytes());
     }
 
     #[test]
@@ -1856,7 +2206,9 @@ mod tests {
             local_port,
             peer_port,
         };
-        let conn = ctx.muxer.conn_map.get_mut(&key).unwrap();
+        let Some(ConnectionEntry::Live(conn)) = ctx.muxer.conn_map.get_mut(&key) else {
+            panic!("expected a live connection");
+        };
 
         // Check that fwd_cnt is 0 - "OK ..." was not accounted for.
         assert_eq!(conn.fwd_cnt().0, 0);
@@ -1883,7 +2235,9 @@ mod tests {
             local_port,
             peer_port,
         };
-        let conn = ctx.muxer.conn_map.get_mut(&key).unwrap();
+        let Some(ConnectionEntry::Live(conn)) = ctx.muxer.conn_map.get_mut(&key) else {
+            panic!("expected a live connection");
+        };
 
         // Forcefully insert another flag.
         conn.insert_credit_update();

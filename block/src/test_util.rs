@@ -4,25 +4,49 @@
 
 //! Shared helpers for block unit tests.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
+use std::process::Command;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{env, thread};
 
-use virtio_bindings::virtio_blk::{VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN};
+use virtio_bindings::virtio_blk::{
+    VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+    VIRTIO_BLK_T_WRITE_ZEROES,
+};
 use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 use virtio_queue::QueueT;
 use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
 use vm_virtio::queue::testing::VirtQueue;
+use vmm_sys_util::tempdir::TempDir;
 use vmm_sys_util::tempfile::TempFile;
 
+use self::shared::QemuImgCommand;
 use crate::aligned_buffer::AlignedBuffer;
 use crate::async_io::{AsyncIo, AsyncIoCompletion};
-use crate::{Request, SECTOR_SIZE};
+use crate::factory::{DiskOpenOptions, open_disk};
+use crate::{DiskTopology, ImageType, Request, SECTOR_SIZE};
 
 #[path = "../../cloud-hypervisor/tests/common/mod.rs"]
 pub mod shared;
+
+const TEST_SUBPROCESS_ARG: &str = "CH_BLOCK_TEST_SUBPROCESS_ARG";
+
+pub(crate) fn test_subprocess_arg() -> Option<OsString> {
+    env::var_os(TEST_SUBPROCESS_ARG)
+}
+
+pub(crate) fn run_test_subprocess(test_path: &str, arg: impl AsRef<OsStr>) {
+    let (_, test_name) = test_path.split_once("::").unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", test_name])
+        .env(TEST_SUBPROCESS_ARG, arg)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
 
 fn wait_for_completion(io: &mut dyn AsyncIo) -> AsyncIoCompletion {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -84,6 +108,7 @@ pub(crate) fn execute_virtio_blk_request(
     let (request, status_addr) = Request::parse(&mut chain, None);
     assert_eq!(status_addr, Some(GuestAddress(0x9000)));
     let mut request = request.unwrap();
+    request.may_unmap = request_type == VIRTIO_BLK_T_WRITE_ZEROES;
     let result = request
         .execute_async(Arc::clone(mem), disk_size / SECTOR_SIZE, io, &[], user_data)
         .unwrap();
@@ -93,7 +118,11 @@ pub(crate) fn execute_virtio_blk_request(
     }
     let mut completion = wait_for_completion(io);
     assert_eq!(completion.user_data, user_data);
-    assert_eq!(completion.result, len as i32);
+    let expected = match request_type {
+        VIRTIO_BLK_T_DISCARD | VIRTIO_BLK_T_WRITE_ZEROES => 0,
+        _ => len as i32,
+    };
+    assert_eq!(completion.result, expected);
     request
         .complete_async(mem.as_ref(), &mut completion)
         .unwrap();
@@ -163,3 +192,77 @@ macro_rules! require_direct_io {
 }
 
 pub(crate) use require_direct_io;
+
+pub(crate) fn check_direct_io_4k(image_type: ImageType, format: &str, format_options: &str) {
+    require_direct_io!();
+
+    const OFFSET: u64 = 4096;
+    const LENGTH: usize = 8 * 4096;
+    let dir = TempDir::new().unwrap();
+    let path = dir.as_path().join("disk.vmdk");
+    QemuImgCommand::new()
+        .create(format, format_options)
+        .args(&[path.to_str().unwrap(), "64M"])
+        .run(&format!("Failed to create {image_type} image"));
+
+    let disk = open_disk(
+        &DiskOpenOptions {
+            path: &path,
+            readonly: false,
+            direct: true,
+            sparse: true,
+            backing_files: image_type == ImageType::FlatVmdk,
+            disable_io_uring: true,
+            disable_aio: true,
+        },
+        image_type,
+    )
+    .unwrap();
+
+    let expected = match image_type {
+        ImageType::Qcow2 | ImageType::Vhdx => SECTOR_SIZE,
+        _ => {
+            let backing_path = if image_type == ImageType::FlatVmdk {
+                path.with_file_name("disk-flat.vmdk")
+            } else {
+                path
+            };
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(backing_path)
+                .unwrap();
+            DiskTopology::probe(&file).unwrap().logical_block_size
+        }
+    };
+    assert_eq!(disk.topology().logical_block_size, expected);
+
+    let disk_size = disk.logical_size().unwrap();
+    let mut io = disk.create_async_io(4).unwrap();
+    let payload = GuestAddress(0xa000);
+    let mem = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x12000)]).unwrap());
+    let pattern = vec![0xA5; LENGTH];
+    mem.write_slice(&pattern, payload).unwrap();
+    execute_virtio_blk_request(
+        io.as_mut(),
+        &mem,
+        VIRTIO_BLK_T_OUT,
+        OFFSET,
+        (payload, LENGTH),
+        disk_size,
+        1,
+    );
+    execute_virtio_blk_request(
+        io.as_mut(),
+        &mem,
+        VIRTIO_BLK_T_FLUSH,
+        0,
+        (payload, 0),
+        disk_size,
+        2,
+    );
+    assert_eq!(
+        read_disk_range(io.as_mut(), &mem, payload, OFFSET, LENGTH, disk_size),
+        pattern
+    );
+}

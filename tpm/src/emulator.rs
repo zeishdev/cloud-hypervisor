@@ -21,7 +21,7 @@ use crate::{
 };
 
 const TPM_REQ_HDR_SIZE: usize = 10;
-const TPM_DATA_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(100);
+const TPM_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const TPM_RC_INITIALIZE: u32 = 0x100;
 const TPM_BAD_ORDINAL: u32 = 0x0a;
 const TPM_RETRY: u32 = 0x800;
@@ -221,7 +221,7 @@ impl Emulator {
         );
 
         data_socket
-            .set_read_timeout(Some(TPM_DATA_SOCKET_READ_TIMEOUT))
+            .set_read_timeout(Some(TPM_STARTUP_TIMEOUT))
             .map_err(Error::PrepareDataFd)?;
         self.control_socket.set_datafd(data_socket.as_raw_fd());
         self.data_socket = Some(data_socket);
@@ -634,8 +634,11 @@ impl Emulator {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::io::OwnedFd;
     use std::os::unix::net::UnixListener;
+    use std::thread;
 
+    use vmm_sys_util::sock_ctrl_msg::ScmSocket;
     use vmm_sys_util::tempdir::TempDir;
 
     use super::Error::{ControlCmdFailed, InvalidStateBlob};
@@ -656,6 +659,41 @@ mod tests {
             established_bit: false,
         };
         (emulator, swtpm, dir)
+    }
+
+    fn startup_after(delay: Duration) -> Result<()> {
+        let (mut emulator, mut swtpm, _dir) = fake_swtpm(PTM_CAP_SET_DATAFD);
+        swtpm.write_all(&be_bytes(&[TPM_SUCCESS])).unwrap();
+        emulator.prepare_data_fd().unwrap();
+
+        let tpm = thread::spawn(move || {
+            let mut request = [0; 4];
+            let (_, data_fd) = swtpm.recv_with_fd(&mut request).unwrap();
+            assert_eq!(request, (Commands::CmdSetDatafd as u32).to_be_bytes());
+            let mut data_socket = UnixStream::from(OwnedFd::from(data_fd.unwrap()));
+            let mut cmd = [0; TPM2_STARTUP_CLEAR.len()];
+            data_socket.read_exact(&mut cmd).unwrap();
+            assert_eq!(cmd, TPM2_STARTUP_CLEAR);
+            thread::sleep(delay);
+            // TPM_ST_NO_SESSIONS, responseSize 10, TPM_RC_SUCCESS
+            data_socket
+                .write_all(&[0x80, 0x01, 0, 0, 0, 0x0a, 0, 0, 0, 0])
+                .unwrap();
+        });
+
+        let result = emulator.tpm2_startup_clear();
+        tpm.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn test_startup_through_data_fd() {
+        startup_after(Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn test_startup_waits_for_slow_tpm() {
+        startup_after(Duration::from_millis(500)).unwrap();
     }
 
     #[test]

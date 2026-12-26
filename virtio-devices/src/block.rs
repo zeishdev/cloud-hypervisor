@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use std::{io, mem, result, thread};
+use std::{io, result, thread};
 
 use block::async_io::AsyncIo;
 use block::disk_file::AsyncFullDiskFile;
@@ -40,7 +40,7 @@ use rate_limiter::group::{
 use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use util::flatten_error_chain_to_string;
+use util::{cpu_set, flatten_error_chain_to_string};
 use virtio_bindings::virtio_blk::*;
 use virtio_bindings::virtio_config::*;
 use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
@@ -717,32 +717,16 @@ impl BlockEpollHandler {
     }
 
     fn set_queue_thread_affinity(&self) {
-        // Prepare the CPU set the current queue thread is expected to run onto.
-        let cpuset = self.host_cpus.as_ref().map(|host_cpus| {
-            // SAFETY: all zeros is a valid pattern
-            let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
-            // SAFETY: FFI call, trivially safe
-            unsafe { libc::CPU_ZERO(&mut cpuset) };
-            for host_cpu in host_cpus {
-                // SAFETY: FFI call, trivially safe
-                unsafe { libc::CPU_SET(*host_cpu, &mut cpuset) };
-            }
-            cpuset
-        });
-
-        // Schedule the thread to run on the expected CPU set
-        if let Some(cpuset) = cpuset.as_ref() {
-            let cpuset: *const libc::cpu_set_t = cpuset;
-            // SAFETY: FFI call with correct arguments
-            let ret = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), cpuset) };
-
-            if ret != 0 {
-                error!(
-                    "Failed scheduling the virtqueue thread {} on the expected CPU set: {}",
-                    self.queue_index,
-                    io::Error::last_os_error()
-                );
-            }
+        if let Some(cpuset) = self
+            .host_cpus
+            .as_ref()
+            .and_then(|host_cpus| cpu_set::from_cpus(host_cpus.iter().copied()))
+            && let Err(e) = cpu_set::set_thread_affinity(&cpuset)
+        {
+            error!(
+                "Failed scheduling the virtqueue thread {} on the expected CPU set: {}",
+                self.queue_index, e
+            );
         }
     }
 
@@ -1467,15 +1451,19 @@ mod tests {
     use std::fs;
     use std::io::{self, Result as IoResult};
     use std::path::Path;
+    use std::process::Command;
     use std::sync::{Mutex, mpsc};
 
+    use block::ImageType;
     use block::async_io::{AsyncIoCompletion, AsyncIoError, AsyncIoOperation, AsyncIoResult};
+    use block::factory::{DiskOpenOptions, open_disk};
     use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
     use virtio_queue::desc::split::Descriptor;
     use vm_memory::{GuestAddress, GuestMemoryBackend};
     use vm_virtio::AccessType;
     use vm_virtio::queue::testing::VirtQueue as GuestQ;
     use vmm_sys_util::eventfd::EFD_NONBLOCK;
+    use vmm_sys_util::tempdir::TempDir;
 
     use super::*;
 
@@ -1507,28 +1495,36 @@ mod tests {
     }
 
     fn make_block_with_serial(dir: &Path, serial: Option<&str>, num_queues: u16) -> Block {
-        use block::ImageType;
-        use block::factory::{DiskOpenOptions, open_disk};
-
         let path = dir.join("serial.raw");
         fs::write(&path, vec![0u8; 4096]).unwrap();
+        make_block(&path, ImageType::Raw, true, serial, num_queues, None)
+    }
+
+    fn make_block(
+        path: &Path,
+        image_type: ImageType,
+        sparse: bool,
+        serial: Option<&str>,
+        num_queues: u16,
+        guest_block_size: Option<u32>,
+    ) -> Block {
         let disk = open_disk(
             &DiskOpenOptions {
-                path: &path,
+                path,
                 readonly: false,
                 direct: false,
-                sparse: true,
+                sparse,
                 backing_files: false,
                 disable_io_uring: true,
                 disable_aio: true,
             },
-            ImageType::Raw,
+            image_type,
         )
         .unwrap();
         Block::new(
             "serial".to_string(),
             disk,
-            path,
+            path.to_path_buf(),
             false,
             false,
             num_queues,
@@ -1539,17 +1535,84 @@ mod tests {
             EventFd::new(0).unwrap(),
             None,
             BTreeMap::new(),
-            true,
+            sparse,
             LockGranularityChoice::default(),
-            None,
+            guest_block_size,
         )
         .unwrap()
     }
 
     #[test]
-    fn short_serial_is_nul_padded() {
-        use vmm_sys_util::tempdir::TempDir;
+    fn advertises_logical_block_size() {
+        let dir = TempDir::new_with_prefix("/dev/shm/ch-block-size").unwrap();
+        let path = dir.as_path().join("disk.raw");
+        fs::write(&path, [0u8; 4096]).unwrap();
 
+        for (guest_block_size, expected) in [(None, 512), (Some(4096), 4096)] {
+            let block = make_block(&path, ImageType::Raw, true, None, 1, guest_block_size);
+            assert!(has_feature(block.features(), VIRTIO_BLK_F_BLK_SIZE.into()));
+            let mut size = [0; 4];
+            block.read_config(
+                std::mem::offset_of!(VirtioBlockConfig, blk_size) as u64,
+                &mut size,
+            );
+            assert_eq!(u32::from_le_bytes(size), expected);
+        }
+    }
+
+    #[test]
+    fn sparse_features_by_disk_format() {
+        let dir = TempDir::new_with_prefix("/dev/shm/ch-sparse-features").unwrap();
+        for (image_type, format, options, supports_sparse) in [
+            (ImageType::Raw, "raw", &[][..], true),
+            (ImageType::Qcow2, "qcow2", &[][..], true),
+            (
+                ImageType::FixedVhd,
+                "vpc",
+                &["-o", "subformat=fixed"][..],
+                false,
+            ),
+            (ImageType::Vhdx, "vhdx", &[][..], false),
+        ] {
+            let path = dir.as_path().join(format);
+            let output = Command::new("qemu-img")
+                .args(["create", "-f", format])
+                .args(options)
+                .arg(&path)
+                .arg("2M")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            for sparse in [false, true] {
+                let block = make_block(&path, image_type, sparse, None, 1, None);
+                let features = block.features();
+                let discard = supports_sparse && sparse;
+                assert_eq!(
+                    has_feature(features, VIRTIO_BLK_F_DISCARD.into()),
+                    discard,
+                    "{format} sparse={sparse}"
+                );
+                assert_eq!(
+                    has_feature(features, VIRTIO_BLK_F_WRITE_ZEROES.into()),
+                    supports_sparse,
+                    "{format} sparse={sparse}"
+                );
+                assert_eq!(
+                    block.config.write_zeroes_may_unmap,
+                    u8::from(discard),
+                    "{format} sparse={sparse}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_serial_is_nul_padded() {
         let dir = TempDir::new_with_prefix("/dev/shm/ch-serial").unwrap();
         let block = make_block_with_serial(dir.as_path(), Some("abc"), 1);
         assert_eq!(block.serial.len(), VIRTIO_BLK_ID_BYTES as usize);
@@ -1559,8 +1622,6 @@ mod tests {
 
     #[test]
     fn full_length_serial_is_unchanged() {
-        use vmm_sys_util::tempdir::TempDir;
-
         let dir = TempDir::new_with_prefix("/dev/shm/ch-serial").unwrap();
         let serial = "0123456789abcdefghij";
         let block = make_block_with_serial(dir.as_path(), Some(serial), 1);

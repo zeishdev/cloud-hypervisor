@@ -14,7 +14,6 @@
 use std::collections::BTreeMap;
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use std::io::Write;
-use std::mem::zeroed;
 use std::os::unix::thread::JoinHandleExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
@@ -69,7 +68,7 @@ use seccompiler::{BpfProgram, SeccompAction, apply_filter};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracer::trace_scoped;
-use util::flatten_error_chain_to_string;
+use util::{cpu_set, flatten_error_chain_to_string};
 use vm_device::BusDevice;
 use vm_memory::GuestAddress;
 #[cfg(all(target_arch = "aarch64", feature = "guest_debug"))]
@@ -188,6 +187,10 @@ pub enum Error {
 
     #[error("Timeout when waiting for signal to be acknowledged")]
     SignalAcknowledgeTimeout,
+
+    #[cfg(target_arch = "x86_64")]
+    #[error("Error injecting NMI")]
+    InjectNmi(#[source] hypervisor::HypervisorCpuError),
 
     #[error("Error adding CpuManager to MMIO bus")]
     BusError(#[source] vm_device::BusError),
@@ -855,7 +858,6 @@ pub struct CpuManager {
     vm: Arc<dyn hypervisor::Vm>,
     vcpus_kill_signalled: Arc<AtomicBool>,
     vcpus_pause_signalled: Arc<AtomicBool>,
-    vcpus_kick_signalled: Arc<AtomicBool>,
     exit_evt: EventFd,
     guest_exit_evt: EventFd,
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -1111,7 +1113,6 @@ impl CpuManager {
             vm,
             vcpus_kill_signalled: Arc::new(AtomicBool::new(false)),
             vcpus_pause_signalled: Arc::new(AtomicBool::new(false)),
-            vcpus_kick_signalled: Arc::new(AtomicBool::new(false)),
             vcpu_states,
             exit_evt,
             guest_exit_evt,
@@ -1350,7 +1351,6 @@ impl CpuManager {
         let panic_exit_evt = self.exit_evt.try_clone().map_err(Error::EventFdClone)?;
         let vcpus_kill_signalled = Arc::clone(&self.vcpus_kill_signalled);
         let vcpus_pause_signalled = Arc::clone(&self.vcpus_pause_signalled);
-        let vcpus_kick_signalled = Arc::clone(&self.vcpus_kick_signalled);
 
         let mut vcpu_states = self.vcpu_states.lock().unwrap();
 
@@ -1360,18 +1360,10 @@ impl CpuManager {
         let panic_vcpu_run_interrupted = Arc::clone(&vcpu_run_interrupted);
         let vcpu_paused = Arc::clone(&vcpu_states[usize::try_from(vcpu_id).unwrap()].paused);
 
-        // Prepare the CPU set the current vCPU is expected to run onto.
-        let cpuset = self.affinity.get(&vcpu_id).map(|host_cpus| {
-            // SAFETY: all zeros is a valid pattern
-            let mut cpuset: libc::cpu_set_t = unsafe { zeroed() };
-            // SAFETY: FFI call, trivially safe
-            unsafe { libc::CPU_ZERO(&mut cpuset) };
-            for host_cpu in host_cpus {
-                // SAFETY: FFI call, trivially safe
-                unsafe { libc::CPU_SET(*host_cpu, &mut cpuset) };
-            }
-            cpuset
-        });
+        let cpuset = self
+            .affinity
+            .get(&vcpu_id)
+            .and_then(|host_cpus| cpu_set::from_cpus(host_cpus.iter().copied()));
 
         let core_scheduling = self.config.core_scheduling;
         let core_scheduling_group_leader = Arc::clone(&self.core_scheduling_group_leader);
@@ -1385,22 +1377,11 @@ impl CpuManager {
             thread::Builder::new()
                 .name(format!("vcpu{vcpu_id}"))
                 .spawn(move || {
-                    // Schedule the thread to run on the expected CPU set
-                    if let Some(cpuset) = cpuset.as_ref() {
-                        let cpuset: *const libc::cpu_set_t = cpuset;
-                        // SAFETY: FFI call with correct arguments
-                        let ret = unsafe {
-                            libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), cpuset)
-                        };
-
-                        if ret != 0 {
-                            error!(
-                                "Failed scheduling the vCPU {} on the expected CPU set: {}",
-                                vcpu_id,
-                                io::Error::last_os_error()
-                            );
-                            return;
-                        }
+                    if let Some(cpuset) = cpuset.as_ref()
+                        && let Err(e) = cpu_set::set_thread_affinity(cpuset)
+                    {
+                        error!("Failed scheduling the vCPU {vcpu_id} on the expected CPU set: {e}");
+                        return;
                     }
 
                     // Set up core scheduling before seccomp locks down prctl.
@@ -1522,18 +1503,6 @@ impl CpuManager {
                                 }
                                 vcpu_run_interrupted.set(false);
                                 vcpu_paused.set(false);
-                            }
-
-                            if vcpus_kick_signalled.load(Ordering::SeqCst) {
-                                vcpu_run_interrupted.set(true);
-                                #[cfg(target_arch = "x86_64")]
-                                match vcpu.lock().as_ref().unwrap().vcpu.nmi() {
-                                    Ok(()) => {}
-                                    Err(e) => {
-                                        error!("Error when inject nmi {e}");
-                                        break;
-                                    }
-                                }
                             }
 
                             // We've been told to terminate
@@ -1941,8 +1910,8 @@ impl CpuManager {
                     flags: if cpu < self.config.boot_vcpus {
                         1 << MADT_CPU_ENABLE_FLAG
                     } else {
-                        0
-                    } | (1 << MADT_CPU_ONLINE_CAPABLE_FLAG),
+                        1 << MADT_CPU_ONLINE_CAPABLE_FLAG
+                    },
                     _reserved: 0,
                 };
                 madt.append(lapic);
@@ -2534,11 +2503,68 @@ impl CpuManager {
         self.hypervisor.hypervisor_type()
     }
 
-    pub(crate) fn nmi(&mut self) -> Result<()> {
-        self.vcpus_kick_signalled.store(true, Ordering::SeqCst);
-        self.signal_vcpus()?;
-        self.vcpus_kick_signalled.store(false, Ordering::SeqCst);
+    fn pause_vcpus(&mut self) -> Result<()> {
+        // Tell the vCPUs to pause themselves next time they exit
+        self.vcpus_pause_signalled.store(true, Ordering::SeqCst);
 
+        self.signal_vcpus()?;
+
+        // The vCPU thread will change its paused state before parking, wait here for each
+        // activated vCPU change their state to ensure they have parked.
+        for state in self.vcpu_states.lock().unwrap().iter() {
+            if state.active() {
+                // wait for vCPU to update state
+                state.paused.wait(true);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn resume_vcpus(&mut self) {
+        // Ensure that vCPUs keep running after being unpark() in
+        // their run vCPU loop.
+        self.vcpus_pause_signalled.store(false, Ordering::SeqCst);
+
+        let vcpu_states = self.vcpu_states.lock().unwrap();
+
+        // Unpark all the vCPU threads.
+        // Step 1/2: signal each thread
+        for state in vcpu_states.iter() {
+            state.unpark_thread();
+        }
+        // Step 2/2: wait for state ACK
+        for state in vcpu_states.iter() {
+            // wait for vCPU to update state
+            state.paused.wait(false);
+        }
+    }
+
+    pub(crate) fn nmi(&mut self) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let already_paused = self.vcpus_pause_signalled.load(Ordering::SeqCst);
+
+            if !already_paused {
+                self.pause_vcpus()?;
+            }
+
+            let result = self
+                .vcpus
+                .iter()
+                .zip(self.vcpu_states.lock().unwrap().iter())
+                .filter(|(_, state)| state.active())
+                .try_for_each(|(vcpu, _)| {
+                    vcpu.lock().unwrap().vcpu.nmi().map_err(Error::InjectNmi)
+                });
+
+            if !already_paused {
+                self.resume_vcpus();
+            }
+
+            result
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         Ok(())
     }
 }
@@ -2891,23 +2917,9 @@ impl Aml for CpuManager {
 
 impl Pausable for CpuManager {
     fn pause(&mut self) -> result::Result<(), MigratableError> {
-        // Tell the vCPUs to pause themselves next time they exit
-        self.vcpus_pause_signalled.store(true, Ordering::SeqCst);
-
-        self.signal_vcpus()
+        self.pause_vcpus()
             .map_err(MigratableCpuError::SignalVcpus)
-            .map_err(|e| MigratableError::Pause(e.into()))?;
-
-        // The vCPU thread will change its paused state before parking, wait here for each
-        // activated vCPU change their state to ensure they have parked.
-        for state in self.vcpu_states.lock().unwrap().iter() {
-            if state.active() {
-                // wait for vCPU to update state
-                state.paused.wait(true);
-            }
-        }
-
-        Ok(())
+            .map_err(|e| MigratableError::Pause(e.into()))
     }
 
     fn resume(&mut self) -> result::Result<(), MigratableError> {
@@ -2925,26 +2937,7 @@ impl Pausable for CpuManager {
                 .map_err(|e| MigratableError::Resume(e.into()))?;
         }
 
-        // Ensure that vCPUs keep running after being unpark() in
-        // their run vCPU loop.
-        self.vcpus_pause_signalled.store(false, Ordering::SeqCst);
-
-        let vcpu_states = self.vcpu_states.lock().unwrap();
-
-        // Unpark all the vCPU threads.
-        // Step 1/2: signal each thread
-        {
-            for state in vcpu_states.iter() {
-                state.unpark_thread();
-            }
-        }
-        // Step 2/2: wait for state ACK
-        {
-            for state in vcpu_states.iter() {
-                // wait for vCPU to update state
-                state.paused.wait(false);
-            }
-        }
+        self.resume_vcpus();
         Ok(())
     }
 }

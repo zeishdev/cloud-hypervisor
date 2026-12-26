@@ -188,8 +188,6 @@ where
         // Same thing goes for locally-initiated connections that need to yield a connection
         // request.
         if self.pending_rx.remove(PendingRx::Request) {
-            self.expiry =
-                Some(Instant::now() + Duration::from_millis(defs::CONN_REQUEST_TIMEOUT_MS));
             pkt.set_op(uapi::VSOCK_OP_REQUEST);
             return Ok(());
         }
@@ -499,7 +497,7 @@ where
     /// - data can be written to the host stream, and the TX buffer needs to be flushed.
     fn get_polled_evset(&self) -> epoll::Events {
         let mut evset = epoll::Events::empty();
-        if self.stream.tx_state() == TxState::Pending {
+        if self.state != ConnState::Killed && self.stream.tx_state() == TxState::Pending {
             // There's data waiting in the TX buffer, so we are interested in being notified
             // when writing to the host stream wouldn't block.
             evset.insert(epoll::Events::EPOLLOUT);
@@ -508,16 +506,14 @@ where
         // stream, unless we're in a state which doesn't allow moving data from host to guest.
         match self.state {
             ConnState::Killed | ConnState::PeerClosed(true, _) => (),
-            // The host send side is closed but it can still receive guest-to-host data, so the
-            // connection stays alive. Watch for EPOLLHUP (but not EPOLLIN, which would spin on the
-            // read EOF) so that an eventual full host close is still observed while the guest is
-            // idle, rather than leaving the fd unwatched until the next guest write.
-            ConnState::LocalClosed(_, true) => {
+            // Watch for EPOLLHUP (not EPOLLIN) so a full host close is observed while idle,
+            // without spinning on read EOF or reading host data before handshake completion.
+            ConnState::LocalClosed(_, true) | ConnState::LocalInit => {
                 if !self.host_hung_up {
                     evset.insert(epoll::Events::EPOLLHUP);
                 }
             }
-            ConnState::LocalInit | ConnState::PeerInit => (),
+            ConnState::PeerInit => (),
             _ if self.need_credit_update_from_peer() => (),
             _ => evset.insert(epoll::Events::EPOLLIN),
         }
@@ -528,6 +524,14 @@ where
     fn notify(&mut self, evset: epoll::Events) {
         if evset.contains(epoll::Events::EPOLLHUP) {
             self.host_hung_up = true;
+            if self.state == ConnState::LocalInit {
+                if self.pending_rx.remove(PendingRx::Request) {
+                    self.expiry = None;
+                } else {
+                    self.kill();
+                }
+                return;
+            }
             self.pending_rx.insert(PendingRx::Rw);
         }
 
@@ -634,27 +638,9 @@ where
             rx_cnt: Wrapping(0),
             last_fwd_cnt_to_peer: Wrapping(0),
             pending_rx: PendingRxSet::from(PendingRx::Request),
-            expiry: None,
+            expiry: Some(Instant::now() + Duration::from_millis(defs::CONN_REQUEST_TIMEOUT_MS)),
             host_write_shutdown: false,
             host_hung_up: false,
-        }
-    }
-
-    /// Check if there is an expiry (kill) timer set for this connection, sometime in the
-    /// future.
-    pub(crate) fn will_expire(&self) -> bool {
-        match self.expiry {
-            None => false,
-            Some(t) => t > Instant::now(),
-        }
-    }
-
-    /// Check if this connection needs to be scheduled for forceful termination, due to its
-    /// kill timer having expired.
-    pub(crate) fn has_expired(&self) -> bool {
-        match self.expiry {
-            None => false,
-            Some(t) => t <= Instant::now(),
         }
     }
 
@@ -667,12 +653,28 @@ where
     /// connection is asked to yield a packet, via `recv_pkt()`).
     pub(crate) fn kill(&mut self) {
         self.state = ConnState::Killed;
+        self.expiry = None;
         self.pending_rx.insert(PendingRx::Rst);
     }
 
     /// Return the connections state.
     pub(crate) fn state(&self) -> ConnState {
         self.state
+    }
+
+    /// Check whether the connection only has a reset left to deliver to the guest.
+    pub(crate) fn is_reset_pending(&self) -> bool {
+        self.state == ConnState::Killed || self.pending_rx.contains(PendingRx::Rst)
+    }
+
+    /// Check whether a host-initiated connection has not yet sent its request to the guest.
+    pub(crate) fn is_unsent_local_init(&self) -> bool {
+        self.state == ConnState::LocalInit && self.pending_rx.contains(PendingRx::Request)
+    }
+
+    /// Check whether a host-initiated connection hung up before its request reached the guest.
+    pub(crate) fn is_abandoned_local_init(&self) -> bool {
+        self.state == ConnState::LocalInit && self.host_hung_up
     }
 
     /// Send some raw, untracked, data straight to the underlying connected stream.
@@ -1059,22 +1061,19 @@ mod tests {
     #[test]
     fn test_local_request() {
         let mut ctx = CsmTestContext::new(ConnState::LocalInit);
-        // Host-initiated connections should first yield a connection request packet.
+        // Host-initiated connections should first yield a connection request packet, and arm
+        // their timeout timer immediately so requests behind an empty RX queue still expire.
         assert!(ctx.conn.has_pending_rx());
-        // Before yielding the connection request packet, the timeout kill timer shouldn't be
-        // armed.
-        assert!(!ctx.conn.will_expire());
+        assert!(ctx.conn.expiry().is_some_and(|t| t > Instant::now()));
         ctx.recv();
         assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_REQUEST);
-        // Since the request might time-out, the kill timer should now be armed.
-        assert!(ctx.conn.will_expire());
-        assert!(!ctx.conn.has_expired());
+        assert!(ctx.conn.expiry().is_some_and(|t| t > Instant::now()));
         ctx.init_pkt(uapi::VSOCK_OP_RESPONSE, 0);
         ctx.send();
         // Upon receiving a connection response, the connection should have transitioned to the
         // established state, and the kill timer should've been disarmed.
         assert_eq!(ctx.conn.state, ConnState::Established);
-        assert!(!ctx.conn.will_expire());
+        assert_eq!(ctx.conn.expiry(), None);
     }
 
     #[test]
@@ -1082,10 +1081,9 @@ mod tests {
         let mut ctx = CsmTestContext::new(ConnState::LocalInit);
         ctx.recv();
         assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_REQUEST);
-        assert!(ctx.conn.will_expire());
-        assert!(!ctx.conn.has_expired());
+        assert!(ctx.conn.expiry().is_some_and(|t| t > Instant::now()));
         thread::sleep(Duration::from_millis(defs::CONN_REQUEST_TIMEOUT_MS));
-        assert!(ctx.conn.has_expired());
+        assert!(ctx.conn.expiry().is_some_and(|t| t <= Instant::now()));
     }
 
     #[test]
@@ -1214,11 +1212,15 @@ mod tests {
         assert_ne!(ctx.pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV, 0);
 
         // The kill timer should now be armed.
-        assert!(ctx.conn.will_expire());
+        assert!(ctx.conn.expiry().is_some_and(|t| t > Instant::now()));
         assert!(
             ctx.conn.expiry().unwrap()
                 < Instant::now() + Duration::from_millis(defs::CONN_SHUTDOWN_TIMEOUT_MS)
         );
+
+        // Killing the connection disarms the timer.
+        ctx.conn.kill();
+        assert_eq!(ctx.conn.expiry(), None);
     }
 
     #[test]
@@ -1295,7 +1297,7 @@ mod tests {
         assert_ne!(ctx.pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND, 0);
         assert_ne!(ctx.pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV, 0);
         assert_eq!(ctx.conn.state, ConnState::LocalClosed(true, true));
-        assert!(ctx.conn.will_expire());
+        assert!(ctx.conn.expiry().is_some_and(|t| t > Instant::now()));
     }
 
     #[test]
@@ -1319,7 +1321,7 @@ mod tests {
         assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_SHUTDOWN);
         assert_ne!(ctx.pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND, 0);
         assert_ne!(ctx.pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV, 0);
-        assert!(ctx.conn.will_expire());
+        assert!(ctx.conn.expiry().is_some_and(|t| t > Instant::now()));
     }
 
     #[test]
@@ -1650,6 +1652,7 @@ mod tests {
             );
             ctx.notify_epollout();
             assert_eq!(ctx.conn.state, ConnState::Killed);
+            assert!(ctx.conn.get_polled_evset().is_empty());
         }
     }
 

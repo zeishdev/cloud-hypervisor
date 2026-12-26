@@ -18,9 +18,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use super::super::VsockChannel;
-use super::muxer::{ConnMapKey, MuxerRx};
-use super::{MuxerConnection, defs};
+use super::defs;
+use super::muxer::{ConnMapKey, ConnectionEntry, MuxerRx};
 
 /// The muxer RX queue.
 pub(super) struct MuxerRxQ {
@@ -49,7 +48,7 @@ impl MuxerRxQ {
     ///       that have pending RX data. In that case, the muxer will first drain this queue, and
     ///       then try again to build a synchronized one.
     pub(super) fn from_conn_map(
-        conn_map: &HashMap<ConnMapKey, MuxerConnection>,
+        conn_map: &HashMap<ConnMapKey, ConnectionEntry>,
         start: usize,
     ) -> Self {
         let mut q = VecDeque::new();
@@ -129,6 +128,11 @@ impl MuxerRxQ {
     /// Pop an RX item from the front of the queue.
     pub(super) fn pop(&mut self) -> Option<MuxerRx> {
         self.q.pop_front()
+    }
+
+    /// Iterate over the items currently queued.
+    pub(super) fn iter(&self) -> impl Iterator<Item = MuxerRx> + '_ {
+        self.q.iter().copied()
     }
 
     /// Check if the RX queue is synchronized with the connection pool.

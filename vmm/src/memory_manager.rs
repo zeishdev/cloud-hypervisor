@@ -2035,7 +2035,10 @@ impl MemoryManager {
                 epoll_fd,
                 epoll::ControlOptions::EPOLL_CTL_ADD,
                 uffd.fd().as_raw_fd(),
-                epoll::Event::new(epoll::Events::EPOLLIN, idx as u64),
+                epoll::Event::new(
+                    epoll::Events::EPOLLIN | epoll::Events::EPOLLEXCLUSIVE,
+                    idx as u64,
+                ),
             )
             .map_err(io::Error::other)?;
         }
@@ -2096,7 +2099,10 @@ impl MemoryManager {
                         epoll_fd,
                         epoll::ControlOptions::EPOLL_CTL_ADD,
                         uffds[idx].1.fd().as_raw_fd(),
-                        epoll::Event::new(epoll::Events::EPOLLIN, idx as u64),
+                        epoll::Event::new(
+                            epoll::Events::EPOLLIN | epoll::Events::EPOLLEXCLUSIVE,
+                            idx as u64,
+                        ),
                     )
                     .map_err(io::Error::other)?;
                 }
@@ -5045,6 +5051,9 @@ mod tests {
         };
         before.write_obj::<u8>(0x55, GuestAddress(page)).unwrap();
         before
+            .write_slice(&vec![0; page as usize], GuestAddress(6 * page))
+            .unwrap();
+        before
             .write_obj::<u8>(0x77, GuestAddress(12 * page + 9))
             .unwrap();
         let entries = private_guest_ranges(&*before, &source, &source.ranges, 0)
@@ -5076,7 +5085,7 @@ mod tests {
                 .pagemap
                 .private_ranges(host_addr, 16 * page, 0)
                 .unwrap(),
-            vec![page..2 * page, 12 * page..13 * page]
+            vec![page..2 * page, 6 * page..7 * page, 12 * page..13 * page]
         );
     }
 

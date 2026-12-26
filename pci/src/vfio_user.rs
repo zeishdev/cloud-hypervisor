@@ -14,11 +14,11 @@ use thiserror::Error;
 use util::flatten_error_chain_to_string;
 use vfio_bindings::bindings::vfio::*;
 use vfio_ioctls::VfioIrq;
-use vfio_user::{Client, Error as VfioUserError};
+use vfio_user::{Client, DmaMapFlags, Error as VfioUserError};
 use vm_allocator::page_size::get_page_size;
 use vm_allocator::{GuestMemoryNotification, GuestRegion, GuestRegionError, MemorySlotAllocator};
 use vm_device::Resource;
-use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
+use vm_device::dma_mapping::{DmaMappingPermissions, ExternalDmaMapping, ExternalDmaMappingError};
 use vm_device::interrupt::{InterruptManager, InterruptSourceGroup, MsiIrqGroupConfig};
 use vm_memory::{Address, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
@@ -476,7 +476,20 @@ impl<M: GuestAddressSpace + Sync + Send> ExternalDmaMapping for VfioUserDmaMappi
 where
     M::M: GuestMemoryBackend,
 {
-    fn map(&self, iova: u64, gpa: u64, size: u64) -> result::Result<(), ExternalDmaMappingError> {
+    fn map(
+        &self,
+        iova: u64,
+        gpa: u64,
+        size: u64,
+        permissions: DmaMappingPermissions,
+    ) -> result::Result<(), ExternalDmaMappingError> {
+        let flags = match permissions {
+            DmaMappingPermissions::None => return Ok(()),
+            DmaMappingPermissions::Read => DmaMapFlags::READ,
+            DmaMappingPermissions::Write => DmaMapFlags::WRITE,
+            DmaMappingPermissions::ReadWrite => DmaMapFlags::READ | DmaMapFlags::WRITE,
+        };
+
         let mem = self.memory.memory();
         let guest_addr = GuestAddress(gpa);
         let region = mem
@@ -507,7 +520,7 @@ where
         self.client
             .lock()
             .unwrap()
-            .dma_map(offset, iova, size, file_offset.file().as_raw_fd())
+            .dma_map_with_flags(offset, iova, size, file_offset.file().as_raw_fd(), flags)
             .map_err(|e| ExternalDmaMappingError::Map {
                 iova,
                 gpa,
@@ -536,7 +549,7 @@ where
     fn region_added(&self, region: &GuestRegion) {
         if region.file_offset().is_some() {
             let gpa = region.start_addr().raw_value();
-            if let Err(e) = self.map(gpa, gpa, region.len()) {
+            if let Err(e) = self.map(gpa, gpa, region.len(), DmaMappingPermissions::ReadWrite) {
                 error!("FATAL: vfio-user: {}", flatten_error_chain_to_string(&e));
                 process::exit(1);
             }
@@ -559,7 +572,7 @@ mod tests {
     use std::io::Write;
     use std::thread;
 
-    use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, Server, ServerBackend};
+    use vfio_user::{DmaUnmapFlags, IrqInfo, Server, ServerBackend};
     use vmm_sys_util::tempdir::TempDir;
 
     use super::*;

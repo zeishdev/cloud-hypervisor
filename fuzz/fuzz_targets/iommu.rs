@@ -16,7 +16,7 @@ use virtio_devices::{
 };
 use virtio_queue::{Queue, QueueT};
 use vm_allocator::GuestMemory;
-use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
+use vm_device::dma_mapping::{DmaMappingPermissions, ExternalDmaMapping, ExternalDmaMappingError};
 use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend};
 use vm_migration::{Pausable, Snapshottable};
 use vm_virtio::{AccessPlatform, AccessType};
@@ -70,6 +70,7 @@ const STATUS_BUFFER_LEN: u32 = 64;
 const STATUS_TAIL_LEN: u32 = 4;
 const INVALID_DESC_ADDR: u64 = MEM_SIZE as u64 + 0x1000;
 const INVALID_STATUS_ADDR: u64 = MEM_SIZE as u64 + 0x2000;
+const VIRTIO_IOMMU_F_MAP_UNMAP_BIT: u64 = 1 << 2;
 const VIRTIO_IOMMU_F_BYPASS_CONFIG_BIT: u64 = 1 << 6;
 const IOMMU_BYPASS_CONFIG_OFFSET: u64 = 36;
 
@@ -149,8 +150,6 @@ struct FuzzPlan {
     rollback_domain: u32,
     rollback_success_ep: u32,
     ext_fail_map_ep: u32,
-    unmap_fail_domain: u32,
-    ext_fail_unmap_ep: u32,
     detach_ext_domain: u32,
     detach_ext_ep: u32,
     overflow_domain: u32,
@@ -198,8 +197,6 @@ impl FuzzPlan {
             rollback_domain: 336 + (stream.next_u32() % 16),
             rollback_success_ep: 344 + (stream.next_u32() % 8),
             ext_fail_map_ep: 352 + (stream.next_u32() % 8),
-            unmap_fail_domain: 368 + (stream.next_u32() % 16),
-            ext_fail_unmap_ep: 384 + (stream.next_u32() % 8),
             detach_ext_domain: 400 + (stream.next_u32() % 16),
             detach_ext_ep: 416 + (stream.next_u32() % 8),
             overflow_domain: 432 + (stream.next_u32() % 16),
@@ -218,20 +215,22 @@ struct VirtqDesc {
 
 struct FuzzExternalMapping {
     fail_on_map: bool,
-    fail_on_unmap: bool,
 }
 
 impl FuzzExternalMapping {
-    fn new(fail_on_map: bool, fail_on_unmap: bool) -> Self {
-        Self {
-            fail_on_map,
-            fail_on_unmap,
-        }
+    fn new(fail_on_map: bool) -> Self {
+        Self { fail_on_map }
     }
 }
 
 impl ExternalDmaMapping for FuzzExternalMapping {
-    fn map(&self, iova: u64, gpa: u64, size: u64) -> Result<(), ExternalDmaMappingError> {
+    fn map(
+        &self,
+        iova: u64,
+        gpa: u64,
+        size: u64,
+        _permissions: DmaMappingPermissions,
+    ) -> Result<(), ExternalDmaMappingError> {
         if self.fail_on_map {
             Err(ExternalDmaMappingError::Map {
                 iova,
@@ -244,16 +243,10 @@ impl ExternalDmaMapping for FuzzExternalMapping {
         }
     }
 
-    fn unmap(&self, iova: u64, size: u64) -> Result<(), ExternalDmaMappingError> {
-        if self.fail_on_unmap {
-            Err(ExternalDmaMappingError::Unmap {
-                iova,
-                size,
-                source: io::Error::from_raw_os_error(libc::EIO).into(),
-            })
-        } else {
-            Ok(())
-        }
+    // The device exits the process when unmap fails, so a failing
+    // backend would end the fuzzer.
+    fn unmap(&self, _iova: u64, _size: u64) -> Result<(), ExternalDmaMappingError> {
+        Ok(())
     }
 }
 
@@ -289,7 +282,7 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
     iommu.write_config(IOMMU_BYPASS_CONFIG_OFFSET + 1, &[1]);
     iommu.write_config(IOMMU_BYPASS_CONFIG_OFFSET, &[]);
     iommu.write_config(IOMMU_BYPASS_CONFIG_OFFSET, &[1]);
-    iommu.ack_features(VIRTIO_IOMMU_F_BYPASS_CONFIG_BIT);
+    iommu.ack_features(VIRTIO_IOMMU_F_MAP_UNMAP_BIT | VIRTIO_IOMMU_F_BYPASS_CONFIG_BIT);
     iommu.write_config(IOMMU_BYPASS_CONFIG_OFFSET, &[0]);
     let _ = mapping.translate_gva(u32::MAX, 0x1000, 0x100, AccessType::Read);
     iommu.write_config(IOMMU_BYPASS_CONFIG_OFFSET, &[1]);
@@ -310,7 +303,6 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
         fuzz_plan.ext_success_ep_b,
         fuzz_plan.rollback_success_ep,
         fuzz_plan.ext_fail_map_ep,
-        fuzz_plan.ext_fail_unmap_ep,
         fuzz_plan.detach_ext_ep,
     ]) {
         mapping.register_valid_endpoint(endpoint);
@@ -387,7 +379,7 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
         }
     }
     iommu.eject_endpoint(41);
-    let _ = iommu.add_external_mapping(41, Arc::new(FuzzExternalMapping::new(true, false)));
+    let _ = iommu.add_external_mapping(41, Arc::new(FuzzExternalMapping::new(true)));
     iommu.eject_endpoint(u32::MAX);
     iommu.reset();
 
@@ -781,25 +773,6 @@ fn append_guided_chains(chains: &mut Vec<ChainSpec>, plan: &FuzzPlan) {
             VIRTIO_IOMMU_MAP_F_READ | VIRTIO_IOMMU_MAP_F_WRITE,
         )),
         ChainSpec::valid(build_attach_request(
-            plan.unmap_fail_domain,
-            plan.ext_fail_unmap_ep,
-            0,
-            [0; 4],
-        )),
-        ChainSpec::valid(build_map_request(
-            plan.unmap_fail_domain,
-            plan.gap_virt + 6 * PAGE_SIZE,
-            plan.gap_virt + 7 * PAGE_SIZE - 1,
-            plan.gap_phys + 6 * PAGE_SIZE,
-            VIRTIO_IOMMU_MAP_F_READ,
-        )),
-        ChainSpec::valid(build_unmap_request(
-            plan.unmap_fail_domain,
-            plan.gap_virt + 6 * PAGE_SIZE,
-            plan.gap_virt + 7 * PAGE_SIZE - 1,
-            [0; 4],
-        )),
-        ChainSpec::valid(build_attach_request(
             plan.detach_ext_domain,
             plan.detach_ext_ep,
             0,
@@ -1105,28 +1078,24 @@ fn write_u16<M: GuestMemoryBackend>(mem: &M, addr: u64, value: u16) -> Result<()
 }
 
 fn install_external_mappings(iommu: &mut virtio_devices::Iommu, plan: &FuzzPlan) {
-    let mut add = |endpoint, fail_map, fail_unmap| {
+    let mut add = |endpoint, fail_map| {
         iommu
-            .add_external_mapping(
-                endpoint,
-                Arc::new(FuzzExternalMapping::new(fail_map, fail_unmap)),
-            )
+            .add_external_mapping(endpoint, Arc::new(FuzzExternalMapping::new(fail_map)))
             .unwrap();
     };
-    add(1, false, false);
-    add(4, false, false);
-    add(20, false, false);
-    add(21, false, false);
-    add(30, true, false);
-    add(31, false, true);
-    add(40, false, false);
-    add(41, true, false);
-    add(plan.ext_success_ep_a, false, false);
-    add(plan.ext_success_ep_b, false, false);
-    add(plan.rollback_success_ep, false, false);
-    add(plan.ext_fail_map_ep, true, false);
-    add(plan.ext_fail_unmap_ep, false, true);
-    add(plan.detach_ext_ep, false, false);
+    add(1, false);
+    add(4, false);
+    add(20, false);
+    add(21, false);
+    add(30, true);
+    add(31, false);
+    add(40, false);
+    add(41, true);
+    add(plan.ext_success_ep_a, false);
+    add(plan.ext_success_ep_b, false);
+    add(plan.rollback_success_ep, false);
+    add(plan.ext_fail_map_ep, true);
+    add(plan.detach_ext_ep, false);
 }
 
 fn exercise_translation_paths(mapping: &Arc<virtio_devices::IommuMapping>, plan: &FuzzPlan) {

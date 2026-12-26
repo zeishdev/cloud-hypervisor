@@ -9,8 +9,8 @@
 // hence have known dead-code. This annotation silences dead-code
 // related warnings for our quality workflow to pass.
 #![allow(dead_code)]
-use std::fs::{File, OpenOptions, copy};
-use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixListener;
@@ -48,7 +48,7 @@ macro_rules! basic_regular_guest {
 mod common_parallel {
     use std::cell::Cell;
     use std::fs::remove_dir_all;
-    use std::io::{self, SeekFrom};
+    use std::io;
     use std::net::{IpAddr, Ipv4Addr, TcpStream};
     use std::num::NonZeroU32;
     use std::os::unix::net::UnixStream;
@@ -1017,19 +1017,11 @@ mod common_parallel {
         _test_virtio_block(&guest, false, false, true, false, ImageType::Qcow2);
     }
 
-    /// Configuration for QCOW2 multiqueue test image setup
-    enum QcowTestImageConfig {
-        /// Simple QCOW2 image with given size (e.g., "256M")
-        Simple(&'static str),
-        /// QCOW2 overlay with backing file
-        WithBacking,
-    }
-
     /// Helper to run QCOW2 multiqueue stress tests with shared setup/teardown.
     ///
     /// Creates a VM with multiple virtio queues on the test disk, then runs the
     /// provided test closure. Handles VM lifecycle and consistency checks.
-    fn run_multiqueue_qcow2_test<F>(image_config: &QcowTestImageConfig, test_fn: F)
+    fn run_multiqueue_qcow2_test<F>(image_size: &str, test_fn: F)
     where
         F: FnOnce(&Guest) + panic::UnwindSafe,
     {
@@ -1037,36 +1029,10 @@ mod common_parallel {
         let guest = Guest::new(Box::new(disk_config));
         let test_image_path = guest.tmp_dir.as_path().join("test.qcow2");
 
-        // Create test image based on configuration and capture backing checksum if applicable
-        let initial_backing_checksum = match *image_config {
-            QcowTestImageConfig::Simple(size) => {
-                QemuImgCommand::new()
-                    .create("qcow2", "")
-                    .args(&[test_image_path.to_str().unwrap(), size])
-                    .run("Failed to create QCOW2 test image");
-                None
-            }
-            QcowTestImageConfig::WithBacking => {
-                let backing_path = guest.tmp_dir.as_path().join("backing.qcow2");
-                QemuImgCommand::new()
-                    .create("qcow2", "")
-                    .args(&[backing_path.to_str().unwrap(), "256M"])
-                    .run("Failed to create backing QCOW2");
-
-                QemuImgCommand::new()
-                    .create("qcow2", "")
-                    .args(&[
-                        "-b",
-                        backing_path.to_str().unwrap(),
-                        "-F",
-                        "qcow2",
-                        test_image_path.to_str().unwrap(),
-                    ])
-                    .run("Failed to create overlay QCOW2");
-
-                compute_backing_checksum(&test_image_path)
-            }
-        };
+        QemuImgCommand::new()
+            .create("qcow2", "")
+            .args(&[test_image_path.to_str().unwrap(), image_size])
+            .run("Failed to create QCOW2 test image");
 
         let mut child = GuestCommand::new(&guest)
             .args(["--cpus", "boot=8"])
@@ -1083,13 +1049,8 @@ mod common_parallel {
             .args([
                 "--disk",
                 &format!(
-                    "path={},num_queues=8,backing_files={},image_type=qcow2",
+                    "path={},num_queues=8,backing_files=off,image_type=qcow2",
                     test_image_path.to_str().unwrap(),
-                    if initial_backing_checksum.is_some() {
-                        "on"
-                    } else {
-                        "off"
-                    },
                 ),
             ])
             .default_net()
@@ -1111,96 +1072,101 @@ mod common_parallel {
             guest.disk_config.disk(DiskType::OperatingSystem).unwrap(),
             None,
         );
-        disk_check_consistency(&test_image_path, initial_backing_checksum);
+        disk_check_consistency(&test_image_path, None);
     }
 
     #[test]
-    fn test_virtio_block_qcow2_multiqueue_writes() {
-        run_multiqueue_qcow2_test(&QcowTestImageConfig::Simple("256M"), |guest| {
-            assert_eq!(
-                guest
-                    .ssh_command("ls -ll /sys/block/vdc/mq | grep ^d | wc -l")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                8,
-                "Expected 8 queues on vdc"
-            );
-
-            guest
-                .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
-                .expect("Failed to format disk");
-            guest
-                .ssh_command("sudo mkdir -p /mnt/test && sudo mount /dev/vdc /mnt/test")
-                .expect("Failed to mount disk");
-
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 8); do \
-                        sudo dd if=/dev/urandom of=/mnt/test/file$i bs=1M count=32 conv=fsync & \
-                    done; wait",
-                )
-                .expect("Failed to write files in parallel");
-
-            assert_eq!(
-                guest
-                    .ssh_command("ls /mnt/test/file* | wc -l")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                8,
-                "Expected 8 files to be created"
-            );
-
-            guest
-                .ssh_command("sudo rm -f /mnt/test/file*")
-                .expect("Failed to remove files");
-
-            // Do another round of heavy parallel I/O
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 16); do \
-                        sudo dd if=/dev/urandom of=/mnt/test/file$i bs=1M count=16 conv=fsync & \
-                    done; wait",
-                )
-                .expect("Failed to write files in second round");
-
-            assert_eq!(
-                guest
-                    .ssh_command("ls /mnt/test/file* | wc -l")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                16,
-                "Expected 16 files after second round"
-            );
-
-            guest
-                .ssh_command("sudo umount /mnt/test")
-                .expect("Failed to unmount");
+    fn test_virtio_block_qcow2_multiqueue_filesystem() {
+        run_multiqueue_qcow2_test("512M", |guest| {
+            qcow2_multiqueue_writes(guest);
+            qcow2_multiqueue_fsync(guest);
+            qcow2_multiqueue_metadata(guest);
+            qcow2_multiqueue_discard_mount(guest);
+            qcow2_multiqueue_mixed_rw(guest);
+            qcow2_multiqueue_discard_stress(guest);
         });
     }
 
-    #[test]
-    fn test_virtio_block_qcow2_multiqueue_mixed_rw() {
-        run_multiqueue_qcow2_test(&QcowTestImageConfig::Simple("512M"), |guest| {
+    fn qcow2_multiqueue_writes(guest: &Guest) {
+        assert_eq!(
             guest
-                .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
-                .expect("Failed to format disk");
-            guest
-                .ssh_command("sudo mkdir -p /mnt/test && sudo mount /dev/vdc /mnt/test")
-                .expect("Failed to mount disk");
+                .ssh_command("ls -ll /sys/block/vdc/mq | grep ^d | wc -l")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_default(),
+            8,
+            "Expected 8 queues on vdc"
+        );
 
-            guest
-                .ssh_command(
-                    "sudo dd if=/dev/urandom of=/mnt/test/readfile bs=1M count=64 conv=fsync",
-                )
-                .expect("Failed to create initial file");
+        guest
+            .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
+            .expect("Failed to format disk");
+        guest
+            .ssh_command("sudo mkdir -p /mnt/test && sudo mount /dev/vdc /mnt/test")
+            .expect("Failed to mount disk");
 
+        guest
+            .ssh_command(
+                "for i in $(seq 1 8); do \
+                        sudo dd if=/dev/urandom of=/mnt/test/file$i bs=1M count=32 conv=fsync & \
+                    done; wait",
+            )
+            .expect("Failed to write files in parallel");
+
+        assert_eq!(
             guest
+                .ssh_command("ls /mnt/test/file* | wc -l")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_default(),
+            8,
+            "Expected 8 files to be created"
+        );
+
+        guest
+            .ssh_command("sudo rm -f /mnt/test/file*")
+            .expect("Failed to remove files");
+
+        // Do another round of heavy parallel I/O
+        guest
+            .ssh_command(
+                "for i in $(seq 1 16); do \
+                        sudo dd if=/dev/urandom of=/mnt/test/file$i bs=1M count=16 conv=fsync & \
+                    done; wait",
+            )
+            .expect("Failed to write files in second round");
+
+        assert_eq!(
+            guest
+                .ssh_command("ls /mnt/test/file* | wc -l")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_default(),
+            16,
+            "Expected 16 files after second round"
+        );
+
+        guest
+            .ssh_command("sudo umount /mnt/test")
+            .expect("Failed to unmount");
+    }
+
+    fn qcow2_multiqueue_mixed_rw(guest: &Guest) {
+        guest
+            .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
+            .expect("Failed to format disk");
+        guest
+            .ssh_command("sudo mkdir -p /mnt/test && sudo mount /dev/vdc /mnt/test")
+            .expect("Failed to mount disk");
+
+        guest
+            .ssh_command("sudo dd if=/dev/urandom of=/mnt/test/readfile bs=1M count=64 conv=fsync")
+            .expect("Failed to create initial file");
+
+        guest
                 .ssh_command(
                     "for i in $(seq 1 4); do \
                         sudo dd if=/mnt/test/readfile of=/dev/null bs=64K & \
@@ -1209,117 +1175,40 @@ mod common_parallel {
                 )
                 .expect("Failed mixed read/write workload");
 
-            assert_eq!(
-                guest
-                    .ssh_command("ls /mnt/test/writefile* | wc -l")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                4,
-                "Expected 4 write files"
-            );
-
+        assert_eq!(
             guest
-                .ssh_command(
-                    "for i in $(seq 1 4); do \
+                .ssh_command("ls /mnt/test/writefile* | wc -l")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_default(),
+            4,
+            "Expected 4 write files"
+        );
+
+        guest
+            .ssh_command(
+                "for i in $(seq 1 4); do \
                         sudo dd if=/mnt/test/writefile$i of=/dev/null bs=64K & \
                         sudo dd if=/dev/urandom of=/mnt/test/newfile$i bs=1M count=16 conv=fsync & \
                     done; wait",
-                )
-                .expect("Failed second mixed workload");
+            )
+            .expect("Failed second mixed workload");
 
-            guest
-                .ssh_command("sudo umount /mnt/test")
-                .expect("Failed to unmount");
-        });
+        guest
+            .ssh_command("sudo umount /mnt/test")
+            .expect("Failed to unmount");
     }
 
-    #[test]
-    fn test_virtio_block_qcow2_multiqueue_backing() {
-        run_multiqueue_qcow2_test(&QcowTestImageConfig::WithBacking, |guest| {
-            guest
-                .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
-                .expect("Failed to format disk");
-            guest
-                .ssh_command("sudo mkdir -p /mnt/test && sudo mount /dev/vdc /mnt/test")
-                .expect("Failed to mount disk");
+    fn qcow2_multiqueue_fsync(guest: &Guest) {
+        guest
+            .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
+            .expect("Failed to format disk");
+        guest
+            .ssh_command("sudo mkdir -p /mnt/test && sudo mount /dev/vdc /mnt/test")
+            .expect("Failed to mount disk");
 
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 8); do \
-                        sudo dd if=/dev/urandom of=/mnt/test/file$i bs=1M count=16 conv=fsync & \
-                    done; wait",
-                )
-                .expect("Failed to write files");
-
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 8); do \
-                        sudo dd if=/mnt/test/file$i of=/dev/null bs=64K & \
-                        sudo dd if=/dev/urandom of=/mnt/test/new$i bs=1M count=8 conv=fsync & \
-                    done; wait",
-                )
-                .expect("Failed mixed backing/overlay workload");
-
-            assert_eq!(
-                guest
-                    .ssh_command("ls /mnt/test/new* | wc -l")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                8,
-                "Expected 8 new files"
-            );
-
-            guest
-                .ssh_command("sudo umount /mnt/test")
-                .expect("Failed to unmount");
-        });
-    }
-
-    #[test]
-    fn test_virtio_block_qcow2_multiqueue_random_4k() {
-        run_multiqueue_qcow2_test(&QcowTestImageConfig::Simple("256M"), |guest| {
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 8); do \
-                        sudo dd if=/dev/urandom of=/dev/vdc bs=4K count=1000 seek=$((RANDOM % 60000)) conv=notrunc & \
-                    done; wait",
-                )
-                .expect("Failed random 4K writes round 1");
-
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 8); do \
-                        sudo dd if=/dev/urandom of=/dev/vdc bs=4K count=1000 seek=$((RANDOM % 60000)) conv=notrunc & \
-                    done; wait",
-                )
-                .expect("Failed random 4K writes round 2");
-
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 4); do \
-                        sudo dd if=/dev/vdc of=/dev/null bs=4K count=500 skip=$((RANDOM % 60000)) & \
-                        sudo dd if=/dev/urandom of=/dev/vdc bs=4K count=500 seek=$((RANDOM % 60000)) conv=notrunc & \
-                    done; wait",
-                )
-                .expect("Failed mixed random I/O");
-        });
-    }
-
-    #[test]
-    fn test_virtio_block_qcow2_multiqueue_fsync() {
-        run_multiqueue_qcow2_test(&QcowTestImageConfig::Simple("256M"), |guest| {
-            guest
-                .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
-                .expect("Failed to format disk");
-            guest
-                .ssh_command("sudo mkdir -p /mnt/test && sudo mount /dev/vdc /mnt/test")
-                .expect("Failed to mount disk");
-
-            guest
+        guest
                 .ssh_command(
                     "for i in $(seq 1 8); do \
                         (for j in $(seq 1 100); do \
@@ -1329,18 +1218,18 @@ mod common_parallel {
                 )
                 .expect("Failed fsync storm round 1");
 
-            assert_eq!(
-                guest
-                    .ssh_command("ls /mnt/test/file* | wc -l")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                800,
-                "Expected 800 files (8 processes x 100 files)"
-            );
-
+        assert_eq!(
             guest
+                .ssh_command("ls /mnt/test/file* | wc -l")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_default(),
+            800,
+            "Expected 800 files (8 processes x 100 files)"
+        );
+
+        guest
                 .ssh_command(
                     "for i in $(seq 1 8); do \
                         (for j in $(seq 1 50); do \
@@ -1350,76 +1239,73 @@ mod common_parallel {
                 )
                 .expect("Failed fsync storm round 2");
 
-            guest
-                .ssh_command("sudo umount /mnt/test")
-                .expect("Failed to unmount");
-        });
+        guest
+            .ssh_command("sudo umount /mnt/test")
+            .expect("Failed to unmount");
     }
 
-    #[test]
-    fn test_virtio_block_qcow2_multiqueue_metadata() {
-        run_multiqueue_qcow2_test(&QcowTestImageConfig::Simple("256M"), |guest| {
-            guest
-                .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
-                .expect("Failed to format disk");
-            guest
-                .ssh_command("sudo mkdir -p /mnt/test && sudo mount /dev/vdc /mnt/test")
-                .expect("Failed to mount disk");
+    fn qcow2_multiqueue_metadata(guest: &Guest) {
+        guest
+            .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
+            .expect("Failed to format disk");
+        guest
+            .ssh_command("sudo mkdir -p /mnt/test && sudo mount /dev/vdc /mnt/test")
+            .expect("Failed to mount disk");
 
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 8); do \
+        guest
+            .ssh_command(
+                "for i in $(seq 1 8); do \
                         (for j in $(seq 1 50); do \
                             sudo mkdir -p /mnt/test/dir$i/subdir$j; \
                         done) & \
                     done; wait",
-                )
-                .expect("Failed parallel mkdir");
+            )
+            .expect("Failed parallel mkdir");
 
-            let dir_count: u32 = guest
-                .ssh_command("find /mnt/test -type d | wc -l")
-                .expect("Failed to count directories")
-                .trim()
-                .parse()
-                .unwrap_or(0);
-            assert!(
-                dir_count >= 400,
-                "Expected at least 400 directories, got {dir_count}"
-            );
+        let dir_count: u32 = guest
+            .ssh_command("find /mnt/test -type d | wc -l")
+            .expect("Failed to count directories")
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        assert!(
+            dir_count >= 400,
+            "Expected at least 400 directories, got {dir_count}"
+        );
 
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 8); do \
+        guest
+            .ssh_command(
+                "for i in $(seq 1 8); do \
                         (for j in $(seq 1 100); do \
                             sudo touch /mnt/test/dir$i/file$j; \
                         done) & \
                     done; wait",
-                )
-                .expect("Failed parallel touch");
+            )
+            .expect("Failed parallel touch");
 
-            let file_count: u32 = guest
-                .ssh_command("find /mnt/test -type f | wc -l")
-                .expect("Failed to count files")
-                .trim()
-                .parse()
-                .unwrap_or(0);
-            assert!(
-                file_count >= 400,
-                "Expected at least 400 files, got {file_count}"
-            );
+        let file_count: u32 = guest
+            .ssh_command("find /mnt/test -type f | wc -l")
+            .expect("Failed to count files")
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        assert!(
+            file_count >= 400,
+            "Expected at least 400 files, got {file_count}"
+        );
 
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 4); do \
+        guest
+            .ssh_command(
+                "for i in $(seq 1 4); do \
                         sudo rm -rf /mnt/test/dir$i & \
                         (for j in $(seq 1 50); do \
                             sudo touch /mnt/test/newfile${i}_$j; \
                         done) & \
                     done; wait",
-                )
-                .expect("Failed parallel rm + touch");
+            )
+            .expect("Failed parallel rm + touch");
 
-            guest
+        guest
                 .ssh_command(
                     "for i in $(seq 5 8); do \
                         (for j in $(seq 1 25); do \
@@ -1429,193 +1315,119 @@ mod common_parallel {
                 )
                 .expect("Failed parallel rename");
 
-            guest
-                .ssh_command("sync && sudo umount /mnt/test")
-                .expect("Failed to unmount");
-        });
+        guest
+            .ssh_command("sync && sudo umount /mnt/test")
+            .expect("Failed to unmount");
     }
 
-    #[test]
-    fn test_virtio_block_qcow2_multiqueue_discard_mount() {
-        run_multiqueue_qcow2_test(&QcowTestImageConfig::Simple("256M"), |guest| {
-            guest
-                .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
-                .expect("Failed to format disk");
+    fn qcow2_multiqueue_discard_mount(guest: &Guest) {
+        guest
+            .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
+            .expect("Failed to format disk");
 
-            // Mount with discard option to enable automatic TRIM/DISCARD
-            guest
-                .ssh_command("sudo mkdir -p /mnt/test && sudo mount -o discard /dev/vdc /mnt/test")
-                .expect("Failed to mount disk with discard option");
+        // Mount with discard option to enable automatic TRIM/DISCARD
+        guest
+            .ssh_command("sudo mkdir -p /mnt/test && sudo mount -o discard /dev/vdc /mnt/test")
+            .expect("Failed to mount disk with discard option");
 
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 4); do \n\
+        guest
+            .ssh_command(
+                "for i in $(seq 1 4); do \n\
                         sudo dd if=/dev/urandom of=/mnt/test/file$i bs=1M count=32 conv=fsync & \n\
                     done; wait",
-                )
-                .expect("Failed to write files in parallel");
+            )
+            .expect("Failed to write files in parallel");
 
-            assert_eq!(
-                guest
-                    .ssh_command("ls /mnt/test/file* | wc -l")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                4,
-                "Expected 4 files to be created"
-            );
-
+        assert_eq!(
             guest
-                .ssh_command("sudo rm -f /mnt/test/file*")
-                .expect("Failed to remove files");
+                .ssh_command("ls /mnt/test/file* | wc -l")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_default(),
+            4,
+            "Expected 4 files to be created"
+        );
 
-            guest
-                .ssh_command("sudo fstrim -v /mnt/test")
-                .expect("fstrim failed - DISCARD not working");
+        guest
+            .ssh_command("sudo rm -f /mnt/test/file*")
+            .expect("Failed to remove files");
 
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 8); do \n\
+        guest
+            .ssh_command("sudo fstrim -v /mnt/test")
+            .expect("fstrim failed - DISCARD not working");
+
+        guest
+            .ssh_command(
+                "for i in $(seq 1 8); do \n\
                         sudo dd if=/dev/urandom of=/mnt/test/file$i bs=1M count=16 conv=fsync & \n\
                     done; wait",
-                )
-                .expect("Failed to write files in second round");
-
-            assert_eq!(
-                guest
-                    .ssh_command("ls /mnt/test/file* | wc -l")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                8,
-                "Expected 8 files after second round"
-            );
-
-            guest
-                .ssh_command("sudo umount /mnt/test")
-                .expect("Failed to unmount");
-        });
-    }
-    #[test]
-    fn test_virtio_block_qcow2_multiqueue_wide_writes() {
-        run_multiqueue_qcow2_test(&QcowTestImageConfig::Simple("1G"), |guest| {
-            // Scattered write pattern - write to widely separated offsets in parallel.
-            // This should initiate many L2 table allocations simultaneously across different queues.
-            guest
-            .ssh_command(
-                "for i in $(seq 0 7); do \n\
-                    offset=$((i * 128)) \n\
-                    sudo dd if=/dev/urandom of=/dev/vdc bs=1M count=16 seek=$offset conv=notrunc,fsync & \n\
-                done; wait",
             )
-            .expect("Failed to write sparse pattern in parallel");
+            .expect("Failed to write files in second round");
 
-            // Write known patterns to the same sparse locations
+        assert_eq!(
             guest
-            .ssh_command(
-                "for i in $(seq 0 7); do \n\
-                    offset=$((i * 128)) \n\
-                    sudo dd if=/dev/zero of=/dev/vdc bs=1M count=8 seek=$offset conv=notrunc,fsync & \n\
-                done; wait",
-            )
-            .expect("Failed second sparse write pattern");
+                .ssh_command("ls /mnt/test/file* | wc -l")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_default(),
+            8,
+            "Expected 8 files after second round"
+        );
 
-            // Even more aggressive sparse writes with smaller chunks but more of them
-            guest
-            .ssh_command(
-                "for i in $(seq 0 15); do \n\
-                    offset=$((i * 64)) \n\
-                    sudo dd if=/dev/urandom of=/dev/vdc bs=1M count=2 seek=$offset conv=notrunc,fsync & \n\
-                done; wait",
-            )
-            .expect("Failed third sparse write pattern");
-
-            guest
-                .ssh_command("sudo dd if=/dev/vdc of=/dev/null bs=1M count=64")
-                .expect("Failed to read back data after sparse writes");
-        });
+        guest
+            .ssh_command("sudo umount /mnt/test")
+            .expect("Failed to unmount");
     }
 
-    #[test]
-    fn test_virtio_block_qcow2_multiqueue_discard_stress() {
-        run_multiqueue_qcow2_test(&QcowTestImageConfig::Simple("512M"), |guest| {
-            guest
-                .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
-                .expect("Failed to format disk");
-            guest
-                .ssh_command("sudo mkdir -p /mnt/test && sudo mount -o discard /dev/vdc /mnt/test")
-                .expect("Failed to mount disk with discard option");
+    fn qcow2_multiqueue_discard_stress(guest: &Guest) {
+        guest
+            .ssh_command("sudo mkfs.ext4 -F /dev/vdc")
+            .expect("Failed to format disk");
+        guest
+            .ssh_command("sudo mkdir -p /mnt/test && sudo mount -o discard /dev/vdc /mnt/test")
+            .expect("Failed to mount disk with discard option");
 
-            // Round 1: Start background writes while simultaneously doing DISCARD operations
-            // This stresses refcount table locking - writes increment refs, discard decrements
-            guest
-                .ssh_command(
-                    "for i in $(seq 1 4); do \n\
+        // Round 1: Start background writes while simultaneously doing DISCARD operations
+        // This stresses refcount table locking - writes increment refs, discard decrements
+        guest
+            .ssh_command(
+                "for i in $(seq 1 4); do \n\
                         sudo dd if=/dev/urandom of=/mnt/test/file$i bs=1M count=32 & \n\
                     done",
-                )
-                .expect("Failed to start background writes");
+            )
+            .expect("Failed to start background writes");
 
-            guest
-                .ssh_command(
-                    "for i in $(seq 5 8); do \n\
+        guest
+            .ssh_command(
+                "for i in $(seq 5 8); do \n\
                         sudo dd if=/dev/urandom of=/mnt/test/temp$i bs=1M count=16 conv=fsync \n\
                         sudo rm -f /mnt/test/temp$i & \n\
                     done; \n\
                     wait; \n\
                     sudo fstrim -v /mnt/test",
-                )
-                .expect("Failed to do parallel write-delete-discard");
+            )
+            .expect("Failed to do parallel write-delete-discard");
 
+        guest
+            .ssh_command("wait")
+            .expect("Failed to wait for background writes");
+
+        assert_eq!(
             guest
-                .ssh_command("wait")
-                .expect("Failed to wait for background writes");
+                .ssh_command("ls /mnt/test/file* 2>/dev/null | wc -l")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_default(),
+            4,
+            "Expected 4 files after round 1"
+        );
 
-            assert_eq!(
-                guest
-                    .ssh_command("ls /mnt/test/file* 2>/dev/null | wc -l")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                4,
-                "Expected 4 files after round 1"
-            );
-
-            // Round 2: More aggressive - 8 parallel writes with simultaneous blkdiscard on raw device
-            guest
-                .ssh_command("sudo umount /mnt/test")
-                .expect("Failed to unmount");
-
-            guest
-                .ssh_command(
-                    "for i in $(seq 0 7); do \n\
-                        offset=$((i * 64)) \n\
-                        sudo dd if=/dev/urandom of=/dev/vdc bs=1M count=4 seek=$offset conv=notrunc,fsync & \n\
-                    done; wait",
-                )
-                .expect("Failed sparse writes");
-
-            // Now discard half the regions while writing to the other half
-            guest
-                .ssh_command(
-                    "for i in $(seq 0 3); do \n\
-                        offset=$((i * 64 * 1024 * 1024)) \n\
-                        sudo blkdiscard -o $offset -l $((4 * 1024 * 1024)) /dev/vdc & \n\
-                    done; \n\
-                    for i in $(seq 4 7); do \n\
-                        offset=$((i * 64)) \n\
-                        sudo dd if=/dev/zero of=/dev/vdc bs=1M count=4 seek=$offset conv=notrunc,fsync & \n\
-                    done; wait",
-                )
-                .expect("Failed parallel discard and write stress test");
-
-            guest
-                .ssh_command("sudo dd if=/dev/vdc of=/dev/null bs=1M count=128")
-                .expect("Failed to read back data after discard stress");
-        });
+        guest
+            .ssh_command("sudo umount /mnt/test")
+            .expect("Failed to unmount");
     }
 
     #[test]
@@ -1702,150 +1514,6 @@ mod common_parallel {
         let _ = exec_host_command_output(&format!("losetup -d {loop_dev_path}"));
 
         handle_child_output(r, &output);
-    }
-
-    // Direct=on data disk on a 4k sector loop FS, aligned O_DIRECT round trip.
-    fn _test_virtio_block_direct_io_data_disk_4k(image_type: ImageType) {
-        let (qemu_fmt, qemu_options) = match image_type {
-            ImageType::Raw => ("raw", ""),
-            ImageType::Qcow2 => ("qcow2", ""),
-            ImageType::FixedVhd => ("vpc", "subformat=fixed"),
-            ImageType::Vhdx => ("vhdx", ""),
-            ImageType::FlatVmdk => ("vmdk", "subformat=monolithicFlat"),
-            ImageType::Unknown => panic!("unsupported image_type {image_type}"),
-        };
-        let image_type_str = image_type.to_string();
-
-        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
-        let guest = Guest::new(Box::new(disk_config));
-        // The loop backing file needs a real O_DIRECT capable FS, not tmpfs.
-        let mut workloads_path = dirs::home_dir().unwrap();
-        workloads_path.push("workloads");
-        let img_dir = TempDir::new_in(workloads_path.as_path()).unwrap();
-        let fs_img_path = img_dir.as_path().join("fs_4ksec.img");
-
-        assert!(
-            exec_host_command_output(&format!("truncate -s 1G {}", fs_img_path.to_str().unwrap()))
-                .status
-                .success(),
-            "truncate failed"
-        );
-
-        let loop_dev_path = create_loop_device(fs_img_path.to_str().unwrap(), 4096, 20);
-
-        assert!(
-            exec_host_command_output(&format!("mkfs.ext4 -q {loop_dev_path}"))
-                .status
-                .success(),
-            "mkfs.ext4 failed"
-        );
-
-        let mnt_dir = img_dir.as_path().join("mnt");
-        fs::create_dir_all(&mnt_dir).unwrap();
-        assert!(
-            exec_host_command_output(&format!(
-                "mount {} {}",
-                loop_dev_path,
-                mnt_dir.to_str().unwrap()
-            ))
-            .status
-            .success(),
-            "mount failed"
-        );
-
-        let test_disk = mnt_dir.join(format!("data.{image_type_str}"));
-        let res = QemuImgCommand::new()
-            .create(qemu_fmt, qemu_options)
-            .args(&[test_disk.to_str().unwrap(), "64M"])
-            .run("qemu-img create failed");
-        assert!(res.status.success(), "qemu-img create failed: {res:?}");
-
-        let vmdk_backing = if matches!(image_type, ImageType::FlatVmdk) {
-            ",backing_files=on"
-        } else {
-            ""
-        };
-
-        let mut child = GuestCommand::new(&guest)
-            .args(["--cpus", "boot=4"])
-            .args(["--memory", "size=512M"])
-            .default_kernel_cmdline()
-            .default_disks()
-            .args([
-                "--disk",
-                format!(
-                    "path={},direct=on,image_type={image_type_str}{vmdk_backing}",
-                    test_disk.to_str().unwrap()
-                )
-                .as_str(),
-            ])
-            .default_net()
-            .capture_output()
-            .spawn()
-            .unwrap();
-
-        // qcow2 and vhdx report 512 LBS from the on disk format. Raw and
-        // fixed VHD pass through the host 4096.
-        let expected_log_sec: u32 = match image_type {
-            ImageType::Qcow2 | ImageType::Vhdx => 512,
-            _ => 4096,
-        };
-
-        let r = panic::catch_unwind(|| {
-            guest.wait_vm_boot().unwrap();
-
-            let log_sec: u32 = guest
-                .ssh_command("lsblk -t | grep vdc | awk '{print $6}'")
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap_or_default();
-            assert_eq!(log_sec, expected_log_sec, "unexpected logical sector size");
-
-            guest
-                .ssh_command(
-                    "sudo dd if=/dev/urandom of=/tmp/pattern bs=4096 count=8 && \
-                     sudo dd if=/tmp/pattern of=/dev/vdc bs=4096 count=8 seek=1 \
-                         oflag=direct conv=fsync && \
-                     sudo dd if=/dev/vdc of=/tmp/readback bs=4096 count=8 skip=1 \
-                         iflag=direct && \
-                     cmp /tmp/pattern /tmp/readback",
-                )
-                .expect("aligned 4k direct IO round trip failed");
-        });
-
-        kill_child(&mut child);
-        let output = child.wait_with_output().unwrap();
-
-        let _ = exec_host_command_output(&format!("umount {}", mnt_dir.to_str().unwrap()));
-        let _ = exec_host_command_output(&format!("losetup -d {loop_dev_path}"));
-
-        handle_child_output(r, &output);
-    }
-
-    #[test]
-    fn test_virtio_block_direct_io_data_disk_4k_raw() {
-        _test_virtio_block_direct_io_data_disk_4k(ImageType::Raw);
-    }
-
-    #[test]
-    fn test_virtio_block_direct_io_data_disk_4k_qcow2() {
-        _test_virtio_block_direct_io_data_disk_4k(ImageType::Qcow2);
-    }
-
-    #[test]
-    fn test_virtio_block_direct_io_data_disk_4k_vhd() {
-        _test_virtio_block_direct_io_data_disk_4k(ImageType::FixedVhd);
-    }
-
-    #[test]
-    fn test_virtio_block_direct_io_data_disk_4k_vhdx() {
-        _test_virtio_block_direct_io_data_disk_4k(ImageType::Vhdx);
-    }
-
-    #[test]
-    fn test_virtio_block_direct_io_data_disk_4k_vmdk() {
-        _test_virtio_block_direct_io_data_disk_4k(ImageType::FlatVmdk);
     }
 
     fn _test_virtio_block_guest_block_size(image_type: ImageType, direct: bool) {
@@ -1958,249 +1626,6 @@ mod common_parallel {
     #[test]
     fn test_virtio_block_guest_block_size_raw_direct() {
         _test_virtio_block_guest_block_size(ImageType::Raw, true);
-    }
-
-    #[test]
-    fn test_virtio_block_qcow2_dirty_bit_unclean_shutdown() {
-        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME_QCOW2.to_string());
-        let guest = Guest::new(Box::new(disk_config));
-        let test_image_path = guest.tmp_dir.as_path().join("test-dirty.qcow2");
-        let original_image = guest.disk_config.disk(DiskType::OperatingSystem).unwrap();
-
-        copy(original_image, &test_image_path).expect("Failed to copy qcow2 image");
-
-        assert_eq!(
-            check_dirty_flag(&test_image_path).expect("Failed to check dirty flag"),
-            Some(false),
-            "Image should start with dirty bit cleared"
-        );
-
-        let mut child = GuestCommand::new(&guest)
-            .default_cpus()
-            .default_memory()
-            .default_kernel_cmdline()
-            .args([
-                "--disk",
-                &format!(
-                    "path={},image_type=qcow2",
-                    test_image_path.to_str().unwrap()
-                ),
-            ])
-            .default_cloudinit_disk()
-            .default_net()
-            .capture_output()
-            .spawn()
-            .unwrap();
-
-        let r = panic::catch_unwind(|| {
-            guest.wait_vm_boot().unwrap();
-
-            assert_eq!(
-                check_dirty_flag(&test_image_path).expect("Failed to check dirty flag"),
-                Some(true),
-                "Dirty bit should be set while VM is running"
-            );
-        });
-
-        if r.is_err() {
-            let _ = child.kill();
-            let output = child.wait_with_output().unwrap();
-            handle_child_output(r, &output);
-            return;
-        }
-
-        // Simulate unclean shutdown with SIGKILL
-        let _ = unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
-        let _ = child.wait();
-
-        assert_eq!(
-            check_dirty_flag(&test_image_path).expect("Failed to check dirty flag"),
-            Some(true),
-            "Dirty bit should remain set after unclean shutdown"
-        );
-    }
-
-    #[test]
-    fn test_virtio_block_qcow2_dirty_bit_clean_shutdown() {
-        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME_QCOW2.to_string());
-        let guest = Guest::new(Box::new(disk_config));
-        let test_image_path = guest.tmp_dir.as_path().join("test-dirty.qcow2");
-        let original_image = guest.disk_config.disk(DiskType::OperatingSystem).unwrap();
-
-        copy(original_image, &test_image_path).expect("Failed to copy qcow2 image");
-
-        assert_eq!(
-            check_dirty_flag(&test_image_path).expect("Failed to check dirty flag"),
-            Some(false),
-            "Image should start with dirty bit cleared"
-        );
-
-        let mut child = GuestCommand::new(&guest)
-            .default_cpus()
-            .default_memory()
-            .default_kernel_cmdline()
-            .args([
-                "--disk",
-                &format!(
-                    "path={},image_type=qcow2",
-                    test_image_path.to_str().unwrap()
-                ),
-            ])
-            .default_cloudinit_disk()
-            .default_net()
-            .capture_output()
-            .spawn()
-            .unwrap();
-
-        let r = panic::catch_unwind(|| {
-            guest.wait_vm_boot().unwrap();
-
-            assert_eq!(
-                check_dirty_flag(&test_image_path).expect("Failed to check dirty flag"),
-                Some(true),
-                "Dirty bit should be set while VM is running"
-            );
-        });
-
-        // Clean shutdown using SIGTERM
-        kill_child(&mut child);
-
-        if r.is_err() {
-            let output = child.wait_with_output().unwrap();
-            handle_child_output(r, &output);
-            return;
-        }
-
-        let _ = child.wait();
-
-        disk_check_consistency(&test_image_path, None);
-    }
-
-    #[test]
-    fn test_virtio_block_qcow2_corrupt_bit_rejected_for_write() {
-        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME_QCOW2.to_string());
-        let guest = Guest::new(Box::new(disk_config));
-        let test_image_path = guest.tmp_dir.as_path().join("test-corrupt.qcow2");
-        let original_image = guest.disk_config.disk(DiskType::OperatingSystem).unwrap();
-
-        copy(original_image, &test_image_path).expect("Failed to copy qcow2 image");
-
-        assert_eq!(
-            check_corrupt_flag(&test_image_path).expect("Failed to check corrupt flag"),
-            Some(false),
-            "Image should start with corrupt bit cleared"
-        );
-
-        set_corrupt_flag(&test_image_path, true).expect("Failed to set corrupt flag");
-
-        assert_eq!(
-            check_corrupt_flag(&test_image_path).expect("Failed to check corrupt flag"),
-            Some(true),
-            "Corrupt bit should be set"
-        );
-
-        let child = GuestCommand::new(&guest)
-            .default_cpus()
-            .default_memory()
-            .default_kernel_cmdline()
-            .args([
-                "--disk",
-                &format!(
-                    "path={},image_type=qcow2",
-                    test_image_path.to_str().unwrap()
-                ),
-            ])
-            .default_cloudinit_disk()
-            .default_net()
-            .capture_output()
-            .spawn()
-            .unwrap();
-
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            !output.status.success(),
-            "VM should fail to start with corrupt disk image"
-        );
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("corrupt") || stderr.contains("Corrupt"),
-            "Error message should mention corruption: {stderr}"
-        );
-    }
-
-    #[test]
-    fn test_virtio_block_qcow2_corrupt_bit_allowed_readonly() {
-        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME_QCOW2.to_string());
-        let guest = Guest::new(Box::new(disk_config));
-        let test_image_path = guest.tmp_dir.as_path().join("test-corrupt-ro.qcow2");
-        let original_image = guest.disk_config.disk(DiskType::OperatingSystem).unwrap();
-
-        copy(original_image, &test_image_path).expect("Failed to copy qcow2 image");
-
-        set_corrupt_flag(&test_image_path, true).expect("Failed to set corrupt flag");
-
-        assert_eq!(
-            check_corrupt_flag(&test_image_path).expect("Failed to check corrupt flag"),
-            Some(true),
-            "Corrupt bit should be set"
-        );
-
-        let mut child = GuestCommand::new(&guest)
-            .default_cpus()
-            .default_memory()
-            .default_kernel_cmdline()
-            .args([
-                "--disk",
-                &format!(
-                    "path={},readonly=on,image_type=qcow2",
-                    test_image_path.to_str().unwrap()
-                ),
-            ])
-            .default_cloudinit_disk()
-            .default_net()
-            .capture_output()
-            .spawn()
-            .unwrap();
-
-        thread::sleep(Duration::from_secs(5));
-
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = child.wait_with_output().unwrap();
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                panic!(
-                    "VM should not have exited when opening corrupt image as readonly. Exit status: {status}, stderr: {stderr}"
-                );
-            }
-            Ok(None) => {
-                // VM is still running as expected
-            }
-            Err(e) => {
-                panic!("Error checking process status: {e}");
-            }
-        }
-
-        let _ = unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
-        let output = child.wait_with_output().unwrap();
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("QCOW2 image is marked corrupt, opening read-only"),
-            "Expected warning about corrupt image being opened read-only. stderr: {stderr}"
-        );
-
-        assert_eq!(
-            check_corrupt_flag(&test_image_path).expect("Failed to check corrupt flag"),
-            Some(true),
-            "Corrupt bit should remain set for read-only access"
-        );
-    }
-
-    #[test]
-    fn test_virtio_block_dynamic_vhdx_expand() {
-        let guest = basic_regular_guest!(JAMMY_IMAGE_NAME);
-        _test_virtio_block_dynamic_vhdx_expand(&guest);
     }
 
     #[test]
@@ -2580,8 +2005,9 @@ mod common_parallel {
         fs::create_dir(&fs_dir).unwrap();
         fs::write(fs_dir.join("marker"), MARKER).unwrap();
 
+        // Ext4 DAX requires the filesystem block size to match the guest page size.
         let output = Command::new("mkfs.ext4")
-            .args(["-b", "4096", "-d"])
+            .args(["-F", "-b", &guest.page_size().to_string(), "-d"])
             .arg(&fs_dir)
             .arg(pmem_temp_file.as_path())
             .output()
@@ -4628,9 +4054,15 @@ mod common_parallel {
 
         // Create a 16MB QCOW2 disk image
         QemuImgCommand::new()
-            .create("qcow2", "")
+            .create("qcow2", "compat=1.1")
             .args(&[test_disk_path.to_str().unwrap(), "16M"])
             .run("Failed to create QCOW2 resize test image");
+
+        assert_eq!(
+            check_dirty_flag(&test_disk_path).expect("Failed to check dirty flag"),
+            Some(false),
+            "Image should start with dirty bit cleared"
+        );
 
         let mut cmd = GuestCommand::new(&guest);
 
@@ -4660,6 +4092,12 @@ mod common_parallel {
 
             assert!(cmd_success);
             assert!(String::from_utf8_lossy(&cmd_output).contains("\"id\":\"test0\""));
+
+            assert_eq!(
+                check_dirty_flag(&test_disk_path).expect("Failed to check dirty flag"),
+                Some(true),
+                "Dirty bit should be set while the disk is attached"
+            );
 
             // Check that /dev/vdc exists and the block size is 16M
             assert_eq!(
@@ -5157,325 +4595,48 @@ mod common_parallel {
         );
     }
 
-    // Common test sizes for discard/fstrim tests (all formats): 9 small (≤256KB), then one 4MB
-    const BLOCK_DISCARD_TEST_SIZES_KB: &[u64] = &[64, 128, 256, 64, 128, 256, 64, 128, 256, 4096];
-
-    fn _test_virtio_block_discard(
-        format_name: &str,
-        qemu_img_format: &str,
-        extra_create_args: &[&str],
-        expect_discard_success: bool,
-        verify_disk: bool,
-    ) {
-        _test_virtio_block_discard_with_backend(
-            format_name,
-            qemu_img_format,
-            extra_create_args,
-            expect_discard_success,
-            verify_disk,
-            false,
+    fn check_file_write_zeroes(guest: &Guest, test_disk_path: &Path) {
+        let device = "/dev/disk/by-id/virtio-write-zeroes";
+        let disk_name = guest
+            .ssh_command(&format!("basename $(readlink -f {device})"))
+            .unwrap();
+        let wz_max = guest
+            .ssh_command(&format!(
+                "cat /sys/block/{}/queue/write_zeroes_max_bytes",
+                disk_name.trim()
+            ))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or_default();
+        assert!(
+            wz_max > 0,
+            "write_zeroes_max_bytes={wz_max}, VIRTIO_BLK_F_WRITE_ZEROES not negotiated"
         );
-    }
 
-    fn _test_virtio_block_discard_with_backend(
-        format_name: &str,
-        qemu_img_format: &str,
-        extra_create_args: &[&str],
-        expect_discard_success: bool,
-        verify_disk: bool,
-        disable_io_uring: bool,
-    ) {
-        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
-        let guest = Guest::new(Box::new(disk_config));
-        let test_disk_path = guest
-            .tmp_dir
-            .as_path()
-            .join(format!("discard_test.{}", format_name.to_lowercase()));
-
-        QemuImgCommand::new()
-            .create(qemu_img_format, "")
-            .args(extra_create_args)
-            .args(&[test_disk_path.to_str().unwrap(), "2G"])
-            .run(&format!("Failed to create {format_name} test image"));
-
-        let mut child = GuestCommand::new(&guest)
-            .args(["--cpus", "boot=4"])
-            .default_memory()
-            .default_kernel_cmdline()
-            .default_disks()
-            .args([
-                "--disk",
-                format!(
-                    "path={},num_queues=4,image_type={}{}",
-                    test_disk_path.to_str().unwrap(),
-                    format_name.to_lowercase(),
-                    if disable_io_uring {
-                        ",_disable_io_uring=on"
-                    } else {
-                        ""
-                    }
-                )
-                .as_str(),
-            ])
-            .default_net()
-            .capture_output()
-            .spawn()
+        guest
+            .ssh_command(&format!(
+                "sudo dd if=/dev/urandom of={device} bs=1M count=64 oflag=direct"
+            ))
             .unwrap();
+        guest.ssh_command("sync").unwrap();
 
-        const CLUSTER_SIZE_BYTES: u64 = 64 * 1024; // One QCOW2 cluster
-        const WRITE_SIZE_MB: u64 = 4;
-        const WRITE_OFFSET_MB: u64 = 1;
-
-        // Build discard operations within the written region
-        let write_start = WRITE_OFFSET_MB * 1024 * 1024;
-        let mut discard_operations: Vec<(u64, u64)> = Vec::new();
-        let mut current_offset = write_start;
-
-        for &size_kb in BLOCK_DISCARD_TEST_SIZES_KB {
-            let size = size_kb * 1024;
-            discard_operations.push((current_offset, size));
-            current_offset += size + CLUSTER_SIZE_BYTES; // Add gap between operations
-        }
-
-        let size_after_write = Cell::new(0u64);
-
-        let r = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            guest.wait_vm_boot().unwrap();
-
-            assert_eq!(
-                guest
-                    .ssh_command("lsblk | grep -c vdc")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                1
-            );
-
-            // Write one 4MB block at offset 1MB
-            guest
-                .ssh_command(&format!(
-                    "sudo dd if=/dev/zero of=/dev/vdc bs=1M count={WRITE_SIZE_MB} seek={WRITE_OFFSET_MB} oflag=direct"
-                ))
-                .unwrap();
-            guest.ssh_command("sync").unwrap();
-
-            // For QCOW2, measure file size after write to verify deallocation later
-            let write_size = if qemu_img_format == "qcow2" {
-                let res = exec_host_command_output(&format!(
-                    "ls -s --block-size=1 {}",
-                    test_disk_path.to_str().unwrap()
-                ));
-                assert!(res.status.success());
-                String::from_utf8_lossy(&res.stdout)
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .expect("Failed to parse file size after write")
-            } else {
-                0
-            };
-            size_after_write.set(write_size);
-
-            if expect_discard_success {
-                for (i, (offset, length)) in discard_operations.iter().enumerate() {
-                    let result = guest
-                        .ssh_command(&format!(
-                            "sudo blkdiscard -v -o {offset} -l {length} /dev/vdc 2>&1 || true"
-                        ))
-                        .unwrap();
-
-                    assert!(
-                        !result.contains("Operation not supported")
-                            && !result.contains("BLKDISCARD"),
-                        "blkdiscard #{i} at offset {offset} length {length} failed: {result}"
-                    );
-                }
-
-                // Force sync to ensure async DISCARD operations complete
-                guest.ssh_command("sync").unwrap();
-
-                // Verify VM sees zeros in discarded regions
-                for (offset, length) in discard_operations.iter() {
-                    assert_guest_disk_region_is_zero(&guest, "/dev/vdc", *offset, *length);
-                }
-
-                guest.ssh_command("echo test").unwrap();
-            } else {
-                // For unsupported formats, blkdiscard should fail with "not supported"
-                use test_infra::ssh_command_ip;
-                let result = ssh_command_ip(
-                    "sudo blkdiscard -o 0 -l 4096 /dev/vdc 2>&1",
-                    &guest.network.guest_ip0,
-                    0,
-                    5,
-                );
-                assert!(
-                    result.is_err(),
-                    "blkdiscard should fail on unsupported format"
-                );
-                guest.ssh_command("echo test").unwrap();
-            }
-
-            if expect_discard_success {
-                if qemu_img_format == "qcow2" {
-                    let res = exec_host_command_output(&format!(
-                        "ls -s --block-size=1 {}",
-                        test_disk_path.to_str().unwrap()
-                    ));
-                    assert!(res.status.success());
-                    let size_after_discard: u64 = String::from_utf8_lossy(&res.stdout)
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse().ok())
-                        .expect("Failed to parse file size after discard");
-
-                    assert!(
-                        size_after_discard < size_after_write.get(),
-                        "QCOW2 file should shrink after DISCARD with sparse=true: after_write={} bytes, after_discard={} bytes",
-                        size_after_write.get(),
-                        size_after_discard
-                    );
-
-                    verify_fiemap_extents(test_disk_path.to_str().unwrap(), "QCOW2");
-                } else if qemu_img_format == "raw" {
-                    let mut file = File::open(&test_disk_path)
-                        .expect("Failed to open test disk for verification");
-
-                    // Verify each discarded region contains all zeros
-                    for (offset, length) in &discard_operations {
-                        file.seek(SeekFrom::Start(*offset))
-                            .expect("Failed to seek to discarded region");
-
-                        let mut buffer = vec![0u8; *length as usize];
-                        file.read_exact(&mut buffer)
-                            .expect("Failed to read discarded region");
-
-                        let all_zeros = buffer.iter().all(|&b| b == 0);
-                        assert!(
-                            all_zeros,
-                            "Expected discarded region at offset {offset} length {length} to contain all zeros"
-                        );
-                    }
-
-                    verify_sparse_file(test_disk_path.to_str().unwrap(), 1.0);
-
-                    verify_fiemap_extents(test_disk_path.to_str().unwrap(), "RAW");
-                }
-            }
-        }));
-
-        kill_child(&mut child);
-        let output = child.wait_with_output().unwrap();
-        handle_child_output(r, &output);
-
-        if verify_disk {
-            disk_check_consistency(&test_disk_path, None);
-        }
-    }
-
-    #[test]
-    fn test_virtio_block_discard_qcow2() {
-        _test_virtio_block_discard("qcow2", "qcow2", &[], true, true);
-    }
-
-    #[test]
-    fn test_virtio_block_discard_raw() {
-        _test_virtio_block_discard("raw", "raw", &[], true, false);
-    }
-
-    #[test]
-    fn test_virtio_block_discard_raw_aio() {
-        _test_virtio_block_discard_with_backend("raw", "raw", &[], true, false, true);
-    }
-
-    #[test]
-    fn test_virtio_block_write_zeroes_unmap_raw() {
-        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
-        let guest = Guest::new(Box::new(disk_config));
-
-        let test_disk_path = guest.tmp_dir.as_path().join("write_zeroes_unmap_test.raw");
-
-        let res = exec_host_command_output(&format!(
-            "dd if=/dev/zero of={} bs=1M count=128",
-            test_disk_path.to_str().unwrap()
-        ));
-        assert!(res.status.success(), "Failed to create raw test image");
-
-        let mut child = GuestCommand::new(&guest)
-            .default_cpus()
-            .default_memory()
-            .default_kernel_cmdline()
-            .default_disks()
-            .args([
-                "--disk",
-                format!("path={},image_type=raw", test_disk_path.to_str().unwrap()).as_str(),
-            ])
-            .default_net()
-            .capture_output()
-            .spawn()
+        // fallocate --punch-hole on a block device sends
+        // WRITE_ZEROES with VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP set.
+        let result = guest
+            .ssh_command(&format!("sudo fallocate -p -o 0 -l 67108864 {device} 2>&1"))
             .unwrap();
+        assert!(
+            !result.contains("Operation not supported") && !result.contains("not supported"),
+            "fallocate --punch-hole failed: {result}"
+        );
+        guest.ssh_command("sync").unwrap();
 
-        let r = panic::catch_unwind(|| {
-            guest.wait_vm_boot().unwrap();
+        assert_guest_disk_region_is_zero(guest, device, 0, 4096 * 256);
 
-            assert_eq!(
-                guest
-                    .ssh_command("lsblk | grep -c vdc")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                1
-            );
-
-            let wz_max = guest
-                .ssh_command("cat /sys/block/vdc/queue/write_zeroes_max_bytes")
-                .unwrap()
-                .trim()
-                .parse::<u64>()
-                .unwrap_or_default();
-            assert!(
-                wz_max > 0,
-                "write_zeroes_max_bytes={wz_max}, VIRTIO_BLK_F_WRITE_ZEROES not negotiated"
-            );
-
-            guest
-                .ssh_command("sudo dd if=/dev/urandom of=/dev/vdc bs=1M count=64 oflag=direct")
-                .unwrap();
-            guest.ssh_command("sync").unwrap();
-
-            // fallocate --punch-hole on a block device sends
-            // WRITE_ZEROES with VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP set.
-            let result = guest
-                .ssh_command("sudo fallocate -p -o 0 -l 67108864 /dev/vdc 2>&1 || true")
-                .unwrap();
-            assert!(
-                !result.contains("Operation not supported") && !result.contains("not supported"),
-                "fallocate --punch-hole failed: {result}"
-            );
-            guest.ssh_command("sync").unwrap();
-
-            assert_guest_disk_region_is_zero(&guest, "/dev/vdc", 0, 4096 * 256);
-
-            let test_disk_str = test_disk_path.to_str().unwrap();
-            verify_sparse_file(test_disk_str, 1.0);
-            verify_fiemap_extents(test_disk_str, "raw");
-        });
-
-        kill_child(&mut child);
-        let output = child.wait_with_output().unwrap();
-        handle_child_output(r, &output);
-    }
-
-    #[test]
-    fn test_virtio_block_discard_unsupported_vhd() {
-        _test_virtio_block_discard("vhd", "vpc", &["-o", "subformat=fixed"], false, false);
-    }
-
-    #[test]
-    fn test_virtio_block_discard_unsupported_vhdx() {
-        _test_virtio_block_discard("vhdx", "vhdx", &[], false, false);
+        let test_disk_str = test_disk_path.to_str().unwrap();
+        verify_sparse_file(test_disk_str, 1.0);
+        verify_fiemap_extents(test_disk_str, "raw");
     }
 
     #[test]
@@ -5740,208 +4901,6 @@ mod common_parallel {
         let _ = Command::new("losetup").args(["-d", &cow_loop]).output();
     }
 
-    fn _test_virtio_block_fstrim(
-        format_name: &str,
-        qemu_img_format: &str,
-        extra_create_args: &[&str],
-        expect_fstrim_success: bool,
-        verify_disk: bool,
-    ) {
-        _test_virtio_block_fstrim_with_backend(
-            format_name,
-            qemu_img_format,
-            extra_create_args,
-            expect_fstrim_success,
-            verify_disk,
-            false,
-        );
-    }
-
-    fn _test_virtio_block_fstrim_with_backend(
-        format_name: &str,
-        qemu_img_format: &str,
-        extra_create_args: &[&str],
-        expect_fstrim_success: bool,
-        verify_disk: bool,
-        disable_io_uring: bool,
-    ) {
-        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
-        let guest = Guest::new(Box::new(disk_config));
-        let test_disk_path = guest
-            .tmp_dir
-            .as_path()
-            .join(format!("fstrim_test.{}", format_name.to_lowercase()));
-
-        QemuImgCommand::new()
-            .create(qemu_img_format, "")
-            .args(extra_create_args)
-            .args(&[test_disk_path.to_str().unwrap(), "2G"])
-            .run(&format!("Failed to create {format_name} test image"));
-
-        let mut child = GuestCommand::new(&guest)
-            .args(["--cpus", "boot=4"])
-            .default_memory()
-            .default_kernel_cmdline()
-            .default_disks()
-            .args([
-                "--disk",
-                format!(
-                    "path={},num_queues=4,image_type={}{}",
-                    test_disk_path.to_str().unwrap(),
-                    format_name.to_lowercase(),
-                    if disable_io_uring {
-                        ",_disable_io_uring=on"
-                    } else {
-                        ""
-                    }
-                )
-                .as_str(),
-            ])
-            .default_net()
-            .capture_output()
-            .spawn()
-            .unwrap();
-
-        let max_size_during_writes = Cell::new(0u64);
-
-        let r = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            guest.wait_vm_boot().unwrap();
-
-            assert_eq!(
-                guest
-                    .ssh_command("lsblk | grep -c vdc")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                1
-            );
-
-            guest.ssh_command("sudo mkfs.ext4 -F /dev/vdc").unwrap();
-
-            guest
-                .ssh_command("sudo mkdir -p /mnt/test && sudo mount /dev/vdc /mnt/test")
-                .unwrap();
-
-            for (iteration, &write_size_kb) in BLOCK_DISCARD_TEST_SIZES_KB.iter().enumerate() {
-                guest
-                    .ssh_command(&format!(
-                        "sudo dd if=/dev/zero of=/mnt/test/testfile{iteration} bs=1K count={write_size_kb}"
-                    ))
-                    .unwrap();
-
-                guest.ssh_command("sync").unwrap();
-
-                // Measure QCOW2 file size after writing
-                if qemu_img_format == "qcow2" {
-                    let res = exec_host_command_output(&format!(
-                        "ls -s --block-size=1 {}",
-                        test_disk_path.to_str().unwrap()
-                    ));
-                    if res.status.success()
-                        && let Some(size) = String::from_utf8_lossy(&res.stdout)
-                            .split_whitespace()
-                            .next()
-                            .and_then(|s| s.parse::<u64>().ok())
-                    {
-                        max_size_during_writes.set(max_size_during_writes.get().max(size));
-                    }
-                }
-
-                // Make blocks available for discard
-                guest
-                    .ssh_command(&format!("sudo rm /mnt/test/testfile{iteration}"))
-                    .unwrap();
-
-                guest.ssh_command("sync").unwrap();
-
-                if expect_fstrim_success {
-                    let fstrim_result = guest.ssh_command("sudo fstrim -v /mnt/test 2>&1").unwrap();
-
-                    // Would output like "/mnt/test: X bytes (Y MB) trimmed"
-                    assert!(
-                        fstrim_result.contains("trimmed") || fstrim_result.contains("bytes"),
-                        "fstrim iteration {iteration} ({write_size_kb}KB) should report trimmed bytes: {fstrim_result}"
-                    );
-                } else {
-                    // For unsupported formats, expect fstrim to fail
-                    use test_infra::ssh_command_ip;
-                    let result = ssh_command_ip(
-                        "sudo fstrim -v /mnt/test 2>&1",
-                        &guest.network.guest_ip0,
-                        0,
-                        5,
-                    );
-                    assert!(result.is_err(), "fstrim should fail on unsupported format");
-                    guest.ssh_command("echo 'VM responsive'").unwrap();
-                }
-            }
-
-            guest.ssh_command("sudo umount /mnt/test").unwrap();
-
-            guest.ssh_command("echo test").unwrap();
-        }));
-
-        kill_child(&mut child);
-        let output = child.wait_with_output().unwrap();
-
-        if expect_fstrim_success {
-            if qemu_img_format == "qcow2" {
-                // Verify QCOW2 file shrank after fstrim (sparse=true deallocates clusters)
-                let res = exec_host_command_output(&format!(
-                    "ls -s --block-size=1 {}",
-                    test_disk_path.to_str().unwrap()
-                ));
-                assert!(res.status.success());
-                let size_after_fstrim: u64 = String::from_utf8_lossy(&res.stdout)
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .expect("Failed to parse file size after fstrim");
-
-                assert!(
-                    size_after_fstrim < max_size_during_writes.get(),
-                    "QCOW2 file should shrink after fstrim with sparse=true: max_during_writes={} bytes, after_fstrim={} bytes",
-                    max_size_during_writes.get(),
-                    size_after_fstrim
-                );
-            } else if qemu_img_format == "raw" {
-                verify_sparse_file(test_disk_path.to_str().unwrap(), 0.5);
-            }
-        }
-
-        handle_child_output(r, &output);
-
-        if verify_disk {
-            disk_check_consistency(&test_disk_path, None);
-        }
-    }
-
-    #[test]
-    fn test_virtio_block_fstrim_qcow2() {
-        _test_virtio_block_fstrim("qcow2", "qcow2", &[], true, true);
-    }
-
-    #[test]
-    fn test_virtio_block_fstrim_raw() {
-        _test_virtio_block_fstrim("raw", "raw", &[], true, false);
-    }
-
-    #[test]
-    fn test_virtio_block_fstrim_raw_aio() {
-        _test_virtio_block_fstrim_with_backend("raw", "raw", &[], true, false, true);
-    }
-
-    #[test]
-    fn test_virtio_block_fstrim_unsupported_vhd() {
-        _test_virtio_block_fstrim("vhd", "vpc", &["-o", "subformat=fixed"], false, false);
-    }
-
-    #[test]
-    fn test_virtio_block_fstrim_unsupported_vhdx() {
-        _test_virtio_block_fstrim("vhdx", "vhdx", &[], false, false);
-    }
-
     #[test]
     fn test_virtio_block_sparse_off_raw() {
         const TEST_DISK_SIZE: &str = "2G";
@@ -6052,6 +5011,7 @@ mod common_parallel {
     #[test]
     fn test_virtio_block_sparse_off_qcow2() {
         const TEST_DISK_SIZE: &str = "2G";
+        let device = "/dev/disk/by-id/virtio-sparse-off";
 
         let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
         let guest = Guest::new(Box::new(disk_config));
@@ -6066,6 +5026,13 @@ mod common_parallel {
         let zero_regions_before = count_qcow2_zero_regions(test_disk_path)
             .expect("Failed to get initial zero regions count");
 
+        let zeroes_path = guest.tmp_dir.as_path().join("write_zeroes_unmap_test.raw");
+        let result = exec_host_command_output(&format!(
+            "dd if=/dev/zero of={} bs=1M count=128",
+            zeroes_path.display()
+        ));
+        assert!(result.status.success(), "Failed to create raw test image");
+
         let mut child = GuestCommand::new(&guest)
             .args(["--cpus", "boot=4"])
             .default_memory()
@@ -6073,30 +5040,30 @@ mod common_parallel {
             .default_disks()
             .args([
                 "--disk",
-                format!("path={test_disk_path},sparse=off,num_queues=4,image_type=qcow2").as_str(),
+                &format!("path={test_disk_path},sparse=off,num_queues=4,image_type=qcow2,serial=sparse-off"),
+            ])
+            .args([
+                "--disk",
+                &format!(
+                    "path={},image_type=raw,serial=write-zeroes",
+                    zeroes_path.display()
+                ),
             ])
             .default_net()
             .capture_output()
             .spawn()
             .unwrap();
 
-        let r = panic::catch_unwind(|| {
+        let result = panic::catch_unwind(|| {
             guest.wait_vm_boot().unwrap();
-
-            assert_eq!(
-                guest
-                    .ssh_command("lsblk | grep -c vdc")
-                    .unwrap()
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or_default(),
-                1
-            );
+            guest.ssh_command("sudo udevadm settle").unwrap();
+            guest.ssh_command(&format!("test -b {device}")).unwrap();
 
             // With sparse=off, DISCARD should NOT be advertised.
             // blkdiscard is expected to fail.
-            let discard_result =
-                guest.ssh_command("sudo blkdiscard -o 1048576 -l 1048576 /dev/vdc 2>&1; echo $?");
+            let discard_result = guest.ssh_command(&format!(
+                "sudo blkdiscard -o 1048576 -l 1048576 {device} 2>&1; echo $?"
+            ));
             let exit_code = discard_result
                 .unwrap()
                 .trim()
@@ -6112,26 +5079,26 @@ mod common_parallel {
 
             // WRITE_ZEROES should still work via blkdiscard --zeroout
             guest
-                .ssh_command(
-                    "sudo dd if=/dev/urandom of=/dev/vdc bs=1K count=64 seek=1024 oflag=direct",
-                )
+                .ssh_command(&format!(
+                    "sudo dd if=/dev/urandom of={device} bs=1K count=64 seek=1024 oflag=direct"
+                ))
                 .unwrap();
             guest.ssh_command("sync").unwrap();
             guest
-                .ssh_command("sudo blkdiscard -z -o 1048576 -l 65536 /dev/vdc")
+                .ssh_command(&format!("sudo blkdiscard -z -o 1048576 -l 65536 {device}"))
                 .unwrap();
             guest.ssh_command("sync").unwrap();
 
-            assert_guest_disk_region_is_zero(&guest, "/dev/vdc", 1048576, 65536);
+            assert_guest_disk_region_is_zero(&guest, device, 1048576, 65536);
+            check_file_write_zeroes(&guest, &zeroes_path);
         });
 
         kill_child(&mut child);
         let output = child.wait_with_output().unwrap();
+        handle_child_output(result, &output);
 
         let zero_regions_after = count_qcow2_zero_regions(test_disk_path)
             .expect("Failed to get final zero regions count");
-
-        handle_child_output(r, &output);
 
         // WRITE_ZEROES should still produce zero-flagged regions
         assert!(
@@ -7214,13 +6181,12 @@ mod common_parallel {
         let event_path = temp_event_monitor_path(&guest.tmp_dir);
 
         let kernel_path = direct_kernel_boot_path();
-        let cmd_line = format!("{} {}", DIRECT_KERNEL_BOOT_CMDLINE, "unknown_nmi_panic=1");
 
         let mut cmd = GuestCommand::new(&guest);
         cmd.args(["--cpus", "boot=4"])
             .default_memory()
             .args(["--kernel", kernel_path.to_str().unwrap()])
-            .args(["--cmdline", cmd_line.as_str()])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
             .default_disks()
             .args(["--net", guest.default_net_string().as_str()])
             .args(["--pvpanic"])
@@ -7233,6 +6199,32 @@ mod common_parallel {
         let r = panic::catch_unwind(|| {
             guest.wait_vm_boot().unwrap();
 
+            let nmi_counts = || {
+                guest
+                    .ssh_command("awk '/NMI:/ {print $2, $3, $4, $5}' /proc/interrupts")
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|count| count.parse::<u64>().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(nmi_counts(), vec![0; 4]);
+            for count in 1..=3 {
+                assert!(remote_command(&api_socket, "nmi", None));
+                assert!(wait_until(Duration::from_secs(5), || {
+                    nmi_counts() == vec![count; 4]
+                }));
+            }
+
+            assert!(remote_command(&api_socket, "pause", None));
+            assert!(remote_command(&api_socket, "nmi", None));
+            assert!(remote_command(&api_socket, "resume", None));
+            assert!(wait_until(Duration::from_secs(5), || {
+                nmi_counts() == vec![4; 4]
+            }));
+
+            guest
+                .ssh_command("echo 1 | sudo tee /proc/sys/kernel/unknown_nmi_panic")
+                .unwrap();
             assert!(remote_command(&api_socket, "nmi", None));
 
             assert!(wait_for_latest_events_exact_str(
@@ -15500,7 +14492,6 @@ mod windows {
     }
 
     #[test]
-    #[cfg(not(feature = "mshv"))]
     #[cfg(not(target_arch = "aarch64"))]
     fn test_windows_guest_cpu_hotplug() {
         let windows_guest = WindowsGuest::new();
@@ -15512,9 +14503,14 @@ mod windows {
         let tmp_dir = TempDir::new_with_prefix("/tmp/ch").unwrap();
         let api_socket = temp_api_path(&tmp_dir);
 
+        #[cfg(feature = "mshv")]
+        let cpus = "boot=2,max=8";
+        #[cfg(not(feature = "mshv"))]
+        let cpus = "boot=2,max=8,kvm_hyperv=on";
+
         let mut child = GuestCommand::new(windows_guest.guest())
             .args(["--api-socket", &api_socket])
-            .args(["--cpus", "boot=2,max=8,kvm_hyperv=on"])
+            .args(["--cpus", cpus])
             .args(["--memory", "size=4G"])
             .args(["--firmware", ovmf_path.to_str().unwrap()])
             .args(["--serial", "tty"])
@@ -16121,39 +15117,45 @@ mod windows {
 
 #[cfg(target_arch = "x86_64")]
 mod vfio {
-    use std::io;
+    use std::{env, io};
 
     use crate::*;
 
-    const NVIDIA_VFIO_DEVICE: &str = "/sys/bus/pci/devices/0002:00:01.0";
     const IORESOURCE_MEM: u64 = 0x0000_0200;
     const IORESOURCE_PREFETCH: u64 = 0x0000_2000;
 
-    fn nvidia_vfio_device_ready() -> bool {
-        if !Path::new(NVIDIA_VFIO_DEVICE).exists() {
-            println!("SKIPPED: VFIO device {NVIDIA_VFIO_DEVICE} not found");
+    fn nvidia_vfio_device() -> String {
+        env::var("CH_NVIDIA_VFIO_DEVICE_PATH")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .expect(
+                "CH_NVIDIA_VFIO_DEVICE_PATH must be set (e.g. /sys/bus/pci/devices/0000:18:00.0)",
+            )
+    }
+
+    fn nvidia_vfio_device_ready(device_path: &str) -> bool {
+        if !Path::new(device_path).exists() {
+            println!("SKIPPED: VFIO device {device_path} not found");
             return false;
         }
 
-        let driver_path = format!("{NVIDIA_VFIO_DEVICE}/driver");
+        let driver_path = format!("{device_path}/driver");
         if let Ok(driver) = fs::read_link(&driver_path) {
             let driver_name = driver.file_name().unwrap_or_default().to_string_lossy();
             if driver_name != "vfio-pci" {
-                println!(
-                    "SKIPPED: VFIO device {NVIDIA_VFIO_DEVICE} bound to {driver_name}, not vfio-pci"
-                );
+                println!("SKIPPED: VFIO device {device_path} bound to {driver_name}, not vfio-pci");
                 return false;
             }
         } else {
-            println!("SKIPPED: VFIO device {NVIDIA_VFIO_DEVICE} not bound to any driver");
+            println!("SKIPPED: VFIO device {device_path} not bound to any driver");
             return false;
         }
 
         true
     }
 
-    fn largest_nvidia_prefetchable_memory_bar() -> Option<u8> {
-        let resource_path = format!("{NVIDIA_VFIO_DEVICE}/resource");
+    fn largest_nvidia_prefetchable_memory_bar(device_path: &str) -> Option<u8> {
+        let resource_path = format!("{device_path}/resource");
         let resource = match fs::read_to_string(&resource_path) {
             Ok(resource) => resource,
             Err(e) => {
@@ -16202,9 +15204,7 @@ mod vfio {
         }
 
         if selected_bar.is_none() {
-            println!(
-                "SKIPPED: no non-empty prefetchable memory BAR found for {NVIDIA_VFIO_DEVICE}"
-            );
+            println!("SKIPPED: no non-empty prefetchable memory BAR found for {device_path}");
         }
         selected_bar
     }
@@ -16218,6 +15218,7 @@ mod vfio {
     }
 
     fn test_nvidia_card_memory_hotplug(hotplug_method: &str, iommufd: bool) {
+        let device_path = nvidia_vfio_device();
         let disk_config = UbuntuDiskConfig::new(JAMMY_VFIO_IMAGE_NAME.to_string());
         let guest = Guest::new(Box::new(disk_config));
         let api_socket = temp_api_path(&guest.tmp_dir);
@@ -16230,7 +15231,7 @@ mod vfio {
             ])
             .args(["--firmware", edk2_path().to_str().unwrap()])
             .args(["--platform", &platform_cfg(iommufd)])
-            .args(["--device", format!("path={NVIDIA_VFIO_DEVICE}").as_str()])
+            .args(["--device", format!("path={device_path}").as_str()])
             .args(["--api-socket", &api_socket])
             .default_disks()
             .default_net()
@@ -16288,6 +15289,7 @@ mod vfio {
     }
 
     fn test_nvidia_card_pci_hotplug_common(iommufd: bool) {
+        let device_path = nvidia_vfio_device();
         let disk_config = UbuntuDiskConfig::new(JAMMY_VFIO_IMAGE_NAME.to_string());
         let guest = Guest::new(Box::new(disk_config));
         let api_socket = temp_api_path(&guest.tmp_dir);
@@ -16311,7 +15313,7 @@ mod vfio {
             let (cmd_success, cmd_output, _) = remote_command_w_output(
                 &api_socket,
                 "add-device",
-                Some(format!("id=vfio0,path={NVIDIA_VFIO_DEVICE}").as_str()),
+                Some(format!("id=vfio0,path={device_path}").as_str()),
             );
             assert!(cmd_success);
             assert!(
@@ -16341,6 +15343,7 @@ mod vfio {
     }
 
     fn test_nvidia_card_reboot_common(iommufd: bool) {
+        let device_path = nvidia_vfio_device();
         let disk_config = UbuntuDiskConfig::new(JAMMY_VFIO_IMAGE_NAME.to_string());
         let guest = Guest::new(Box::new(disk_config));
         let api_socket = temp_api_path(&guest.tmp_dir);
@@ -16350,10 +15353,7 @@ mod vfio {
             .args(["--memory", "size=1G"])
             .args(["--platform", &platform_cfg(iommufd)])
             .args(["--firmware", edk2_path().to_str().unwrap()])
-            .args([
-                "--device",
-                format!("path={NVIDIA_VFIO_DEVICE},iommu=on").as_str(),
-            ])
+            .args(["--device", format!("path={device_path},iommu=on").as_str()])
             .args(["--api-socket", &api_socket])
             .default_disks()
             .default_net()
@@ -16394,6 +15394,7 @@ mod vfio {
     // survives a guest reboot. Mirrors `_test_tap_from_fd` for VFIO.
     #[test]
     fn test_iommufd_nvidia_card_reboot_from_fd() {
+        let device_path = nvidia_vfio_device();
         let disk_config = UbuntuDiskConfig::new(JAMMY_VFIO_IMAGE_NAME.to_string());
         let guest = Guest::new(Box::new(disk_config));
         let api_socket = temp_api_path(&guest.tmp_dir);
@@ -16401,7 +15402,7 @@ mod vfio {
         // Discover the cdev for the NVIDIA card. The directory has a
         // single entry whose name (e.g. "vfio0") is also the basename
         // of the corresponding /dev/vfio/devices/<n> node.
-        let vfio_dev_dir = format!("{NVIDIA_VFIO_DEVICE}/vfio-dev");
+        let vfio_dev_dir = format!("{device_path}/vfio-dev");
         let cdev_name = fs::read_dir(&vfio_dev_dir)
             .unwrap_or_else(|e| panic!("read_dir({vfio_dev_dir}) failed: {e}"))
             .next()
@@ -16476,6 +15477,7 @@ mod vfio {
     }
 
     fn test_nvidia_card_iommu_address_width_common(iommufd: bool) {
+        let device_path = nvidia_vfio_device();
         let disk_config = UbuntuDiskConfig::new(JAMMY_VFIO_IMAGE_NAME.to_string());
         let guest = Guest::new(Box::new(disk_config));
         let api_socket = temp_api_path(&guest.tmp_dir);
@@ -16489,7 +15491,7 @@ mod vfio {
             .args(["--cpus", "boot=4"])
             .args(["--memory", "size=1G"])
             .args(["--firmware", edk2_path().to_str().unwrap()])
-            .args(["--device", format!("path={NVIDIA_VFIO_DEVICE}").as_str()])
+            .args(["--device", format!("path={device_path}").as_str()])
             .args(["--platform", &platform])
             .args(["--api-socket", &api_socket])
             .default_disks()
@@ -16529,11 +15531,12 @@ mod vfio {
     }
 
     fn test_nvidia_card_x_exclude_mmap_bars_common(iommufd: bool) {
-        if !nvidia_vfio_device_ready() {
+        let device_path = nvidia_vfio_device();
+        if !nvidia_vfio_device_ready(&device_path) {
             return;
         }
 
-        let Some(bar) = largest_nvidia_prefetchable_memory_bar() else {
+        let Some(bar) = largest_nvidia_prefetchable_memory_bar(&device_path) else {
             return;
         };
 
@@ -16547,7 +15550,7 @@ mod vfio {
             .args(["--platform", &platform_cfg(iommufd)])
             .args([
                 "--device",
-                format!("path={NVIDIA_VFIO_DEVICE},x_exclude_mmap_bars=[{bar}]").as_str(),
+                format!("path={device_path},x_exclude_mmap_bars=[{bar}]").as_str(),
             ])
             .default_disks()
             .default_net()
@@ -16588,7 +15591,8 @@ mod vfio {
     }
 
     fn test_nvidia_guest_numa_generic_initiator_common(iommufd: bool) {
-        if !nvidia_vfio_device_ready() {
+        let device_path = nvidia_vfio_device();
+        if !nvidia_vfio_device_ready(&device_path) {
             return;
         }
 
@@ -16608,10 +15612,7 @@ mod vfio {
                 "guest_numa_id=2,device_id=vfio0,distances=[0@25,1@30]",
             ])
             .args(["--platform", &platform_cfg(iommufd)])
-            .args([
-                "--device",
-                &format!("id=vfio0,path={NVIDIA_VFIO_DEVICE},iommu=on"),
-            ])
+            .args(["--device", &format!("id=vfio0,path={device_path},iommu=on")])
             .args(["--firmware", edk2_path().to_str().unwrap()])
             .args(["--api-socket", &api_socket])
             .capture_output()

@@ -1298,6 +1298,19 @@ impl Guest {
         self
     }
 
+    pub fn page_size(&self) -> u32 {
+        let size = env::var_os("CH_GUEST_PAGE_SIZE").unwrap_or_else(|| "4k".into());
+        match size.to_str() {
+            Some("4k") => 4096,
+            #[cfg(target_arch = "aarch64")]
+            Some("64k") => 65536,
+            _ => panic!(
+                "Unsupported CH_GUEST_PAGE_SIZE on {}: {size:?}",
+                env::consts::ARCH
+            ),
+        }
+    }
+
     pub fn default_net_string(&self) -> String {
         format!(
             "tap=,mac={},ip={},mask=255.255.255.128",
@@ -1719,7 +1732,7 @@ impl Guest {
             .ssh_command("nvidia-smi 2>&1; echo CH_NVIDIA_SMI_STATUS:$?")
             .unwrap_or_else(|e| format!("failed to run nvidia-smi: {e}"));
 
-        if output.contains("NVIDIA L40S") {
+        if output.contains("CH_NVIDIA_SMI_STATUS:0") {
             return true;
         }
 
@@ -2795,7 +2808,7 @@ pub const MAX_NUM_PCI_SEGMENTS: u16 = 96;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64 {
     pub const JAMMY_VFIO_IMAGE_NAME: &str =
-        "jammy-server-cloudimg-amd64-custom-vfio-20241012-0.raw";
+        "jammy-server-cloudimg-amd64-custom-vfio-20261216-0.raw";
     pub const JAMMY_IMAGE_NAME: &str = "jammy-server-cloudimg-amd64-custom-20241017-0.raw";
     pub const JAMMY_IMAGE_NAME_VHD: &str = "jammy-server-cloudimg-amd64-custom-20241017-0.vhd";
     pub const JAMMY_IMAGE_NAME_VHDX: &str = "jammy-server-cloudimg-amd64-custom-20241017-0.vhdx";
