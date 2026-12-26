@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Barrier, Mutex};
-use std::{cmp, ffi, panic, process, result, thread, time};
+use std::{cmp, ffi, iter, panic, process, result, thread, time};
 
 use acpi_tables::{Aml, aml};
 use anyhow::{Context, anyhow};
@@ -4095,7 +4095,7 @@ fn write_used_pages(
             let host_addr = guest_memory.get_host_address(GuestAddress(range.gpa))?;
             pagemap.private_ranges(host_addr as u64, range.length)?
         }
-        None => std::iter::once(0..range.length).collect(),
+        None => iter::once(0..range.length).collect(),
     };
     let mut buf = vec![0u8; CHUNK as usize];
     for part in used {
