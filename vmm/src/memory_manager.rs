@@ -196,6 +196,10 @@ pub const SNAPSHOT_FILENAME: &str = "memory-ranges";
 #[cfg(target_arch = "x86_64")]
 const X86_64_IRQ_BASE: u32 = 5;
 
+// Smaller holes in a memory snapshot save little space, and break up the large
+// reads of a restore from a slow disk.
+const HOLE_BYTES: u64 = 2 << 20;
+
 const HOTPLUG_COUNT: usize = 8;
 const HOTPLUG_RAM_ALIGN_SIZE: u64 = 128 << 20;
 // Gap needed to ensure regions are not contiguous in guest physical address space
@@ -4078,9 +4082,9 @@ fn is_zero(page: &[u8]) -> bool {
         && rest.iter().all(|&byte| byte == 0)
 }
 
-// Writes the pages of `range` that are not zero to `file`, in which the others
-// must be holes. With a `pagemap`, pages that the guest never used are not even
-// read. Without one, every page is read.
+// Writes `range` to `file`, in which blocks of `HOLE_BYTES` with only zeros stay
+// holes. With a `pagemap`, pages that the guest never used are not even read.
+// Without one, every page is read.
 fn write_used_pages(
     guest_memory: &GuestMemory,
     pagemap: Option<&PageMap>,
@@ -4088,8 +4092,6 @@ fn write_used_pages(
     file: &File,
     file_offset: u64,
 ) -> anyhow::Result<()> {
-    const CHUNK: u64 = 1 << 20;
-    let page_size = get_page_size() as usize;
     let used = match pagemap {
         Some(pagemap) => {
             let host_addr = guest_memory.get_host_address(GuestAddress(range.gpa))?;
@@ -4097,22 +4099,34 @@ fn write_used_pages(
         }
         None => iter::once(0..range.length).collect(),
     };
-    let mut buf = vec![0u8; CHUNK as usize];
-    for part in used {
-        let mut offset = part.start;
-        while offset < part.end {
-            let chunk = &mut buf[..(part.end - offset).min(CHUNK) as usize];
-            guest_memory.read_slice(chunk, GuestAddress(range.gpa + offset))?;
-            let mut first = 0; // of the pages that are not written yet
-            for (start, page) in (0..).step_by(page_size).zip(chunk.chunks(page_size)) {
-                if is_zero(page) {
-                    file.write_all_at(&chunk[first..start], file_offset + offset + first as u64)?;
-                    first = start + page.len();
-                }
+    let mut used = used.into_iter().peekable();
+    let mut buf = vec![0u8; HOLE_BYTES as usize];
+    let mut start = 0;
+    while let Some(next) = used.peek() {
+        // The blocks are aligned in the file.
+        start = cmp::max(start, next.start);
+        let block = (file_offset + start) / HOLE_BYTES * HOLE_BYTES;
+        start = block.saturating_sub(file_offset);
+        let end = cmp::min(block + HOLE_BYTES - file_offset, range.length);
+
+        let block = &mut buf[..(end - start) as usize];
+        block.fill(0);
+        while let Some(part) = used.peek().filter(|part| part.start < end) {
+            let from = cmp::max(part.start, start);
+            let to = cmp::min(part.end, end);
+            guest_memory.read_slice(
+                &mut block[(from - start) as usize..(to - start) as usize],
+                GuestAddress(range.gpa + from),
+            )?;
+            if part.end > end {
+                break;
             }
-            file.write_all_at(&chunk[first..], file_offset + offset + first as u64)?;
-            offset += chunk.len() as u64;
+            used.next();
         }
+        if !is_zero(block) {
+            file.write_all_at(block, file_offset + start)?;
+        }
+        start = end;
     }
     Ok(())
 }
@@ -4582,26 +4596,30 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_leaves_unused_and_zero_pages_out() {
+    fn snapshot_leaves_large_unused_and_zero_blocks_out() {
         use std::os::unix::fs::MetadataExt;
 
         let page = get_page_size();
-        let pages = 1024;
+        let block = HOLE_BYTES / page;
+        let pages = 8 * block;
         let gm = GuestMemory::from_ranges(&[(GuestAddress(0), (pages * page) as usize)]).unwrap();
-        // Neighbours, the end of a chunk and the last page.
-        for index in [3, 4, 255, 256, 700, pages - 1] {
-            gm.write_obj::<u8>(0x55, GuestAddress(index * page + 9))
-                .unwrap();
-        }
-        // Used, but zero again.
-        gm.write_obj::<u8>(1, GuestAddress(500 * page)).unwrap();
-        gm.write_obj::<u8>(0, GuestAddress(500 * page)).unwrap();
-
-        // The range starts inside the region and lands inside the file.
+        // The range starts inside the region and lands inside the file, so that
+        // page n of the guest is page n + 1 of the file.
         let range = MemoryRange {
             gpa: page,
             length: (pages - 1) * page,
         };
+        // Both sides of a border between blocks, a block with one page, and the
+        // last page, which is alone in its block.
+        for index in [3, 4, block - 2, block - 1, 4 * block + 100, pages - 1] {
+            gm.write_obj::<u8>(0x55, GuestAddress(index * page + 9))
+                .unwrap();
+        }
+        // Used, but zero again.
+        let zeroed = GuestAddress((2 * block + 50) * page);
+        gm.write_obj::<u8>(1, zeroed).unwrap();
+        gm.write_obj::<u8>(0, zeroed).unwrap();
+
         let mut want = vec![0u8; range.length as usize];
         gm.read_slice(&mut want, GuestAddress(range.gpa)).unwrap();
         for pagemap in [None, Some(PageMap::open().unwrap())] {
@@ -4612,10 +4630,10 @@ mod tests {
             let mut got = vec![0u8; range.length as usize];
             file.read_exact_at(&mut got, 2 * page).unwrap();
             assert!(got == want);
-            assert!(
-                file.metadata().unwrap().blocks() * 512 < pages * page / 4,
-                "unused pages take up space"
-            );
+            let bytes = file.metadata().unwrap().blocks() * 512;
+            // Without the two pages before the range.
+            assert!(bytes >= (3 * block - 2 + 1) * page, "there are small holes");
+            assert!(bytes < 4 * HOLE_BYTES, "unused blocks take up space");
         }
     }
 
