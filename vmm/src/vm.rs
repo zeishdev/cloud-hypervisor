@@ -77,7 +77,7 @@ use vm_device::Bus;
 use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend};
 use vm_migration::protocol::{Command, MemoryRangeTable, Request, Response};
 use vm_migration::{
-    Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable, snapshot_from_id,
+    Migratable, MigratableError, Pausable, Snapshot, Snapshottable, snapshot_from_id,
 };
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
@@ -108,8 +108,7 @@ use crate::memory_manager::{
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use crate::migration::url_to_file;
 use crate::migration::{
-    Error as MigrationError, SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE, get_vm_snapshot,
-    url_to_path,
+    SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE, SnapshotError, get_vm_snapshot, url_to_path,
 };
 #[cfg(feature = "fw_cfg")]
 use crate::vm_config::FwCfgConfig;
@@ -234,7 +233,10 @@ pub enum Error {
     Restore(#[source] MigratableError),
 
     #[error("Cannot send VM snapshot")]
-    SnapshotSend(#[source] MigratableError),
+    SnapshotSend(#[source] SnapshotError),
+
+    #[error("Cannot read VM snapshot")]
+    SnapshotRead(#[source] SnapshotError),
 
     #[error("Invalid restore source URL")]
     InvalidRestoreSourceUrl,
@@ -530,7 +532,9 @@ fn is_restore_cow_supported(config: &VmConfig) -> bool {
     !(passthrough
         || pvmemcontrol
         || mem.mergeable
-        || mem.hotplug_size.is_some()
+        // ACPI adds memory as new regions and never takes any back. virtio-mem
+        // unplugs with madvise, which would show the file again.
+        || (mem.hotplug_size.is_some() && mem.hotplug_method != HotplugMethod::Acpi)
         || unsupported_zone)
 }
 
@@ -1367,7 +1371,7 @@ impl Vm {
                 && !is_restore_cow_supported(&config)
             {
                 warn!(
-                    "Restore (mode=copyonwrite): requires non-resizable private RAM without passthrough, NUMA binding or KSM, falling back to copy"
+                    "Restore (mode=copyonwrite): requires private RAM without virtio-mem, passthrough, NUMA binding or KSM, falling back to copy"
                 );
                 memory_restore_mode = MemoryRestoreMode::Copy;
             }
@@ -2625,6 +2629,11 @@ impl Vm {
             .regenerate_vmgenid()
             .map_err(Error::DeviceManager)?;
 
+        let restore_pages = self.memory_manager.lock().unwrap().take_restore_pages();
+        if let Some(pages) = restore_pages {
+            pages.map_in_guest(&self.cpu_manager.lock().unwrap().vcpus());
+        }
+
         // Now we can start all vCPUs from here.
         self.cpu_manager
             .lock()
@@ -2693,10 +2702,7 @@ impl Vm {
         Ok(())
     }
 
-    pub fn memory_range_table(
-        &self,
-        mode: MemoryRangePolicy,
-    ) -> result::Result<MemoryRangeTable, MigratableError> {
+    pub fn memory_range_table(&self, mode: MemoryRangePolicy) -> MemoryRangeTable {
         self.memory_manager.lock().unwrap().memory_range_table(mode)
     }
 
@@ -2913,6 +2919,83 @@ impl Vm {
     pub fn device_manager(&self) -> &Arc<Mutex<DeviceManager>> {
         &self.device_manager
     }
+
+    /// Writes the snapshot into the directory of the `file://` URL.
+    pub(crate) fn send(
+        &self,
+        snapshot: &Snapshot,
+        destination_url: &str,
+    ) -> result::Result<(), Error> {
+        let dir = url_to_path(destination_url).map_err(Error::SnapshotSend)?;
+        let snapshot_config_path = dir.join(SNAPSHOT_CONFIG_FILE);
+
+        // Create the snapshot config file
+        let mut snapshot_config_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&snapshot_config_path)
+            .map_err(|source| SnapshotError::CreateConfig {
+                path: snapshot_config_path.clone(),
+                source,
+            })
+            .map_err(Error::SnapshotSend)?;
+
+        // Serialize and write the snapshot config
+        let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
+            .map_err(SnapshotError::SerializeConfig)
+            .map_err(Error::SnapshotSend)?;
+
+        snapshot_config_file
+            .write_all(vm_config.as_bytes())
+            .map_err(|source| SnapshotError::WriteConfig {
+                path: snapshot_config_path,
+                source,
+            })
+            .map_err(Error::SnapshotSend)?;
+
+        let snapshot_state_path = dir.join(SNAPSHOT_STATE_FILE);
+
+        // Create the snapshot state file
+        let mut snapshot_state_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&snapshot_state_path)
+            .map_err(|source| SnapshotError::CreateState {
+                path: snapshot_state_path.clone(),
+                source,
+            })
+            .map_err(Error::SnapshotSend)?;
+
+        // Serialize and write the snapshot state
+        let vm_state = serde_json::to_vec(snapshot)
+            .map_err(SnapshotError::SerializeState)
+            .map_err(Error::SnapshotSend)?;
+
+        snapshot_state_file
+            .write_all(&vm_state)
+            .map_err(|source| SnapshotError::WriteState {
+                path: snapshot_state_path,
+                source,
+            })
+            .map_err(Error::SnapshotSend)?;
+
+        // Tell the memory manager to also send/write its own snapshot.
+        if let Some(memory_manager_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
+            self.memory_manager
+                .lock()
+                .unwrap()
+                .send(&memory_manager_snapshot.clone(), &dir)
+                .map_err(Error::MemoryManager)?;
+        } else {
+            return Err(Error::SnapshotSend(
+                SnapshotError::MissingMemoryManagerSnapshot,
+            ));
+        }
+
+        Ok(())
+    }
 }
 
 impl Pausable for Vm {
@@ -3087,84 +3170,6 @@ impl Snapshottable for Vm {
 
     fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
         self.snapshot_with_config(&VmSnapshotConfig::default())
-    }
-}
-
-impl Transportable for Vm {
-    fn send(
-        &self,
-        snapshot: &Snapshot,
-        destination_url: &str,
-    ) -> result::Result<(), MigratableError> {
-        let mut snapshot_config_path = url_to_path(destination_url)?;
-        snapshot_config_path.push(SNAPSHOT_CONFIG_FILE);
-
-        // Create the snapshot config file
-        let mut snapshot_config_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&snapshot_config_path)
-            .map_err(|source| MigrationError::CreateConfig {
-                path: snapshot_config_path.clone(),
-                source,
-            })
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        // Serialize and write the snapshot config
-        let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
-            .map_err(MigrationError::SerializeConfig)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        snapshot_config_file
-            .write_all(vm_config.as_bytes())
-            .map_err(|source| MigrationError::WriteConfig {
-                path: snapshot_config_path,
-                source,
-            })
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        let mut snapshot_state_path = url_to_path(destination_url)?;
-        snapshot_state_path.push(SNAPSHOT_STATE_FILE);
-
-        // Create the snapshot state file
-        let mut snapshot_state_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&snapshot_state_path)
-            .map_err(|source| MigrationError::CreateState {
-                path: snapshot_state_path.clone(),
-                source,
-            })
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        // Serialize and write the snapshot state
-        let vm_state = serde_json::to_vec(snapshot)
-            .map_err(MigrationError::SerializeState)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        snapshot_state_file
-            .write_all(&vm_state)
-            .map_err(|source| MigrationError::WriteState {
-                path: snapshot_state_path,
-                source,
-            })
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        // Tell the memory manager to also send/write its own snapshot.
-        if let Some(memory_manager_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
-            self.memory_manager
-                .lock()
-                .unwrap()
-                .send(&memory_manager_snapshot.clone(), destination_url)?;
-        } else {
-            return Err(MigratableError::Restore(
-                MigrationError::MissingMemoryManagerSnapshot.into(),
-            ));
-        }
-
-        Ok(())
     }
 }
 

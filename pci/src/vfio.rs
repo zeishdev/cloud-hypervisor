@@ -49,7 +49,7 @@ use vm_memory::{
     Address, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion, GuestUsize,
 };
 use vm_migration::protocol::MemoryRangeTable;
-use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
+use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::configuration::{
@@ -3213,14 +3213,12 @@ impl Snapshottable for VfioPciDevice {
     }
 }
 
-impl Transportable for VfioPciDevice {}
-
 impl Migratable for VfioPciDevice {
     fn notify_started_migration(&mut self) -> result::Result<(), MigratableError> {
         // Reject a device that does not implement migration v2 up front,
         // rather than silently skipping its state and dirty tracking.
         if self.common.migration_flags.is_none() {
-            return Err(MigratableError::MigrateSend(
+            return Err(MigratableError::StartMigration(
                 VfioError::NoMigrationSupport.into(),
             ));
         }
@@ -3228,7 +3226,7 @@ impl Migratable for VfioPciDevice {
         // and would have to follow mappings the guest changes mid migration,
         // neither of which is implemented, see issue #8567.
         if self.iommu_attached {
-            return Err(MigratableError::MigrateSend(
+            return Err(MigratableError::StartMigration(
                 VfioMigrationError::BehindVirtualIommu.into(),
             ));
         }

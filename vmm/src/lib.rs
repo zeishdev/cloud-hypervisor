@@ -45,7 +45,7 @@ use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryError};
 use vm_migration::protocol::*;
 use vm_migration::{
     MemoryMigrationContext, Migratable, MigratableError, OngoingMigrationContext, Pausable,
-    Snapshot, Snapshottable, Transportable,
+    Snapshot, Snapshottable,
 };
 use vmm_sys_util::errno;
 use vmm_sys_util::eventfd::EventFd;
@@ -107,6 +107,7 @@ pub mod migration;
 mod pagemap;
 mod pci_segment;
 mod prefault;
+mod restore_pages;
 pub mod seccomp_filters;
 mod serial_manager;
 mod sigwinch_listener;
@@ -1558,7 +1559,7 @@ impl Vmm {
                 fault_streams.push(fault_stream);
             }
             let mut mm = config_data.memory_manager.lock().unwrap();
-            let saved_regions = mm.memory_range_table(MemoryRangePolicy::Full)?;
+            let saved_regions = mm.memory_range_table(MemoryRangePolicy::Full);
             mm.start_postcopy_serving(
                 &saved_regions,
                 shared_backing,
@@ -1750,7 +1751,8 @@ impl Vmm {
         check_vm_state_origin(
             get_vm_snapshot(&snapshot)?.metadata.as_ref(),
             &self.snapshot_metadata,
-        )?;
+        )
+        .map_err(|e| MigratableError::MigrateReceive(e.into()))?;
 
         if let Some(memory_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
             mm.lock().unwrap().restore_state(memory_snapshot)?;
@@ -1844,7 +1846,7 @@ impl Vmm {
             let iteration_begin = Instant::now();
 
             let iteration_table = if ctx.iteration == 0 {
-                vm.memory_range_table(MemoryRangePolicy::Sparse)?
+                vm.memory_range_table(MemoryRangePolicy::Sparse)
             } else {
                 // TODO do this in a thread #7816
                 vm.dirty_log()?
@@ -2233,7 +2235,10 @@ impl Vmm {
             // We might lose an ACK, but this is preferable to an inconsistent
             // source VM or both VMs running. This is a known postcopy tradeoff.
             *vm_moved_to_destination = true;
-            transport::send_request_expect_ok(&mut socket, complete_req)
+            transport::send_request_expect_ok(&mut socket, complete_req).inspect_err(|e| {
+                // A destination that reports an error does not run the VM.
+                *vm_moved_to_destination = !matches!(e, MigratableError::MigrateSend(_));
+            })
         })?;
 
         let ctx = ctx
@@ -2411,10 +2416,10 @@ impl Vmm {
             VmOwnership::Owned(_) => Err(VmError::VmAlreadyCreated),
             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
             VmOwnership::None => {
-                let snapshot = recv_vm_state(source_url).map_err(VmError::Restore)?;
+                let snapshot = recv_vm_state(source_url).map_err(VmError::SnapshotRead)?;
                 let vm_snapshot = get_vm_snapshot(&snapshot).map_err(VmError::Restore)?;
                 check_vm_state_origin(vm_snapshot.metadata.as_ref(), &self.snapshot_metadata)
-                    .map_err(VmError::Restore)?;
+                    .map_err(VmError::SnapshotRead)?;
 
                 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
                 self.vm_check_cpuid_compatibility(&vm_config, &vm_snapshot.common_cpuid)
@@ -2564,6 +2569,19 @@ impl Vmm {
                     self.vm = VmOwnership::None;
                     let mut vm = vm;
                     vm.shutdown();
+                } else if vm_moved_to_destination {
+                    // Two running copies of one VM would corrupt its disks. The
+                    // user has to find out if the destination runs the VM, and
+                    // then either resume or delete this one.
+                    warn!("The destination may run the VM: keeping it paused here");
+                    let mut vm = vm;
+                    let _ = vm.stop_dirty_log().inspect_err(|e| {
+                        warn!(
+                            "Failed stopping dirty log: {}",
+                            flatten_error_chain_to_string(e)
+                        );
+                    });
+                    self.vm = VmOwnership::Owned(vm);
                 } else {
                     try_resume_vm_after_failed_migration(vm);
                 }
@@ -2925,10 +2943,7 @@ impl RequestHandler for Vmm {
                 let _ = self.console_info.take();
                 vm.snapshot_with_config(config)
                     .map_err(VmError::Snapshot)
-                    .and_then(|snapshot| {
-                        vm.send(&snapshot, &config.destination_url)
-                            .map_err(VmError::SnapshotSend)
-                    })
+                    .and_then(|snapshot| vm.send(&snapshot, &config.destination_url))
             }
             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
             VmOwnership::None => Err(VmError::VmNotRunning),
@@ -2949,7 +2964,7 @@ impl RequestHandler for Vmm {
                 };
 
                 let vm_config = Arc::new(Mutex::new(
-                    recv_vm_config(source_url).map_err(VmError::Restore)?,
+                    recv_vm_config(source_url).map_err(VmError::SnapshotRead)?,
                 ));
                 restore_cfg
                     .validate(&vm_config.lock().unwrap().clone())

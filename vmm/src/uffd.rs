@@ -217,6 +217,13 @@ pub(crate) fn copy(fd: BorrowedFd<'_>, dst: u64, src: *const u8, len: u64) -> Re
         if error.raw_os_error() != Some(libc::EAGAIN) {
             return Err(error);
         }
+        // The kernel can stop after some of the pages and says how far it got.
+        if let Ok(copied) = u64::try_from(cp.copy) {
+            cp.dst += copied;
+            cp.src += copied;
+            cp.len -= copied;
+        }
+        cp.copy = 0;
         thread::yield_now();
     }
 }
