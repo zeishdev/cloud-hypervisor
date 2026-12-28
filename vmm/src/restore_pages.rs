@@ -51,8 +51,6 @@ const SMALL_READS_TIME: Duration = Duration::from_secs(5);
 const MAX_THREADS: usize = 4;
 // Each piece can become two more mappings, and Linux allows 65530 by default.
 const MAX_PACKED_PIECES: usize = 20_000;
-// The limit of preadv(2).
-const MAX_IOVECS: usize = 1024;
 
 // The pages of a memory file in the order in which the guest needs them.
 #[derive(Deserialize)]
@@ -182,32 +180,34 @@ impl RestorePages {
         Ok(Some(pages))
     }
 
-    // Replaces the listed pages of the memory file with private ones that hold
-    // their packed content. That takes a few large reads, where the memory file
-    // takes one for each place.
+    // Maps the listed pages directly from the packed file with MAP_PRIVATE so
+    // they stay file-backed in /proc/self/pagemap until the guest writes to
+    // them. Unmodified packed pages therefore do not count as changed in delta
+    // snapshots, while sequential readahead keeps the packed file's I/O speed.
     fn fill(&self, data: &File, guest_memory: &GuestMemory) -> io::Result<()> {
         if self.pieces.len() > MAX_PACKED_PIECES {
             return Err(io::Error::other("the list has too many ranges"));
         }
-        if data.metadata()?.len() != self.bytes(false) {
+        let total_bytes = self.bytes(false);
+        if data.metadata()?.len() != total_bytes {
             return Err(io::Error::other("the packed pages do not fit the list"));
         }
-        let mut batches = Vec::new();
-        let (mut offset, mut start, mut len) = (0, 0, 0);
-        for (index, piece) in self.pieces.iter().enumerate() {
-            piece.map_anonymous(guest_memory)?;
-            if index > start && (len + piece.len > PIECE_BYTES || index - start == MAX_IOVECS) {
-                batches.push((offset, &self.pieces[start..index]));
-                (offset, start, len) = (offset + len, index, 0);
-            }
-            len += piece.len;
+        if self.pieces.is_empty() {
+            return Ok(());
         }
-        batches.push((offset, &self.pieces[start..]));
+        advise_willneed(data, total_bytes);
+        let mut data_offset = 0;
+        for piece in &self.pieces {
+            piece.map_file(data, data_offset, guest_memory)?;
+            data_offset += piece.len;
+        }
 
         let next = AtomicUsize::new(0);
         let work = || -> io::Result<()> {
-            while let Some((offset, pieces)) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
-                read_pieces(data, *offset, pieces)?;
+            while let Some(piece) = self.pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if piece.advise(libc::MADV_POPULATE_READ) {
+                    piece.populated.store(true, Ordering::Release);
+                }
             }
             Ok(())
         };
@@ -462,39 +462,36 @@ fn max_threads() -> usize {
     thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS))
 }
 
-// Reads the content of consecutive pieces from one place of the packed file.
-fn read_pieces(data: &File, offset: u64, pieces: &[Piece]) -> io::Result<()> {
-    let iovecs: Vec<libc::iovec> = pieces
-        .iter()
-        .map(|piece| libc::iovec {
-            iov_base: piece.host_addr as *mut _,
-            iov_len: piece.len as usize,
-        })
-        .collect();
-    let len: u64 = pieces.iter().map(|piece| piece.len).sum();
-    // SAFETY: the pieces are private memory of the guest, which does not run yet.
-    let ret = unsafe {
-        libc::preadv(
+// Triggers sequential readahead of the packed file into the page cache using
+// only seccomp-allowed mmap/madvise/munmap syscalls.
+fn advise_willneed(data: &File, len: u64) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: maps `data` read-only solely to initiate sequential readahead
+    // into the kernel page cache, then unmaps it immediately.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len as usize,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
             data.as_raw_fd(),
-            iovecs.as_ptr(),
-            iovecs.len() as libc::c_int,
-            offset as libc::off_t,
+            0,
         )
     };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
+    if ptr == libc::MAP_FAILED {
+        return;
     }
-    if ret as u64 != len {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+    // SAFETY: `ptr` was just returned by `mmap` with length `len`.
+    unsafe {
+        libc::madvise(ptr, len as usize, libc::MADV_WILLNEED);
+        libc::munmap(ptr, len as usize);
     }
-    for piece in pieces {
-        piece.populated.store(true, Ordering::Release);
-    }
-    Ok(())
 }
 
 impl Piece {
-    fn map_anonymous(&self, guest_memory: &GuestMemory) -> io::Result<()> {
+    fn map_file(&self, data: &File, data_offset: u64, guest_memory: &GuestMemory) -> io::Result<()> {
         let reserve = guest_memory
             .find_region(GuestAddress(self.gpa))
             .map_or(0, |region| region.flags() & libc::MAP_NORESERVE);
@@ -505,9 +502,9 @@ impl Piece {
                 self.host_addr as *mut _,
                 self.len as usize,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | reserve,
-                -1,
-                0,
+                libc::MAP_PRIVATE | libc::MAP_FIXED | reserve,
+                data.as_raw_fd(),
+                data_offset as libc::off_t,
             )
         };
         if ret == libc::MAP_FAILED {
@@ -713,12 +710,18 @@ mod tests {
         for index in 0..600 {
             let last = GuestAddress((index + 1) * page - 1);
             assert_eq!(gm.read_obj::<u8>(last).unwrap(), expected[index as usize]);
-            // A later snapshot has to see these pages as private ones.
+            // Unmodified packed pages stay file-backed so delta snapshots skip them.
             let private = pagemap
                 .private_ranges(base + index * page, page, 0)
                 .unwrap();
-            assert_eq!(private.is_empty(), expected[index as usize] == 7);
+            assert!(private.is_empty(), "unmodified page {index} was private");
         }
+        // Writing to a packed page copies it privately so delta snapshots include it.
+        gm.write_obj::<u8>(0xee, GuestAddress(10 * page)).unwrap();
+        assert_eq!(
+            pagemap.private_ranges(base, 600 * page, 0).unwrap(),
+            vec![10 * page..11 * page]
+        );
 
         fs::write(&data, &packed[1..]).unwrap();
         populate().err().unwrap();

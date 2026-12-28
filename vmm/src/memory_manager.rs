@@ -5234,6 +5234,150 @@ mod tests {
     }
 
     #[test]
+    fn memory_delta_skips_unmodified_packed_pages_and_chains_three_snapshots() {
+        let page = get_page_size();
+        let total_pages = 32u64;
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join(SNAPSHOT_FILENAME);
+        let mut base_bytes = Vec::with_capacity((total_pages * page) as usize);
+        for i in 0..total_pages {
+            base_bytes.extend(vec![(i as u8) + 1; page as usize]);
+        }
+        std::fs::write(&base_path, &base_bytes).unwrap();
+
+        // Pack 16 pages (pages 4..20) with the same content as the base file.
+        let packed_start = 4u64;
+        let packed_len = 16u64;
+        let packed_bytes =
+            &base_bytes[(packed_start * page) as usize..((packed_start + packed_len) * page) as usize];
+        std::fs::write(dir.path().join("packed-data"), packed_bytes).unwrap();
+        let page_list = format!(
+            r#"{{"file_bytes":{},"ranges":[{{"offset":{},"length":{}}}],"data":"packed-data"}}"#,
+            total_pages * page,
+            packed_start * page,
+            packed_len * page
+        );
+        std::fs::write(dir.path().join(crate::restore_pages::PAGE_LIST_FILENAME), page_list)
+            .unwrap();
+
+        let mut ranges = MemoryRangeTable::default();
+        ranges.push(MemoryRange {
+            gpa: 0,
+            length: total_pages * page,
+        });
+        let base_file = File::open(&base_path).unwrap();
+        let pagemap = PageMap::open().unwrap();
+
+        let restore_vm = |prev_delta: Option<&Path>| {
+            let gm = GuestMemory::from_ranges(&[(GuestAddress(0), (total_pages * page) as usize)])
+                .unwrap()
+                .memory();
+            do_mmap_cow_saved_regions(&*gm, &base_file, &ranges, false).unwrap();
+            let pages = RestorePages::populate(
+                dir.path(),
+                total_pages * page,
+                &gm,
+                &ranges,
+                false,
+            )
+            .unwrap();
+            assert!(pages.is_some());
+            // Immediately after restore with packed pages, nothing is private.
+            let host_addr = gm.get_host_address(GuestAddress(0)).unwrap() as u64;
+            assert!(
+                pagemap
+                    .private_ranges(host_addr, total_pages * page, 0)
+                    .unwrap()
+                    .is_empty()
+            );
+            if let Some(delta_path) = prev_delta {
+                apply_memory_delta(&*gm, delta_path, &ranges).unwrap();
+            }
+            gm
+        };
+
+        let snapshot_delta = |gm: &GuestRegionCollection<GuestRegion>, name: &str| {
+            let source = CowSource {
+                file: base_file.try_clone().unwrap(),
+                ranges: ranges.clone(),
+                pagemap: PageMap::open().unwrap(),
+            };
+            let entries: Vec<MemoryRange> =
+                private_guest_ranges(gm, &source, &source.ranges, 0)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, range)| range)
+                    .collect();
+            let path = dir.path().join(name);
+            write_memory_delta(gm, entries.clone(), &path).unwrap();
+            (path, entries)
+        };
+
+        // Snapshot 1: modify one packed page (page 6) and one unpacked page (page 25).
+        let vm1 = restore_vm(None);
+        vm1.write_obj::<u8>(0xa1, GuestAddress(6 * page + 3)).unwrap();
+        vm1.write_obj::<u8>(0xa2, GuestAddress(25 * page + 7)).unwrap();
+        let (delta1, entries1) = snapshot_delta(&vm1, "delta-1");
+        assert_eq!(
+            entries1,
+            vec![
+                MemoryRange { gpa: 6 * page, length: page },
+                MemoryRange { gpa: 25 * page, length: page },
+            ]
+        );
+
+        // Snapshot 2: restore delta 1, modify another packed page (page 12).
+        let vm2 = restore_vm(Some(&delta1));
+        vm2.write_obj::<u8>(0xb1, GuestAddress(12 * page + 11)).unwrap();
+        let (delta2, entries2) = snapshot_delta(&vm2, "delta-2");
+        assert_eq!(
+            entries2,
+            vec![
+                MemoryRange { gpa: 6 * page, length: page },
+                MemoryRange { gpa: 12 * page, length: page },
+                MemoryRange { gpa: 25 * page, length: page },
+            ]
+        );
+
+        // Snapshot 3: restore delta 2, overwrite page 6 and modify unpacked page 1.
+        let vm3 = restore_vm(Some(&delta2));
+        vm3.write_obj::<u8>(0xc1, GuestAddress(6 * page + 3)).unwrap();
+        vm3.write_obj::<u8>(0xc2, GuestAddress(page + 19)).unwrap();
+        let (delta3, entries3) = snapshot_delta(&vm3, "delta-3");
+        assert_eq!(
+            entries3,
+            vec![
+                MemoryRange { gpa: page, length: page },
+                MemoryRange { gpa: 6 * page, length: page },
+                MemoryRange { gpa: 12 * page, length: page },
+                MemoryRange { gpa: 25 * page, length: page },
+            ]
+        );
+
+        // Final restore from delta 3 must match vm3 byte-for-byte.
+        let vm4 = restore_vm(Some(&delta3));
+        let mut want = vec![0u8; (total_pages * page) as usize];
+        let mut got = vec![0u8; (total_pages * page) as usize];
+        vm3.read_slice(&mut want, GuestAddress(0)).unwrap();
+        vm4.read_slice(&mut got, GuestAddress(0)).unwrap();
+        assert_eq!(got, want);
+
+        // Unmodified packed pages remain file-backed even after chained restore.
+        let host_addr = vm4.get_host_address(GuestAddress(0)).unwrap() as u64;
+        assert_eq!(
+            pagemap
+                .private_ranges(host_addr, total_pages * page, 0)
+                .unwrap(),
+            vec![
+                page..2 * page,
+                6 * page..7 * page,
+                12 * page..13 * page,
+                25 * page..26 * page,
+            ]
+        );
+    }
+
+    #[test]
     fn cow_restore_rejects_file_backed_region() {
         let page = get_page_size();
         let backing = tempfile::tempfile().unwrap();
