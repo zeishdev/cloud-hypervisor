@@ -541,6 +541,8 @@ pub struct MemoryManager {
     unused_pages: Option<PageMap>,
     cow_source: Option<CowSource>,
     restore_pages: Option<Arc<RestorePages>>,
+    // Open for as long as the guest should map only the pages that it uses.
+    _single_pages: Option<OwnedFd>,
     memory_zones: MemoryZones,
     log_dirty: bool, // Enable dirty logging for created RAM regions
     arch_mem_regions: Vec<ArchMemRegion>,
@@ -1536,7 +1538,7 @@ impl MemoryManager {
         self.unused_pages = None;
         do_mmap_cow_saved_regions(&*guest_memory, &memory_file, saved_regions, self.thp)?;
         let directory = file_path.parent().unwrap_or(Path::new("/"));
-        self.restore_pages = match RestorePages::populate(
+        (self.restore_pages, self._single_pages) = match RestorePages::populate(
             directory,
             file_len,
             &guest_memory,
@@ -1547,7 +1549,7 @@ impl MemoryManager {
             Err(e) => {
                 warn!("Restore (mode=copyonwrite): cannot load the packed pages: {e}");
                 do_mmap_cow_saved_regions(&*guest_memory, &memory_file, saved_regions, self.thp)?;
-                None
+                (None, None)
             }
         };
         // Landlock applies after the restore, so the pagemap is opened here.
@@ -2900,6 +2902,7 @@ impl MemoryManager {
                 .ok(),
             cow_source: None,
             restore_pages: None,
+            _single_pages: None,
             memory_zones,
             guest_ram_regions: Vec::new(),
             uffd_handler: None,
@@ -5276,7 +5279,8 @@ mod tests {
                 &ranges,
                 false,
             )
-            .unwrap();
+            .unwrap()
+            .0;
             assert!(pages.is_some());
             // Immediately after restore with packed pages, nothing is private.
             let host_addr = gm.get_host_address(GuestAddress(0)).unwrap() as u64;

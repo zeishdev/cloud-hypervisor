@@ -12,7 +12,7 @@
 //! Its memory file can still be loading from another host then.
 
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -47,7 +47,7 @@ const TIME_LIMIT: Duration = Duration::from_millis(100);
 const RECORD_TIME: Duration = Duration::from_secs(60);
 // Covers the first commands of the guest, also on a slow disk. What runs after
 // them needs many pages that no list has, and gets them faster in large reads.
-const SMALL_READS_TIME: Duration = Duration::from_secs(5);
+const SMALL_READS_TIME: Duration = Duration::from_secs(8);
 const MAX_THREADS: usize = 4;
 // Each piece can become two more mappings, and Linux allows 65530 by default.
 const MAX_PACKED_PIECES: usize = 20_000;
@@ -115,37 +115,49 @@ impl RestorePages {
     /// Maps the listed pages in this process. Returns None if there are none.
     /// What takes longer than the time limit continues while the guest runs.
     /// After an error the memory file has to be mapped again.
+    ///
+    /// The descriptor keeps Linux from mapping the neighbors of a used page along,
+    /// see `uffd::map_single_pages`. It has to stay open while the guest runs.
     pub(crate) fn populate(
         directory: &Path,
         file_bytes: u64,
         guest_memory: &GuestMemory,
         saved_regions: &MemoryRangeTable,
         thp: bool,
-    ) -> io::Result<Option<Arc<Self>>> {
+    ) -> io::Result<(Option<Arc<Self>>, Option<OwnedFd>)> {
         let started = Instant::now();
         let (pages, list) = match Self::load(directory, file_bytes, guest_memory, saved_regions) {
             Ok(loaded) => loaded,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
             Err(e) => {
                 warn!("Restore (mode=copyonwrite): cannot use the page list: {e}");
-                return Ok(None);
+                return Ok((None, None));
             }
         };
         if list.record {
-            pages.map_single_pages();
-            return Ok(None);
+            let single_pages = pages.map_single_pages();
+            return Ok((None, single_pages));
         }
-        if list.small_reads {
+        let whole = if list.small_reads {
             let whole = Self {
                 pieces: whole_file(guest_memory, saved_regions, file_bytes)?,
                 next: AtomicUsize::new(0),
                 _guest_memory: guest_memory.clone(),
             };
             whole.advise(libc::MADV_NOHUGEPAGE);
+            Some(whole)
+        } else {
+            None
+        };
+        // The listed pages are mapped before this, because it is faster with neighbors.
+        let map_single_pages = || {
+            let whole = whole?;
+            let single_pages = whole.without_neighbors();
             if thp {
                 whole.advise_later(SMALL_READS_TIME, libc::MADV_HUGEPAGE);
             }
-        }
+            single_pages
+        };
         if let Some(data) = list.data {
             pages.fill(&File::open(directory.join(data))?, guest_memory)?;
             info!(
@@ -153,7 +165,7 @@ impl RestorePages {
                 pages.bytes(true),
                 started.elapsed()
             );
-            return Ok(Some(Arc::new(pages)));
+            return Ok((Some(Arc::new(pages)), map_single_pages()));
         }
         let pages = Arc::new(pages);
         let (done, finished) = mpsc::channel::<()>();
@@ -174,13 +186,14 @@ impl RestorePages {
         drop(done);
         // Nothing is sent: this waits until the last thread is done.
         let _ = finished.recv_timeout(TIME_LIMIT);
+        let single_pages = map_single_pages();
         info!(
             "Restore (mode=copyonwrite): mapped {} of {} listed bytes in {:?}",
             pages.bytes(true),
             pages.bytes(false),
             started.elapsed()
         );
-        Ok(Some(pages))
+        Ok((Some(pages), single_pages))
     }
 
     // Replaces the listed pages of the memory file with those of the packed file.
@@ -241,11 +254,29 @@ impl RestorePages {
     // Without readahead only the pages that the guest uses get mapped, so that
     // the list made from them is short. A thread turns readahead on again once
     // the list must be complete.
-    fn map_single_pages(self) {
+    fn map_single_pages(self) -> Option<OwnedFd> {
         // Fails if the kernel has no huge pages.
         self.advise(libc::MADV_NOHUGEPAGE);
         self.advise(libc::MADV_RANDOM);
+        let single_pages = self.without_neighbors();
         self.advise_later(RECORD_TIME, libc::MADV_NORMAL);
+        single_pages
+    }
+
+    fn without_neighbors(&self) -> Option<OwnedFd> {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for piece in &self.pieces {
+            let start = piece.host_addr as u64;
+            match ranges.last_mut() {
+                Some((last, len)) if *last + *len == start => *len += piece.len,
+                _ => ranges.push((start, piece.len)),
+            }
+        }
+        uffd::map_single_pages(&ranges)
+            .inspect_err(|e| {
+                info!("Restore (mode=copyonwrite): used pages bring their neighbors: {e}");
+            })
+            .ok()
     }
 
     fn advise(&self, advice: libc::c_int) {
@@ -692,6 +723,7 @@ mod tests {
         fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
         let pages = RestorePages::populate(directory.path(), 8 * page, &gm, &saved, false)
             .unwrap()
+            .0
             .unwrap();
         assert_eq!(pages.bytes(true), 3 * page);
 
@@ -750,7 +782,7 @@ mod tests {
         );
         fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
         let populate = || RestorePages::populate(directory.path(), 600 * page, &gm, &saved, true);
-        let pages = populate().unwrap().unwrap();
+        let pages = populate().unwrap().0.unwrap();
         assert_eq!(pages.bytes(true), 400 * page);
 
         assert!(!has_huge_page_advice(&gm));
@@ -799,11 +831,30 @@ mod tests {
             600 * page
         );
         fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
-        let pages = RestorePages::populate(directory.path(), 600 * page, &gm, &saved, true)
-            .unwrap()
-            .unwrap();
-        assert_eq!(pages.bytes(true), page);
+        let (pages, single_pages) =
+            RestorePages::populate(directory.path(), 600 * page, &gm, &saved, true).unwrap();
+        assert_eq!(pages.unwrap().bytes(true), page);
         assert!(!has_huge_page_advice(&gm));
+
+        // Linux before 6.7 cannot do it for a file.
+        if single_pages.is_none() {
+            return;
+        }
+        // The first page can have brought some neighbors, but these are far from it.
+        gm.read_obj::<u8>(GuestAddress(300 * page)).unwrap();
+        gm.write_obj::<u8>(9, GuestAddress(400 * page)).unwrap();
+        let base = gm.get_host_address(GuestAddress(0)).unwrap() as u64;
+        let pagemap = File::open("/proc/self/pagemap").unwrap();
+        let mapped: Vec<u64> = (200..600)
+            .filter(|index| {
+                let mut entry = [0u8; 8];
+                pagemap
+                    .read_exact_at(&mut entry, (base / page + index) * 8)
+                    .unwrap();
+                u64::from_ne_bytes(entry) >> 63 == 1
+            })
+            .collect();
+        assert_eq!(mapped, vec![300, 400]);
     }
 
     // "hg" is how smaps shows MADV_HUGEPAGE.

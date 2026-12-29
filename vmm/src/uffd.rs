@@ -121,6 +121,11 @@ pub(crate) fn create(required_features: u64) -> Result<OwnedFd, Error> {
         }
     };
 
+    enable(fd.as_fd(), required_features)?;
+    Ok(fd)
+}
+
+fn enable(fd: BorrowedFd<'_>, required_features: u64) -> Result<(), Error> {
     let mut api = UffdioApi {
         api: userfaultfd::UFFD_API,
         features: required_features,
@@ -137,8 +142,7 @@ pub(crate) fn create(required_features: u64) -> Result<OwnedFd, Error> {
     if ret < 0 {
         return Err(Error::last_os_error());
     }
-
-    Ok(fd)
+    Ok(())
 }
 
 /// Register a memory range for missing-page fault handling.
@@ -153,7 +157,10 @@ pub(crate) fn register(
     } else {
         userfaultfd::UFFDIO_REGISTER_MODE_MISSING
     };
+    register_mode(fd, addr, len, mode)
+}
 
+fn register_mode(fd: BorrowedFd<'_>, addr: u64, len: u64, mode: u64) -> Result<u64, Error> {
     let mut reg = UffdioRegister {
         range_start: addr,
         range_len: len,
@@ -172,6 +179,31 @@ pub(crate) fn register(
         return Err(Error::last_os_error());
     }
     Ok(reg.ioctls)
+}
+
+/// Has Linux map only the page that a fault is for, in ranges of private file
+/// mappings. Otherwise it maps up to 15 neighbors along if they are in the page
+/// cache, and nothing tells later which of them the guest used.
+///
+/// Linux does that for memory that can be write-protected through a userfaultfd.
+/// No page ever is here, so there is no fault to serve. It ends when the returned
+/// descriptor is closed.
+pub(crate) fn map_single_pages(ranges: &[(u64, u64)]) -> Result<OwnedFd, Error> {
+    let flags = libc::O_CLOEXEC | libc::O_NONBLOCK | userfaultfd::UFFD_USER_MODE_ONLY;
+    // SAFETY: `userfaultfd` syscall with valid flags. This one needs no privileges,
+    // because it cannot serve faults of the kernel.
+    let raw = unsafe { libc::syscall(libc::SYS_userfaultfd, flags) };
+    if raw < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: the syscall returned a valid fd above.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+    // Private file mappings can only be registered with this feature.
+    enable(fd.as_fd(), userfaultfd::UFFD_FEATURE_WP_ASYNC)?;
+    for &(addr, len) in ranges {
+        register_mode(fd.as_fd(), addr, len, userfaultfd::UFFDIO_REGISTER_MODE_WP)?;
+    }
+    Ok(fd)
 }
 
 /// Unregister a memory range from UFFD fault handling.
