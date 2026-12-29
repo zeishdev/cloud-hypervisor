@@ -45,6 +45,7 @@ const _: () = assert!(USERFAULTFD_IOC_NEW <= u32::MAX as u64);
 
 pub(crate) const UFFD_API: u64 = 0xAA;
 pub(crate) const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
+pub(crate) const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
 pub(crate) const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
 pub(crate) const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
 pub(crate) const UFFD_PAGEFAULT_FLAG_MINOR: u64 = 1 << 2;
@@ -52,6 +53,8 @@ pub(crate) const UFFD_FEATURE_MISSING_HUGETLBFS: u64 = 1 << 4;
 pub(crate) const UFFD_FEATURE_MISSING_SHMEM: u64 = 1 << 5;
 pub(crate) const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
 pub(crate) const UFFD_FEATURE_MINOR_SHMEM: u64 = 1 << 10;
+pub(crate) const UFFD_FEATURE_WP_ASYNC: u64 = 1 << 15;
+pub(crate) const UFFD_USER_MODE_ONLY: libc::c_int = 1;
 
 const _UFFDIO_COPY: u64 = 0x03;
 const _UFFDIO_WAKE: u64 = 0x02;
