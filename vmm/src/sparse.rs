@@ -168,6 +168,18 @@ pub fn clone_file_range(src: &File, dst: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Clone the first `len` bytes of `src` into the empty file `dst` and give
+/// `dst` the size `size`.
+pub fn clone_file_to_size(src: &File, dst: &File, len: u64, size: u64) -> io::Result<()> {
+    clone_file_range(src, dst, len)?;
+    // XFS takes a resize to the current size for a truncation, and then writes
+    // the whole file to disk when it is closed.
+    if size != len {
+        dst.set_len(size)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -177,7 +189,7 @@ mod tests {
 
     use vm_allocator::page_size::get_page_size;
 
-    use super::{clone_file_range, next_data_extent, write_region_sparse};
+    use super::{clone_file_range, clone_file_to_size, next_data_extent, write_region_sparse};
 
     fn make_memfd(size: u64) -> fs::File {
         // SAFETY: memfd_create is a self-contained syscall; we own the
@@ -451,6 +463,29 @@ mod tests {
                 Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL),
                 "unexpected clone error: {e}"
             ),
+        }
+    }
+
+    #[test]
+    fn clone_file_to_size_keeps_grows_and_cuts() {
+        let mut src = tempfile::tempfile().unwrap();
+        src.write_all(&[0xab; 3 * 4096]).unwrap();
+        for size in [2 * 4096_usize, 5 * 4096, 4096] {
+            let dst = tempfile::tempfile().unwrap();
+            if let Err(e) = clone_file_to_size(&src, &dst, 2 * 4096, size as u64) {
+                assert_matches!(
+                    e.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL),
+                    "unexpected clone error: {e}"
+                );
+                return;
+            }
+            assert_eq!(dst.metadata().unwrap().len(), size as u64);
+            let mut got = vec![0u8; size];
+            dst.read_exact_at(&mut got, 0).unwrap();
+            let mut want = vec![0xab; 2 * 4096];
+            want.resize(size, 0);
+            assert_eq!(got, want);
         }
     }
 }

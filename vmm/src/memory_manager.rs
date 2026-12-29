@@ -60,7 +60,7 @@ use crate::migration::transport::SocketStream;
 use crate::migration::{SnapshotError, url_to_path};
 use crate::pagemap::PageMap;
 use crate::restore_pages::{RestorePages, copy_packed_pages};
-use crate::sparse::{clone_file_range, next_data_extent, write_region_sparse};
+use crate::sparse::{clone_file_to_size, next_data_extent, write_region_sparse};
 use crate::uffd::{
     self, FileUffdMemorySource, SocketUffdMemorySource, Uffd, UffdHole, UffdMemorySource, UffdPage,
     UffdRange,
@@ -4357,8 +4357,7 @@ impl MemoryManager {
         {
             // Memory added after the restore follows the source's ranges. It
             // starts as a hole, which reads as the zeros of an unused page.
-            let cloned = clone_file_range(&source.file, &memory_file, source_len)
-                .and_then(|()| memory_file.set_len(total_len));
+            let cloned = clone_file_to_size(&source.file, &memory_file, source_len, total_len);
             match cloned {
                 Ok(()) => {
                     return write_private_pages(
