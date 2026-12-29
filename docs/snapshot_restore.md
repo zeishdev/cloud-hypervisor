@@ -221,6 +221,13 @@ Current constraints for `memory_restore_mode=copyonwrite`:
   filesystem, and the filesystem must support reflinks (for example XFS or
   btrfs). The new memory file is complete, so it restores like any other
   snapshot. If a reflink is not possible, all guest memory is written.
+- The reflink takes long if the restore source is in many pieces, and the VM
+  is paused for it. A client can make it before the pause: it puts a copy of
+  the restore source at `memory-ranges-clone` in the snapshot directory. The
+  snapshot then writes the changed pages into that file and creates no
+  `memory-ranges`. The client has to rename the file afterwards. A file with
+  another size than the restore source is ignored. The content is not
+  checked, so it must be a copy of the unchanged restore source.
 - A device that is hot-plugged after the restore and that pins guest memory
   (VFIO, vfio-user, vDPA) write-faults every guest page when its IOMMU mapping
   is created. Every page becomes a private copy: the VM stays correct, but the
