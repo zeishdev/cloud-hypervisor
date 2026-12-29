@@ -12,7 +12,7 @@ use std::mem::{MaybeUninit, zeroed};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::{BitAnd, Deref, Not, Range, Sub};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -290,6 +290,9 @@ const VMM_UFFD_ID: &str = "__vmm";
 pub const SNAPSHOT_FILENAME: &str = "memory-ranges";
 /// Filename used to store the changed guest pages in delta snapshot directories.
 pub const SNAPSHOT_DELTA_FILENAME: &str = "memory-ranges-delta";
+/// Filename of a copy of the restore source that the client left in the snapshot
+/// directory. A snapshot writes the changed guest pages into it.
+pub const SNAPSHOT_CLONE_FILENAME: &str = "memory-ranges-clone";
 // Unchanged pages allowed between private pages merged into one range
 const PRIVATE_PAGES_MERGE_GAP: u64 = 8;
 
@@ -4331,6 +4334,32 @@ impl MemoryManager {
             return write_memory_delta(&*guest_memory, entries, &path);
         }
 
+        let total_len: u64 = self
+            .snapshot_memory_ranges
+            .ranges()
+            .iter()
+            .map(|r| r.length)
+            .sum();
+
+        let guest_memory = self.guest_memory.memory();
+
+        if let Some(source) = &self.cow_source
+            && let Some(source_len) = source.len_in(&self.snapshot_memory_ranges)
+            && let Some(mut clone) = open_source_clone(dir, source_len)
+        {
+            if total_len != source_len {
+                clone
+                    .set_len(total_len)
+                    .map_err(Error::SnapshotWriteSparse)?;
+            }
+            return write_private_pages(
+                &*guest_memory,
+                source,
+                &self.snapshot_memory_ranges,
+                &mut clone,
+            );
+        }
+
         let memory_file_path = dir.join(SNAPSHOT_FILENAME);
 
         let mut memory_file = OpenOptions::new()
@@ -4342,15 +4371,6 @@ impl MemoryManager {
                 path: memory_file_path.clone(),
                 source,
             })?;
-
-        let total_len: u64 = self
-            .snapshot_memory_ranges
-            .ranges()
-            .iter()
-            .map(|r| r.length)
-            .sum();
-
-        let guest_memory = self.guest_memory.memory();
 
         if let Some(source) = &self.cow_source
             && let Some(source_len) = source.len_in(&self.snapshot_memory_ranges)
@@ -4693,6 +4713,34 @@ fn used_guest_ranges<M: GuestMemoryBackend>(
         });
     }
     Ok(table)
+}
+
+// Opens the copy of the restore source that the client left in the snapshot
+// directory, or returns None if there is none that fits.
+fn open_source_clone(dir: &Path, source_len: u64) -> Option<File> {
+    let path = dir.join(SNAPSHOT_CLONE_FILENAME);
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .and_then(|file| Ok((file.metadata()?, file)));
+    match opened {
+        Ok((metadata, file)) if metadata.is_file() && metadata.len() == source_len => Some(file),
+        Ok((metadata, _)) => {
+            warn!(
+                "Snapshot: {} has {} bytes and the restore source {source_len}, not using it",
+                path.display(),
+                metadata.len()
+            );
+            None
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            warn!("Snapshot: cannot open {}: {e}", path.display());
+            None
+        }
+    }
 }
 
 // Writes the guest pages that no longer read from the restore source over
@@ -5050,6 +5098,27 @@ mod tests {
         assert!(got == want);
         assert_eq!(content[page as usize], 2);
         assert_eq!(got[page as usize], 0x55);
+    }
+
+    #[test]
+    fn a_source_clone_has_to_fit_the_source() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SNAPSHOT_CLONE_FILENAME);
+        assert!(open_source_clone(dir.path(), 4096).is_none());
+
+        fs::write(&path, vec![7u8; 4096]).unwrap();
+        assert!(open_source_clone(dir.path(), 8192).is_none());
+        let clone = open_source_clone(dir.path(), 4096).unwrap();
+        clone.write_all_at(&[9], 1).unwrap();
+        assert_eq!(fs::read(&path).unwrap()[..3], [7, 9, 7]);
+
+        let target = dir.path().join("target");
+        fs::rename(&path, &target).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(open_source_clone(dir.path(), 4096).is_none());
     }
 
     #[test]
