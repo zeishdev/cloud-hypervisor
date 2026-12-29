@@ -65,8 +65,9 @@ struct PageList {
     // A file with the content of all ranges, one after the other in this order.
     // A relative path starts at the directory of the list.
     data: Option<PathBuf>,
-    // With packed pages, an unlisted page brings only the usual readahead and not
-    // 2 MiB in the first seconds. The guest needs few of them then.
+    // An unlisted page brings only the usual readahead and not 2 MiB in the first
+    // seconds. The guest needs few of them then, and where free memory is scattered
+    // the host moves pages around to find 2 MiB, which stops the vCPUs again and again.
     #[serde(default)]
     small_reads: bool,
 }
@@ -134,19 +135,19 @@ impl RestorePages {
             pages.map_single_pages();
             return Ok(None);
         }
-        if let Some(data) = list.data {
+        if list.small_reads {
             let whole = Self {
                 pieces: whole_file(guest_memory, saved_regions, file_bytes)?,
                 next: AtomicUsize::new(0),
                 _guest_memory: guest_memory.clone(),
             };
-            if list.small_reads {
-                whole.advise(libc::MADV_NOHUGEPAGE);
-            }
-            pages.fill(&File::open(directory.join(data))?, guest_memory)?;
-            if list.small_reads && thp {
+            whole.advise(libc::MADV_NOHUGEPAGE);
+            if thp {
                 whole.advise_later(SMALL_READS_TIME, libc::MADV_HUGEPAGE);
             }
+        }
+        if let Some(data) = list.data {
+            pages.fill(&File::open(directory.join(data))?, guest_memory)?;
             info!(
                 "Restore (mode=copyonwrite): read {} packed bytes in {:?}",
                 pages.bytes(true),
@@ -752,12 +753,7 @@ mod tests {
         let pages = populate().unwrap().unwrap();
         assert_eq!(pages.bytes(true), 400 * page);
 
-        // "hg" is how smaps shows MADV_HUGEPAGE.
-        let base = gm.get_host_address(GuestAddress(0)).unwrap() as usize;
-        let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
-        let mapping = smaps.split_once(&format!("\n{base:x}-")).unwrap().1;
-        let flags = mapping.lines().find(|line| line.starts_with("VmFlags:"));
-        assert!(!flags.unwrap().contains(" hg"), "{flags:?}");
+        assert!(!has_huge_page_advice(&gm));
 
         let mut expected = vec![7u8; 600];
         let mut copied = Vec::new();
@@ -785,6 +781,38 @@ mod tests {
 
         fs::write(&data, &packed[1..]).unwrap();
         populate().err().unwrap();
+    }
+
+    #[test]
+    fn small_reads_do_not_need_packed_pages() {
+        let page = get_page_size();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory-ranges");
+        fs::write(&path, vec![7u8; 600 * page as usize]).unwrap();
+        let gm = vm_allocator::GuestMemory::from_ranges(&[(GuestAddress(0), 600 * page as usize)])
+            .unwrap()
+            .memory();
+        let saved = regions(&[(0, 600 * page)]);
+        do_mmap_cow_saved_regions(&*gm, &File::open(&path).unwrap(), &saved, true).unwrap();
+        let list = format!(
+            r#"{{"file_bytes":{},"ranges":[{{"offset":0,"length":{page}}}],"small_reads":true}}"#,
+            600 * page
+        );
+        fs::write(directory.path().join(PAGE_LIST_FILENAME), list).unwrap();
+        let pages = RestorePages::populate(directory.path(), 600 * page, &gm, &saved, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pages.bytes(true), page);
+        assert!(!has_huge_page_advice(&gm));
+    }
+
+    // "hg" is how smaps shows MADV_HUGEPAGE.
+    fn has_huge_page_advice(guest_memory: &GuestMemory) -> bool {
+        let base = guest_memory.get_host_address(GuestAddress(0)).unwrap() as usize;
+        let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
+        let mapping = smaps.split_once(&format!("\n{base:x}-")).unwrap().1;
+        let flags = mapping.lines().find(|line| line.starts_with("VmFlags:"));
+        flags.unwrap().contains(" hg")
     }
 
     #[test]
