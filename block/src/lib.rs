@@ -28,7 +28,7 @@ use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::str::FromStr;
-use std::{cmp, io, mem, result};
+use std::{cmp, io, mem, result, thread};
 
 pub use aligned_file::AlignedFile;
 #[cfg(feature = "io_uring")]
@@ -242,7 +242,15 @@ pub struct VirtioBlockGeometry {
 
 /// Check if aio can be used on the current system.
 pub fn block_aio_is_supported() -> bool {
-    aio::IoContext::new(1).is_ok()
+    let Ok(context) = aio::IoContext::new(1) else {
+        return false;
+    };
+    // io_destroy() waits for an RCU grace period, about 20 ms, and the guest
+    // would wait along. Without a new thread the context is dropped right here.
+    let _ = thread::Builder::new()
+        .name("aio_probe".to_string())
+        .spawn(move || drop(context));
+    true
 }
 
 /// Check if io_uring for block device can be used on the current system, as
