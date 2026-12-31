@@ -96,6 +96,7 @@ const CET_SS_ECX_BIT: u8 = 7; // Leaf 0x7
 const CET_IBT_EDX_BIT: u8 = 20; // Leaf 0x7
 const PREFETCHI_EAX_BIT: u8 = 20; // Leaf 0x8000_0021
 const ERAPS_EAX_BIT: u8 = 24; // Leaf 0x8000_0021
+const ERAPS_RAP_SIZE_EBX_MASK: u32 = 0xff << 16; // Leaf 0x8000_0021
 const CET_XSS_MASK: u32 = (1 << 11) | (1 << 12); // Leaf 0xd subleaf 1 ECX
 const CET_U_XSTATE: u32 = 11;
 const CET_S_XSTATE: u32 = 12;
@@ -918,6 +919,7 @@ fn hide_features_of_newer_hosts(cpuid: &mut [CpuIdEntry]) {
             }
             (EXTENDED_FEATURE_IDENTIFICATION2_LEAF, 0) => {
                 entry.eax &= !((1 << PREFETCHI_EAX_BIT) | (1 << ERAPS_EAX_BIT));
+                entry.ebx &= !ERAPS_RAP_SIZE_EBX_MASK;
             }
             _ => {}
         }
@@ -2917,5 +2919,37 @@ mod tests {
             cpuid[3].eax,
             !((1 << PREFETCHI_EAX_BIT) | (1 << ERAPS_EAX_BIT))
         );
+        assert_eq!(cpuid[3].ebx, !ERAPS_RAP_SIZE_EBX_MASK);
+    }
+
+    // The registers that differ on one AMD EPYC 9655 between Linux 6.14 and 7.0.
+    #[test]
+    fn test_cpuid_compatibility_between_host_kernels() {
+        let host = |leaf7_ecx, xss, eax, tsa| {
+            let mut cpuid = amd_cpuid(0x1a, tsa);
+            cpuid[2].eax = eax;
+            cpuid.push(CpuIdEntry {
+                function: 7,
+                flags: CPUID_FLAG_VALID_INDEX,
+                ecx: leaf7_ecx,
+                ..Default::default()
+            });
+            cpuid.push(CpuIdEntry {
+                function: 0xd,
+                index: 1,
+                flags: CPUID_FLAG_VALID_INDEX,
+                ecx: xss,
+                ..Default::default()
+            });
+            hide_features_of_newer_hosts(&mut cpuid);
+            cpuid
+        };
+        let old = host(0x1841_5f4e, 0, 0x5800_0347, TSA_NO_ECX_MASK);
+        let new = host(0x1841_5fce, 0x1800, 0x5910_0347, 0);
+
+        CpuidFeatureEntry::check_cpuid_compatibility(&old, &new, false)
+            .expect("should restore an old state on the new kernel");
+        CpuidFeatureEntry::check_cpuid_compatibility(&new, &old, false)
+            .expect("should restore a new state on the old kernel");
     }
 }
