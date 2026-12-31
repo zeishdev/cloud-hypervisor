@@ -84,6 +84,22 @@ const KVM_HINTS_REALTIME: u8 = 0;
 const SVM_FEATURES_LEAF: u32 = 0x8000_000a;
 const EXTENDED_FEATURE_IDENTIFICATION2_LEAF: u32 = 0x8000_0021;
 
+// Leaf 0x8000_0021 ECX: the CPU is not affected by Transient Scheduler Attacks.
+// Only AMD family 0x19 is affected, and Linux sets these itself for the others,
+// but not in every version when it runs as a guest.
+const TSA_NO_ECX_MASK: u32 = (1 << 1) | (1 << 2);
+const AMD_LAST_TSA_FAMILY: u32 = 0x19;
+
+// CPU features that are hidden from guests, so that a state saved on a newer host
+// kernel restores on an older one that cannot offer them.
+const CET_SS_ECX_BIT: u8 = 7; // Leaf 0x7
+const CET_IBT_EDX_BIT: u8 = 20; // Leaf 0x7
+const PREFETCHI_EAX_BIT: u8 = 20; // Leaf 0x8000_0021
+const ERAPS_EAX_BIT: u8 = 24; // Leaf 0x8000_0021
+const CET_XSS_MASK: u32 = (1 << 11) | (1 << 12); // Leaf 0xd subleaf 1 ECX
+const CET_U_XSTATE: u32 = 11;
+const CET_S_XSTATE: u32 = 12;
+
 pub const _NSIG: i32 = 65;
 
 #[derive(Debug, Copy, Clone)]
@@ -795,6 +811,8 @@ impl CpuidFeatureEntry {
         let src_vm_features = Self::get_features_from_cpuid(src_vm_cpuid, feature_entry_list);
         let dest_vm_features = Self::get_features_from_cpuid(dest_vm_cpuid, feature_entry_list);
 
+        let dest_is_tsa_immune = amd_family(dest_vm_cpuid) > Some(AMD_LAST_TSA_FAMILY);
+
         // Loop on feature bit and check if the 'source vm' feature is a subset
         // of those of the 'destination vm' feature
         let mut compatible = true;
@@ -825,6 +843,13 @@ impl CpuidFeatureEntry {
                     {
                         // The hardware decides about these, not CPUID
                         different_feature_bits &= !X87_DEFEATURES_EBX_MASK;
+                    }
+                    if entry.function == EXTENDED_FEATURE_IDENTIFICATION2_LEAF
+                        && entry.feature_reg == CpuidReg::ECX
+                        && dest_is_tsa_immune
+                    {
+                        // The same claim is true on the destination
+                        different_feature_bits &= !TSA_NO_ECX_MASK;
                     }
                     let src_vm_feature_bits_only = different_feature_bits & src_vm_feature;
                     src_vm_feature_bits_only == 0
@@ -860,6 +885,41 @@ impl CpuidFeatureEntry {
             Ok(())
         } else {
             Err(Error::CpuidCheckCompatibility)
+        }
+    }
+}
+
+/// The CPU family that `cpuid` reports, if it is an AMD CPU.
+fn amd_family(cpuid: &[CpuIdEntry]) -> Option<u32> {
+    let vendor = cpuid.iter().find(|e| e.function == 0)?;
+    if [vendor.ebx, vendor.edx, vendor.ecx].map(u32::to_le_bytes) != [*b"Auth", *b"enti", *b"cAMD"]
+    {
+        return None;
+    }
+    let eax = cpuid.iter().find(|e| e.function == 1)?.eax;
+    let base = (eax >> 8) & 0xf;
+    let extended = (eax >> 20) & 0xff;
+    Some(if base == 0xf { base + extended } else { base })
+}
+
+fn hide_features_of_newer_hosts(cpuid: &mut [CpuIdEntry]) {
+    for entry in cpuid.iter_mut() {
+        match (entry.function, entry.index) {
+            (0x7, 0) => {
+                entry.ecx &= !(1 << CET_SS_ECX_BIT);
+                entry.edx &= !(1 << CET_IBT_EDX_BIT);
+            }
+            (0xd, 1) => entry.ecx &= !CET_XSS_MASK,
+            (0xd, CET_U_XSTATE | CET_S_XSTATE) => {
+                entry.eax = 0;
+                entry.ebx = 0;
+                entry.ecx = 0;
+                entry.edx = 0;
+            }
+            (EXTENDED_FEATURE_IDENTIFICATION2_LEAF, 0) => {
+                entry.eax &= !((1 << PREFETCHI_EAX_BIT) | (1 << ERAPS_EAX_BIT));
+            }
+            _ => {}
         }
     }
 }
@@ -1071,6 +1131,7 @@ fn required_common_cpuid_updates(
     }
 
     CpuidPatch::patch_cpuid(&mut cpuid, &cpuid_patches);
+    hide_features_of_newer_hosts(&mut cpuid);
 
     // Update some existing CPUID
     for entry in cpuid.iter_mut() {
@@ -2789,5 +2850,72 @@ mod tests {
             .expect("should ignore x87 defeature bits only set on the source");
         CpuidFeatureEntry::check_cpuid_compatibility(&featured, &defeatured, false)
             .expect("should ignore x87 defeature bits only set on the destination");
+    }
+
+    // CPUID of an AMD CPU of `family` whose leaf 0x8000_0021 ECX is `ecx`.
+    fn amd_cpuid(family: u32, ecx: u32) -> Vec<CpuIdEntry> {
+        let word = |s: &[u8; 4]| u32::from_le_bytes(*s);
+        vec![
+            CpuIdEntry {
+                function: 0,
+                ebx: word(b"Auth"),
+                edx: word(b"enti"),
+                ecx: word(b"cAMD"),
+                ..Default::default()
+            },
+            CpuIdEntry {
+                function: 1,
+                eax: (0xf << 8) | ((family - 0xf) << 20),
+                ..Default::default()
+            },
+            CpuIdEntry {
+                function: EXTENDED_FEATURE_IDENTIFICATION2_LEAF,
+                flags: CPUID_FLAG_VALID_INDEX,
+                ecx,
+                ..Default::default()
+            },
+        ]
+    }
+
+    // Linux 7.0 as a guest no longer reports the TSA_NO bits that 6.14 did, on
+    // the same CPU. Only an affected CPU needs them to match.
+    #[test]
+    fn test_cpuid_compatibility_tsa_no_bits() {
+        let turin = (amd_cpuid(0x1a, TSA_NO_ECX_MASK), amd_cpuid(0x1a, 0));
+        CpuidFeatureEntry::check_cpuid_compatibility(&turin.0, &turin.1, false)
+            .expect("should ignore the bits on an unaffected CPU");
+
+        let genoa = (amd_cpuid(0x19, TSA_NO_ECX_MASK), amd_cpuid(0x19, 0));
+        CpuidFeatureEntry::check_cpuid_compatibility(&genoa.0, &genoa.1, false).unwrap_err();
+    }
+
+    #[test]
+    fn test_hide_features_of_newer_hosts() {
+        let entry = |function, index| CpuIdEntry {
+            function,
+            index,
+            eax: !0,
+            ebx: !0,
+            ecx: !0,
+            edx: !0,
+            ..Default::default()
+        };
+        let mut cpuid = vec![
+            entry(7, 0),
+            entry(0xd, 1),
+            entry(0xd, CET_U_XSTATE),
+            entry(EXTENDED_FEATURE_IDENTIFICATION2_LEAF, 0),
+        ];
+
+        hide_features_of_newer_hosts(&mut cpuid);
+
+        assert_eq!(cpuid[0].ecx, !(1 << CET_SS_ECX_BIT));
+        assert_eq!(cpuid[0].edx, !(1 << CET_IBT_EDX_BIT));
+        assert_eq!(cpuid[1].ecx, !CET_XSS_MASK);
+        assert_eq!((cpuid[2].eax, cpuid[2].ecx), (0, 0));
+        assert_eq!(
+            cpuid[3].eax,
+            !((1 << PREFETCHI_EAX_BIT) | (1 << ERAPS_EAX_BIT))
+        );
     }
 }
